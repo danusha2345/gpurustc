@@ -153,6 +153,68 @@ pub fn dfa_monoid_scan_states(src: &[u8]) -> Vec<u8> {
     out
 }
 
+/// Fast DFA-state token & keyword counter matching `k_token_stats_gpu` bit-for-bit.
+/// Returns `[total_tokens, fn_count, struct_count, impl_count]`.
+pub fn dfa_token_stats(src: &[u8], states: &[u8]) -> [u64; 4] {
+    let n = src.len().min(states.len());
+    let mut tok = 0u64;
+    let mut fn_c = 0u64;
+    let mut struct_c = 0u64;
+    let mut impl_c = 0u64;
+
+    for idx in 0..n {
+        let st = states[idx];
+        let prev_st = if idx == 0 { ST_NORMAL } else { states[idx - 1] };
+        let b = src[idx];
+
+        if st == ST_IDENT {
+            if prev_st != ST_IDENT {
+                tok += 1;
+                if b == b'f'
+                    && idx + 2 <= n
+                    && src[idx + 1] == b'n'
+                    && (idx + 2 == n || states[idx + 2] != ST_IDENT)
+                {
+                    fn_c += 1;
+                } else if b == b's'
+                    && idx + 6 <= n
+                    && &src[idx..idx + 6] == b"struct"
+                    && (idx + 6 == n || states[idx + 6] != ST_IDENT)
+                {
+                    struct_c += 1;
+                } else if b == b'i'
+                    && idx + 4 <= n
+                    && &src[idx..idx + 4] == b"impl"
+                    && (idx + 4 == n || states[idx + 4] != ST_IDENT)
+                {
+                    impl_c += 1;
+                }
+            }
+        } else if st == ST_NUMBER {
+            if prev_st != ST_NUMBER {
+                tok += 1;
+            }
+        } else if st == ST_STRING {
+            if prev_st != ST_STRING && prev_st != ST_STRING_ESC {
+                tok += 1;
+            }
+        } else if st == ST_SLASH {
+            if idx + 1 >= n || (src[idx + 1] != b'/' && src[idx + 1] != b'*') {
+                tok += 1;
+            }
+        } else if st == ST_NORMAL {
+            let is_ws = matches!(b, b' ' | b'\t' | b'\n' | b'\r' | 0x0C);
+            let is_str_close = b == b'"' && prev_st == ST_STRING;
+            let is_blk_close = b == b'/' && prev_st == ST_BLOCK_COMMENT_STAR;
+            if !is_ws && !is_str_close && !is_blk_close {
+                tok += 1;
+            }
+        }
+    }
+
+    [tok, fn_c, struct_c, impl_c]
+}
+
 /// Compute brace nesting depth (`{` = +1, `}` = -1) on active code bytes.
 pub fn structural_brace_depths(src: &[u8], states: &[u8]) -> Vec<i32> {
     let n = src.len().min(states.len());

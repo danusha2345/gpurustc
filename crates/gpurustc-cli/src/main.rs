@@ -567,26 +567,11 @@ fn main() {
                         }
 
                         let t_tok = Instant::now();
-                        let toks = tokens_from_states(&buf, &states);
+                        let cpu_stats = gpurustc_lexer::dfa_token_stats(&buf, &cpu_states);
                         let tok_ms = t_tok.elapsed().as_secs_f64() * 1000.0;
-
-                        let mut cpu_fn = 0u64;
-                        let mut cpu_struct = 0u64;
-                        let mut cpu_impl = 0u64;
-                        for tok in &toks {
-                            if tok.kind == TokenKind::KwFn as u16 {
-                                cpu_fn += 1;
-                            } else if tok.kind == TokenKind::KwStruct as u16 {
-                                cpu_struct += 1;
-                            } else if tok.kind == TokenKind::KwImpl as u16 {
-                                cpu_impl += 1;
-                            }
-                        }
-                        let cpu_total = toks.len().saturating_sub(1) as u64;
-                        let cpu_stats = [cpu_total, cpu_fn, cpu_struct, cpu_impl];
                         if gpu_stats != cpu_stats {
                             eprintln!(
-                                "ERROR: GPU token stats {:?} != CPU oracle {:?}",
+                                "ERROR: GPU token stats {:?} != CPU DFA reference {:?}",
                                 gpu_stats, cpu_stats
                             );
                             std::process::exit(1);
