@@ -131,6 +131,9 @@ pub struct GpuCompilerContext {
     k_find_fn_spans: Option<CuFunction>,
     k_parse_fns_gpu: Option<CuFunction>,
     k_optimize_mir_gpu: Option<CuFunction>,
+    k_compact_code_block_sums: Option<CuFunction>,
+    k_compact_code_scan_blocks: Option<CuFunction>,
+    k_compact_code_copy: Option<CuFunction>,
     k_mir_x86: CuFunction,
     k_mir_x86_small: CuFunction,
     pub device_name: String,
@@ -202,6 +205,9 @@ impl GpuCompilerContext {
                 k_find_fn_spans: get_fn("k_find_fn_spans").ok(),
                 k_parse_fns_gpu: get_fn("k_parse_fns_gpu").ok(),
                 k_optimize_mir_gpu: get_fn("k_optimize_mir_gpu").ok(),
+                k_compact_code_block_sums: get_fn("k_compact_code_block_sums").ok(),
+                k_compact_code_scan_blocks: get_fn("k_compact_code_scan_blocks").ok(),
+                k_compact_code_copy: get_fn("k_compact_code_copy").ok(),
                 k_mir_x86,
                 k_mir_x86_small,
                 api, ctx, module, device_name,
@@ -1109,12 +1115,44 @@ impl GpuCompilerContext {
                 let code_bytes = nf * (code_stride as usize);
                 let metas_bytes = nf * core::mem::size_of::<CodegenFuncMeta>();
 
-                // Buffer 2 (16-byte aligned): [funcs | insts | fail_flag | code | metas]
+                let compact_kernels = match (
+                    self.k_compact_code_block_sums,
+                    self.k_compact_code_scan_blocks,
+                    self.k_compact_code_copy,
+                ) {
+                    (Some(k1), Some(k2), Some(k3)) => Some((k1, k2, k3)),
+                    _ => None,
+                };
+                let compact_blocks = ((nf as u32) + 255) / 256;
+                let compact_sums_bytes = if compact_kernels.is_some() {
+                    (compact_blocks as usize) * core::mem::size_of::<u32>()
+                } else {
+                    0
+                };
+                let compact_total_bytes_sz = if compact_kernels.is_some() {
+                    core::mem::size_of::<u32>()
+                } else {
+                    0
+                };
+                // Reuse d_insts (dead after k_mir_to_x86_64_small) for compacted code when large enough!
+                let reuse_insts_for_compact = insts_bytes >= code_bytes;
+                let extra_compact_code_bytes =
+                    if compact_kernels.is_some() && !reuse_insts_for_compact {
+                        code_bytes
+                    } else {
+                        0
+                    };
+
+                // Buffer 2 (16-byte aligned):
+                // [funcs | insts | fail_flag | code | metas | compact_sums | compact_total | opt_compact_code]
                 let off_insts = (funcs_bytes + 15) & !15;
                 let off_fail = (off_insts + insts_bytes + 15) & !15;
                 let off_code = (off_fail + fail_bytes + 15) & !15;
                 let off_meta = (off_code + code_bytes + 15) & !15;
-                let cg_total_bytes = off_meta + metas_bytes;
+                let off_compact_sums = (off_meta + metas_bytes + 15) & !15;
+                let off_compact_total = (off_compact_sums + compact_sums_bytes + 15) & !15;
+                let off_compact_code = (off_compact_total + compact_total_bytes_sz + 15) & !15;
+                let cg_total_bytes = off_compact_code + extra_compact_code_bytes;
 
                 let mut d_cg_buf: CuDevicePtr = 0;
                 let rc = (self.api.cu_mem_alloc)(&mut d_cg_buf, cg_total_bytes);
@@ -1127,6 +1165,13 @@ impl GpuCompilerContext {
                 let mut d_fail = d_cg_buf + off_fail as u64;
                 let mut d_code = d_cg_buf + off_code as u64;
                 let mut d_meta = d_cg_buf + off_meta as u64;
+                let mut d_compact_sums = d_cg_buf + off_compact_sums as u64;
+                let mut d_compact_total = d_cg_buf + off_compact_total as u64;
+                let mut d_dst_code = if reuse_insts_for_compact {
+                    d_insts
+                } else {
+                    d_cg_buf + off_compact_code as u64
+                };
 
                 let cg_res = (|| -> Result<Option<(CodegenResult, f64, f64, f64)>, String> {
                     let zero_fail = 0u32;
@@ -1200,6 +1245,52 @@ impl GpuCompilerContext {
                         return Err(format!("k_mir_to_x86_64_small failed rc={rc}"));
                     }
 
+                    // 4. Back-to-back 2-pass VRAM code compaction on Stream 0 (16-byte aligned)
+                    if let Some((k_sums, k_scan, k_copy)) = compact_kernels {
+                        let mut p_csums: [*mut c_void; 3] = [
+                            &mut d_meta as *mut _ as *mut c_void,
+                            &mut nf_u32 as *mut _ as *mut c_void,
+                            &mut d_compact_sums as *mut _ as *mut c_void,
+                        ];
+                        let rc = (self.api.cu_launch_kernel)(
+                            k_sums, compact_blocks, 1, 1, 256, 1, 1,
+                            0, core::ptr::null_mut(), p_csums.as_mut_ptr(), core::ptr::null_mut(),
+                        );
+                        if rc != 0 {
+                            return Err(format!("k_compact_code_block_sums failed rc={rc}"));
+                        }
+
+                        let mut cb_arg = compact_blocks;
+                        let mut p_cscan: [*mut c_void; 3] = [
+                            &mut d_compact_sums as *mut _ as *mut c_void,
+                            &mut cb_arg as *mut _ as *mut c_void,
+                            &mut d_compact_total as *mut _ as *mut c_void,
+                        ];
+                        let rc = (self.api.cu_launch_kernel)(
+                            k_scan, 1, 1, 1, 256, 1, 1,
+                            0, core::ptr::null_mut(), p_cscan.as_mut_ptr(), core::ptr::null_mut(),
+                        );
+                        if rc != 0 {
+                            return Err(format!("k_compact_code_scan_blocks failed rc={rc}"));
+                        }
+
+                        let mut p_ccopy: [*mut c_void; 6] = [
+                            &mut d_code as *mut _ as *mut c_void,
+                            &mut stride_u32 as *mut _ as *mut c_void,
+                            &mut d_meta as *mut _ as *mut c_void,
+                            &mut d_compact_sums as *mut _ as *mut c_void,
+                            &mut nf_u32 as *mut _ as *mut c_void,
+                            &mut d_dst_code as *mut _ as *mut c_void,
+                        ];
+                        let rc = (self.api.cu_launch_kernel)(
+                            k_copy, compact_blocks, 1, 1, 256, 1, 1,
+                            0, core::ptr::null_mut(), p_ccopy.as_mut_ptr(), core::ptr::null_mut(),
+                        );
+                        if rc != 0 {
+                            return Err(format!("k_compact_code_copy failed rc={rc}"));
+                        }
+                    }
+
                     let rc = (self.api.cu_ctx_synchronize)();
                     if rc != 0 {
                         return Err(format!("cuCtxSynchronize(e2e) failed rc={rc}"));
@@ -1231,15 +1322,46 @@ impl GpuCompilerContext {
                         return Ok(None);
                     }
 
-                    let mut code = vec![0u8; code_bytes];
-                    let rc = (self.api.cu_memcpy_dtoh)(
-                        code.as_mut_ptr() as *mut c_void,
-                        d_code,
-                        code_bytes,
-                    );
-                    if rc != 0 {
-                        return Err(format!("cuMemcpyDtoH(code) failed rc={rc}"));
-                    }
+                    let code = if compact_kernels.is_some() {
+                        let mut total_compact_bytes = 0u32;
+                        let rc = (self.api.cu_memcpy_dtoh)(
+                            &mut total_compact_bytes as *mut u32 as *mut c_void,
+                            d_compact_total,
+                            compact_total_bytes_sz,
+                        );
+                        if rc != 0 {
+                            return Err(format!("cuMemcpyDtoH(total_compact_bytes) failed rc={rc}"));
+                        }
+                        let compact_len = total_compact_bytes as usize;
+                        if compact_len > code_bytes {
+                            return Err(format!(
+                                "compact_len ({compact_len}) exceeds code_bytes ({code_bytes})"
+                            ));
+                        }
+                        let mut buf = vec![0u8; compact_len];
+                        if compact_len > 0 {
+                            let rc = (self.api.cu_memcpy_dtoh)(
+                                buf.as_mut_ptr() as *mut c_void,
+                                d_dst_code,
+                                compact_len,
+                            );
+                            if rc != 0 {
+                                return Err(format!("cuMemcpyDtoH(compact_code) failed rc={rc}"));
+                            }
+                        }
+                        buf
+                    } else {
+                        let mut buf = vec![0u8; code_bytes];
+                        let rc = (self.api.cu_memcpy_dtoh)(
+                            buf.as_mut_ptr() as *mut c_void,
+                            d_code,
+                            code_bytes,
+                        );
+                        if rc != 0 {
+                            return Err(format!("cuMemcpyDtoH(code) failed rc={rc}"));
+                        }
+                        buf
+                    };
 
                     // Copy only fn_starts (4 bytes/fn) to extract function names
                     let mut starts = vec![0u32; nf];
@@ -1568,6 +1690,9 @@ pub fn f_loop_carried(a: i64, b: i64) -> i64 {
         assert!(ctx.k_fn_span_count_blocks.is_some(), "k_fn_span_count_blocks missing");
         assert!(ctx.k_u32_scan_blocks.is_some(), "k_u32_scan_blocks missing");
         assert!(ctx.k_find_fn_spans_ordered.is_some(), "k_find_fn_spans_ordered missing");
+        assert!(ctx.k_compact_code_block_sums.is_some(), "k_compact_code_block_sums missing");
+        assert!(ctx.k_compact_code_scan_blocks.is_some(), "k_compact_code_scan_blocks missing");
+        assert!(ctx.k_compact_code_copy.is_some(), "k_compact_code_copy missing");
 
         // Build a multi-block source (> 16 KB) with an empty comment-only block in the middle
         // to exercise both multi-block prefix sums and the zero-count block quick-exit path.
@@ -1599,9 +1724,83 @@ pub fn f_loop_carried(a: i64, b: i64) -> i64 {
         for i in 0..total_fns {
             assert_eq!(res.func_names[i], format!("f_{i:04}"));
         }
+        // Verify 16-byte-aligned tight compaction eliminated stride padding waste
+        let mut expected_off = 0u32;
+        for m in &res.metas {
+            assert_eq!(m.code_offset, expected_off, "expected tight 16-byte aligned offset");
+            assert_eq!(m.code_offset % 16, 0);
+            expected_off += (m.code_len + 15) & !15;
+        }
+        assert_eq!(res.code.len(), expected_off as usize);
+        // Uncompacted would be 200 * 1664 = 332,800 bytes; compacted should be < 20,000 bytes!
+        assert!(
+            res.code.len() < 32_768,
+            "expected compacted code < 32 KB, got {} bytes",
+            res.code.len()
+        );
+
         // Spot-check first, middle (before & after padding), and last functions via JIT
         for &idx in &[0usize, 1, 99, 100, 101, 199] {
             assert_eq!(jit_eval_i64(&res, idx, 10, 7), 10 + (idx as i64) + 14);
+        }
+    }
+
+    #[test]
+    fn gpu_e2e_compaction_multiblock_600_funcs_executes_correctly() {
+        let fatbin = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("..\\..\\cuda\\gpurustc_kernels.fatbin");
+        let ctx = match GpuCompilerContext::try_new(&fatbin) {
+            Ok(c) => c,
+            Err(e) => {
+                eprintln!("skipping GPU test (no CUDA device / fatbin): {e}");
+                return;
+            }
+        };
+        assert!(ctx.k_compact_code_block_sums.is_some());
+        assert!(ctx.k_compact_code_scan_blocks.is_some());
+        assert!(ctx.k_compact_code_copy.is_some());
+
+        // 600 functions (> 2 compaction blocks of 256) with varying body sizes to exercise
+        // multi-block compaction prefix sum across block boundaries (255 -> 256, 511 -> 512).
+        let mut src = String::new();
+        let total_fns = 600usize;
+        for i in 0..total_fns {
+            if i % 3 == 0 {
+                src.push_str(&format!(
+                    "pub fn g_{i:04}(a: i64, b: i64) -> i64 {{ return a + b + {i}; }}\n"
+                ));
+            } else {
+                src.push_str(&format!(
+                    "pub fn g_{i:04}(a: i64, b: i64) -> i64 {{\n\
+                     \tlet mut x = a * 3 + {i};\n\
+                     \tif b > 0 {{ x += b; }} else {{ x -= b; }}\n\
+                     \treturn x;\n\
+                     }}\n"
+                ));
+            }
+        }
+
+        let (res, _, _, _) = ctx
+            .compile_source_gpu_e2e(src.as_bytes(), TargetAbi::Win64)
+            .expect("compile_source_gpu_e2e error")
+            .expect("expected GPU E2E fast path to succeed");
+
+        assert_eq!(res.func_names.len(), total_fns);
+        let mut expected_off = 0u32;
+        for m in &res.metas {
+            assert_eq!(m.code_offset, expected_off);
+            expected_off += (m.code_len + 15) & !15;
+        }
+        assert_eq!(res.code.len(), expected_off as usize);
+
+        // Spot-check across all 3 compaction blocks (0..255, 256..511, 512..599)
+        for &idx in &[0usize, 1, 254, 255, 256, 257, 511, 512, 599] {
+            let expected = if idx % 3 == 0 {
+                10 + 7 + idx as i64
+            } else {
+                10 * 3 + idx as i64 + 7
+            };
+            assert_eq!(jit_eval_i64(&res, idx, 10, 7), expected, "mismatch at fn {idx}");
         }
     }
 }

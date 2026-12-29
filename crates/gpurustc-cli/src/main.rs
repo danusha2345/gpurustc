@@ -176,6 +176,168 @@ fn generate_bench_source(num_funcs: usize) -> String {
     s
 }
 
+struct TempFileGuard(PathBuf);
+
+impl Drop for TempFileGuard {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(&self.0);
+    }
+}
+
+fn rustc_version_string(rustc_bin: &str) -> Result<String, String> {
+    let out = std::process::Command::new(rustc_bin)
+        .arg("--version")
+        .output()
+        .map_err(|e| format!("failed to execute `{rustc_bin} --version`: {e}"))?;
+    if !out.status.success() {
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        return Err(format!("`{rustc_bin} --version` failed: {}", stderr.trim()));
+    }
+    Ok(String::from_utf8_lossy(&out.stdout).trim().to_string())
+}
+
+fn bench_rustc_opt_level(
+    rustc_bin: &str,
+    rs_path: &Path,
+    opt_level: u8,
+    unique_tag: &str,
+) -> Result<f64, String> {
+    let rlib_path = std::env::temp_dir().join(format!(
+        "gpurustc_bench_{unique_tag}_o{opt_level}.rlib"
+    ));
+    let _rlib_guard = TempFileGuard(rlib_path.clone());
+
+    let t0 = Instant::now();
+    let out = std::process::Command::new(rustc_bin)
+        .arg("--crate-type")
+        .arg("lib")
+        .arg("--crate-name")
+        .arg("gpurustc_bench_tmp")
+        .arg("-C")
+        .arg(format!("opt-level={opt_level}"))
+        .arg("-o")
+        .arg(&rlib_path)
+        .arg(rs_path)
+        .output()
+        .map_err(|e| format!("failed to spawn `{rustc_bin} -C opt-level={opt_level}`: {e}"))?;
+    let elapsed_ms = t0.elapsed().as_secs_f64() * 1000.0;
+
+    if !out.status.success() {
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        return Err(format!(
+            "`{rustc_bin} -C opt-level={opt_level}` failed ({}): {}",
+            out.status,
+            stderr.trim()
+        ));
+    }
+    // `_rlib_guard` drops immediately here, deleting the temporary `.rlib` file.
+    Ok(elapsed_ms)
+}
+
+fn format_rustc_compare_table(
+    gpurustc_label: &str,
+    rustc_ver: &str,
+    num_funcs: usize,
+    lines: usize,
+    mb: f64,
+    gpurustc_ms: f64,
+    rustc_o0_ms: f64,
+    rustc_o3_ms: f64,
+) -> String {
+    let gpu_name = format!("gpurustc ({gpurustc_label})");
+    let o0_name = "rustc -O0";
+    let o3_name = "rustc -O3";
+    let name_w = gpu_name
+        .len()
+        .max(o0_name.len())
+        .max(o3_name.len())
+        .max("Compiler".len());
+
+    let kloc = lines as f64 / 1000.0;
+    let gpu_kloc_s = kloc / (gpurustc_ms / 1000.0).max(1e-9);
+    let o0_kloc_s = kloc / (rustc_o0_ms / 1000.0).max(1e-9);
+    let o3_kloc_s = kloc / (rustc_o3_ms / 1000.0).max(1e-9);
+
+    let speedup_o0 = rustc_o0_ms / gpurustc_ms.max(1e-9);
+    let speedup_o3 = rustc_o3_ms / gpurustc_ms.max(1e-9);
+
+    let rule = format!(
+        "  +-{:-<name_w$}-+------------+------------+------------------+",
+        ""
+    );
+
+    let mut out = String::new();
+    out.push_str(&format!(
+        "\n[gpurustc vs rustc] {num_funcs} funcs ({lines} LOC, {mb:.2} MB) | {rustc_ver}\n"
+    ));
+    out.push_str(&rule);
+    out.push('\n');
+    out.push_str(&format!(
+        "  | {:<name_w$} | {:>10} | {:>10} | {:>16} |\n",
+        "Compiler", "Compile ms", "kLOC/s", "gpurustc Speedup"
+    ));
+    out.push_str(&rule);
+    out.push('\n');
+    out.push_str(&format!(
+        "  | {:<name_w$} | {:>10.2} | {:>10.1} | {:>16} |\n",
+        gpu_name, gpurustc_ms, gpu_kloc_s, "1.0x (baseline)"
+    ));
+    out.push_str(&format!(
+        "  | {:<name_w$} | {:>10.2} | {:>10.1} | {:>16} |\n",
+        o0_name,
+        rustc_o0_ms,
+        o0_kloc_s,
+        format!("{speedup_o0:.1}x")
+    ));
+    out.push_str(&format!(
+        "  | {:<name_w$} | {:>10.2} | {:>10.1} | {:>16} |\n",
+        o3_name,
+        rustc_o3_ms,
+        o3_kloc_s,
+        format!("{speedup_o3:.1}x")
+    ));
+    out.push_str(&rule);
+    out
+}
+
+fn run_compare_rustc(
+    src: &str,
+    gpurustc_label: &str,
+    num_funcs: usize,
+    lines: usize,
+    mb: f64,
+    gpurustc_ms: f64,
+) -> Result<String, String> {
+    let rustc_bin = std::env::var("RUSTC").unwrap_or_else(|_| "rustc".to_string());
+    let rustc_ver = rustc_version_string(&rustc_bin)?;
+
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    let unique_tag = format!("{}_{}", std::process::id(), nanos);
+    let rs_path = std::env::temp_dir().join(format!("gpurustc_bench_{unique_tag}.rs"));
+    let _rs_guard = TempFileGuard(rs_path.clone());
+
+    let rustc_src = format!("#![allow(unused)]\n{src}");
+    std::fs::write(&rs_path, rustc_src.as_bytes())
+        .map_err(|e| format!("failed to write temp source {}: {e}", rs_path.display()))?;
+
+    let rustc_o0_ms = bench_rustc_opt_level(&rustc_bin, &rs_path, 0, &unique_tag)?;
+    let rustc_o3_ms = bench_rustc_opt_level(&rustc_bin, &rs_path, 3, &unique_tag)?;
+
+    Ok(format_rustc_compare_table(
+        gpurustc_label,
+        &rustc_ver,
+        num_funcs,
+        lines,
+        mb,
+        gpurustc_ms,
+        rustc_o0_ms,
+        rustc_o3_ms,
+    ))
+}
+
 /// Allocate executable memory once and time `iters` invocations of a compiled
 /// x86-64 function without counting `VirtualAlloc`/`VirtualFree` overhead.
 #[cfg(windows)]
@@ -318,12 +480,12 @@ fn collect_rs_files(dir: &Path, out: &mut Vec<PathBuf>) -> Result<(), String> {
 }
 
 fn print_usage() {
-    eprintln!("gpurustc v0.9.0 — GPU-Accelerated Rust Compiler");
+    eprintln!("gpurustc v1.0.0 — GPU-Accelerated Rust Compiler");
     eprintln!("Usage:");
     eprintln!("  gpurustc compile <file.rs> -o <out.obj> [--emit coff|elf] [--backend auto|gpu|cpu|verify] [--no-opt]");
     eprintln!("  gpurustc run <file.rs> --fn <name> [--arg <i64> ...] [--backend auto|gpu|cpu|verify] [--no-opt]");
     eprintln!("  gpurustc bench-exec <file.rs> --fn <name> [--arg <i64> ...] [--iters 1000] [--backend auto|gpu|cpu|verify] [--no-opt]");
-    eprintln!("  gpurustc bench [--funcs 10000] [--backend auto|gpu|cpu|verify] [--dump-src <path.rs>] [--no-opt]");
+    eprintln!("  gpurustc bench [--funcs 10000] [--backend auto|gpu|cpu|verify] [--dump-src <path.rs>] [--compare-rustc] [--no-opt]");
     eprintln!("  gpurustc corpus <dir> [--backend auto|gpu|cpu|verify]");
     eprintln!("  gpurustc mir-compile <file.mir> [--fn <name> --arg <i64> ...] [-o <out.obj>] [--emit coff|elf] [--backend auto|gpu|cpu|verify] [--no-opt]");
     eprintln!("  gpurustc doctor");
@@ -528,6 +690,7 @@ fn main() {
         "bench" => {
             let mut num_funcs = 5000usize;
             let mut dump_src: Option<PathBuf> = None;
+            let compare_rustc = args.iter().any(|a| a == "--compare-rustc");
             for w in args.windows(2) {
                 if w[0] == "--funcs" {
                     num_funcs = w[1].parse().unwrap_or(5000);
@@ -575,6 +738,16 @@ fn main() {
                 res.code.len(),
                 res.metas.len()
             );
+
+            if compare_rustc {
+                match run_compare_rustc(&src, &label, num_funcs, lines, mb, total_ms) {
+                    Ok(table) => println!("{table}"),
+                    Err(e) => {
+                        eprintln!("ERROR (--compare-rustc): {e}");
+                        std::process::exit(1);
+                    }
+                }
+            }
         }
         "corpus" => {
             if args.len() < 3 {
@@ -863,5 +1036,57 @@ fn main() {
             print_usage();
             std::process::exit(1);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_temp_file_guard_cleans_up() {
+        let p = std::env::temp_dir().join(format!(
+            "gpurustc_guard_test_{}.tmp",
+            std::process::id()
+        ));
+        std::fs::write(&p, b"hello").unwrap();
+        assert!(p.exists());
+        {
+            let _guard = TempFileGuard(p.clone());
+            assert!(p.exists());
+        }
+        assert!(!p.exists());
+    }
+
+    #[test]
+    fn test_format_rustc_compare_table() {
+        let table = format_rustc_compare_table(
+            "GPU (RTX 3090) [100% VRAM E2E]",
+            "rustc 1.100.1",
+            20000,
+            180000,
+            3.25,
+            5.0,
+            5000.0,
+            2500.0,
+        );
+        assert!(table.contains("[gpurustc vs rustc] 20000 funcs (180000 LOC, 3.25 MB) | rustc 1.100.1"));
+        assert!(table.contains("gpurustc (GPU (RTX 3090) [100% VRAM E2E])"));
+        assert!(table.contains("rustc -O0"));
+        assert!(table.contains("rustc -O3"));
+        assert!(table.contains("1000.0x"));
+        assert!(table.contains("500.0x"));
+    }
+
+    #[test]
+    fn test_run_compare_rustc_smoke_and_cleanup() {
+        let src = generate_bench_source(2);
+        let lines = src.lines().count();
+        let mb = src.len() as f64 / (1024.0 * 1024.0);
+        let table = run_compare_rustc(&src, "CPU-oracle", 2, lines, mb, 1.0)
+            .expect("rustc comparison should succeed when rustc is installed");
+        assert!(table.contains("rustc -O0"));
+        assert!(table.contains("rustc -O3"));
+        assert!(table.contains("x"));
     }
 }

@@ -91,6 +91,7 @@ enum ScalarTy {
     U16,
     U32,
     U64,
+    F32,
     F64,
     Ptr(PointeeTy),
     /// Fat-pointer slice (`&[T]`, `&mut [T]`, `*const [T]`, `*mut [T]`, `&str`) lowered as `(ptr, len)`.
@@ -325,6 +326,7 @@ impl ScalarTy {
             "u16" => Some(Self::U16),
             "u32" | "char" => Some(Self::U32),
             "u64" | "usize" => Some(Self::U64),
+            "f32" => Some(Self::F32),
             "f64" => Some(Self::F64),
             "()" => Some(Self::Unit),
             _ => None,
@@ -335,12 +337,16 @@ impl ScalarTy {
         match self {
             Self::Bool | Self::I8 | Self::U8 => Some((1, 1)),
             Self::I16 | Self::U16 => Some((2, 2)),
-            Self::I32 | Self::U32 => Some((4, 4)),
+            Self::I32 | Self::U32 | Self::F32 => Some((4, 4)),
             Self::I64 | Self::U64 | Self::F64 | Self::Ptr(_) => Some((8, 8)),
             Self::Slice(_) => Some((16, 8)),
             Self::Unit => Some((0, 1)),
             Self::EnumTag => None,
         }
+    }
+
+    fn is_float(self) -> bool {
+        matches!(self, Self::F32 | Self::F64)
     }
 
     fn is_narrow_int(self) -> bool {
@@ -434,6 +440,7 @@ enum BuiltinIntOp {
     TrailingZeros,
     IsPowerOfTwo,
     NextPowerOfTwo,
+    DivCeil,
     SwapBytes,
     ToLe,
     OrdCmp,
@@ -473,6 +480,130 @@ enum BuiltinOptionOp {
     PollIsPending,
     OptionEq,
     OptionNe,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum BuiltinClosureCombinator {
+    OptionMap,
+    OptionAndThen,
+    OptionUnwrapOrElse,
+    OptionIsSomeAnd,
+    ResultMap,
+    ResultUnwrapOrElse,
+}
+
+/// Split `rest` immediately after `Prefix::<` at the matching `>::`, respecting nested `<...>`.
+/// Returns `(type_args, after_method_sep)`.
+fn split_generic_method_tail(rest: &str) -> Option<(&str, &str)> {
+    let bytes = rest.as_bytes();
+    let mut depth = 1i32;
+    for (i, &b) in bytes.iter().enumerate() {
+        match b {
+            b'<' => depth += 1,
+            b'>' => {
+                depth -= 1;
+                if depth == 0 {
+                    let after = &rest[i..];
+                    if let Some(tail) = after.strip_prefix(">::") {
+                        return Some((rest[..i].trim(), tail.trim()));
+                    }
+                    return None;
+                }
+            }
+            _ => {}
+        }
+    }
+    None
+}
+
+/// Recognize closure combinator methods on `Option<T>` and `Result<T, E>`:
+/// - `Option::<T>::{map, and_then, unwrap_or_else, is_some_and}::<...>`
+/// - `Result::<T, E>::{map, unwrap_or_else}::<...>`
+fn parse_builtin_closure_combinator_callee(callee: &str) -> Option<BuiltinClosureCombinator> {
+    let c = callee.trim();
+
+    for prefix in [
+        "core::option::Option::<",
+        "std::option::Option::<",
+        "Option::<",
+    ] {
+        if let Some(rest) = c.strip_prefix(prefix) {
+            if let Some((inner, method_tail)) = split_generic_method_tail(rest) {
+                if ScalarTy::parse(inner)
+                    .filter(|t| !matches!(t, ScalarTy::Slice(_) | ScalarTy::EnumTag))
+                    .is_some()
+                {
+                    let method = method_tail.split("::<").next().unwrap_or(method_tail).trim();
+                    return match method {
+                        "map" => Some(BuiltinClosureCombinator::OptionMap),
+                        "and_then" => Some(BuiltinClosureCombinator::OptionAndThen),
+                        "unwrap_or_else" => Some(BuiltinClosureCombinator::OptionUnwrapOrElse),
+                        "is_some_and" => Some(BuiltinClosureCombinator::OptionIsSomeAnd),
+                        _ => None,
+                    };
+                }
+            }
+        }
+    }
+
+    for prefix in [
+        "core::result::Result::<",
+        "std::result::Result::<",
+        "Result::<",
+    ] {
+        if let Some(rest) = c.strip_prefix(prefix) {
+            if let Some((inner, method_tail)) = split_generic_method_tail(rest) {
+                let parts = split_top_level_commas(inner);
+                if parts.len() == 2
+                    && ScalarTy::parse(parts[0])
+                        .filter(|t| !matches!(t, ScalarTy::Slice(_) | ScalarTy::EnumTag))
+                        .is_some()
+                    && ScalarTy::parse(parts[1])
+                        .filter(|t| !matches!(t, ScalarTy::Slice(_) | ScalarTy::EnumTag))
+                        .is_some()
+                {
+                    let method = method_tail.split("::<").next().unwrap_or(method_tail).trim();
+                    return match method {
+                        "map" => Some(BuiltinClosureCombinator::ResultMap),
+                        "unwrap_or_else" => Some(BuiltinClosureCombinator::ResultUnwrapOrElse),
+                        _ => None,
+                    };
+                }
+            }
+        }
+    }
+
+    None
+}
+
+/// Extract `{closure@...}` from a zero-sized closure argument like `const ZeroSized: {closure@file:line:col}`.
+fn parse_zero_sized_closure_arg(arg: &str) -> Option<&str> {
+    let t = arg.trim();
+    let rest = t.strip_prefix("const ZeroSized:")?.trim();
+    if rest.starts_with("{closure@") && rest.ends_with('}') {
+        Some(rest)
+    } else {
+        None
+    }
+}
+
+/// Recognize `core::bool::<impl bool>::then_some::<T>` / `std::bool::<impl bool>::then_some::<T>`.
+fn parse_builtin_bool_then_some_callee(callee: &str) -> Option<ScalarTy> {
+    let c = callee.trim();
+    for prefix in [
+        "core::bool::<impl bool>::then_some::<",
+        "std::bool::<impl bool>::then_some::<",
+        "bool::then_some::<",
+    ] {
+        if let Some(rest) = c.strip_prefix(prefix) {
+            let inner = rest.strip_suffix('>')?.trim();
+            let ty = ScalarTy::parse(inner)?;
+            if !matches!(ty, ScalarTy::Slice(_) | ScalarTy::EnumTag) {
+                return Some(ty);
+            }
+        }
+    }
+    None
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -811,6 +942,7 @@ fn parse_builtin_int_callee(callee: &str, fallback_ty: Option<ScalarTy>) -> Opti
                 "trailing_zeros" => BuiltinIntOp::TrailingZeros,
                 "is_power_of_two" if ty.is_unsigned_int() => BuiltinIntOp::IsPowerOfTwo,
                 "next_power_of_two" if ty.is_unsigned_int() => BuiltinIntOp::NextPowerOfTwo,
+                "div_ceil" if ty.is_unsigned_int() => BuiltinIntOp::DivCeil,
                 "swap_bytes" | "to_be" | "from_be" => BuiltinIntOp::SwapBytes,
                 "to_le" | "from_le" => BuiltinIntOp::ToLe,
                 "is_ascii" if matches!(ty, ScalarTy::U8 | ScalarTy::U32) => BuiltinIntOp::IsAscii,
@@ -919,6 +1051,105 @@ struct ParsedFnRaw {
     body: String,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ClosureRetTy {
+    Scalar(ScalarTy),
+    Option(ScalarTy),
+    Result(ScalarTy, ScalarTy),
+}
+
+#[derive(Debug)]
+struct ParsedClosureRaw {
+    key: String,
+    arg_param: Option<(u32, ParamTy)>,
+    ret_ty: ClosureRetTy,
+    body: String,
+}
+
+/// Extract `{closure@...}` from a closure self-parameter type (`{closure@...}`, `&{closure@...}`, `&mut {closure@...}`).
+fn extract_closure_type_key(raw: &str) -> Option<&str> {
+    let mut t = raw.trim();
+    if let Some(rest) = t.strip_prefix('&') {
+        t = rest.trim_start();
+        if t.starts_with('\'') {
+            let ws = t.find(char::is_whitespace)?;
+            t = t[ws..].trim_start();
+        }
+        if let Some(after_mut) = t.strip_prefix("mut ") {
+            t = after_mut.trim_start();
+        }
+    }
+    if t.starts_with("{closure@") && t.ends_with('}') {
+        Some(t)
+    } else {
+        None
+    }
+}
+
+/// Parse a closure MIR signature like `(_1: {closure@...}, _2: NonZero<u64>) -> u64`
+/// or `(_1: &{closure@...}) -> i64` or `(_1: {closure@...}, _2: i64) -> Option<i64>`.
+fn parse_closure_signature(
+    params_inner: &str,
+    ret_part: &str,
+) -> Result<(String, Option<(u32, ParamTy)>, ClosureRetTy), String> {
+    let inner = params_inner.trim();
+    let parts = split_top_level_commas(inner);
+    if parts.is_empty() || parts.len() > 2 {
+        return Err("closure must have 1 or 2 params".into());
+    }
+    let p0 = parts[0].trim();
+    let colon0 = p0.find(':').ok_or_else(|| "malformed closure self param".to_string())?;
+    let lhs0 = p0[..colon0].trim();
+    let rhs0 = p0[colon0 + 1..].trim();
+    if parse_local_index(lhs0) != Some(1) {
+        return Err("closure self param must be _1".into());
+    }
+    let key = extract_closure_type_key(rhs0)
+        .ok_or_else(|| format!("not a closure self type '{rhs0}'"))?
+        .to_string();
+
+    let arg_param = if parts.len() == 2 {
+        let p1 = parts[1].trim();
+        let colon1 = p1.find(':').ok_or_else(|| "malformed closure arg param".to_string())?;
+        let lhs1 = p1[..colon1].trim();
+        let rhs1 = p1[colon1 + 1..].trim();
+        let idx = parse_local_index(lhs1)
+            .ok_or_else(|| format!("expected local `_N` in closure param '{p1}'"))?;
+        let pty = ParamTy::parse(rhs1)
+            .ok_or_else(|| format!("unsupported closure param type '{rhs1}'"))?;
+        if pty.abi_reg_count() > 2 {
+            return Err(format!("closure param type '{rhs1}' exceeds 2 regs"));
+        }
+        Some((idx, pty))
+    } else {
+        None
+    };
+
+    let ret_trim = ret_part.trim();
+    let ret_ty = if ret_trim.is_empty() {
+        ClosureRetTy::Scalar(ScalarTy::Unit)
+    } else if let Some(arrow) = ret_trim.find("->") {
+        let after = ret_trim[arrow + 2..].trim();
+        let ty_str = after.split("where").next().unwrap_or(after).trim();
+        if let Some(inner) = parse_option_type(ty_str) {
+            ClosureRetTy::Option(inner)
+        } else if let Some((ok_ty, err_ty)) = parse_result_type(ty_str) {
+            ClosureRetTy::Result(ok_ty, err_ty)
+        } else {
+            let ty = ScalarTy::parse(ty_str)
+                .ok_or_else(|| format!("unsupported closure return type '{ty_str}'"))?;
+            if matches!(ty, ScalarTy::Slice(_) | ScalarTy::EnumTag) {
+                return Err(format!("unsupported closure return type '{ty_str}'"));
+            }
+            ClosureRetTy::Scalar(ty)
+        }
+    } else {
+        ClosureRetTy::Scalar(ScalarTy::Unit)
+    };
+
+    Ok((key, arg_param, ret_ty))
+}
+
 /// Strip `// ...` line comments outside of string literals.
 fn strip_line_comment(line: &str) -> &str {
     let bytes = line.as_bytes();
@@ -1016,10 +1247,11 @@ fn strip_fn_prefix(trimmed: &str) -> Option<&str> {
 }
 
 /// Extract all top-level `fn <name>(...) ... { ... }` blocks from `rustc --emit=mir` text.
-/// Returns `(compatible_fns, total_top_level_fns)`.
+/// Returns `(compatible_fns, closure_map, total_top_level_fns)`.
 /// Functions with unsupported/non-scalar signatures are skipped cleanly without aborting.
-fn extract_functions(text: &str) -> (Vec<ParsedFnRaw>, usize) {
+fn extract_functions(text: &str) -> (Vec<ParsedFnRaw>, HashMap<String, ParsedClosureRaw>, usize) {
     let mut funcs = Vec::new();
+    let mut closures: HashMap<String, ParsedClosureRaw> = HashMap::new();
     let mut total_fns = 0usize;
     let bytes = text.as_bytes();
     let len = bytes.len();
@@ -1214,6 +1446,19 @@ fn extract_functions(text: &str) -> (Vec<ParsedFnRaw>, usize) {
                                                         body,
                                                     });
                                                 }
+                                            } else if let Ok((key, arg_param, ret_ty)) =
+                                                parse_closure_signature(params_str, ret_part)
+                                            {
+                                                let body = text[brace_start + 1..be].to_string();
+                                                closures.insert(
+                                                    key.clone(),
+                                                    ParsedClosureRaw {
+                                                        key,
+                                                        arg_param,
+                                                        ret_ty,
+                                                        body,
+                                                    },
+                                                );
                                             }
                                         }
                                     }
@@ -1230,7 +1475,7 @@ fn extract_functions(text: &str) -> (Vec<ParsedFnRaw>, usize) {
         pos = if line_end < len { line_end + 1 } else { len };
     }
 
-    (funcs, total_fns)
+    (funcs, closures, total_fns)
 }
 
 /// Parse parameter locals + types (scalars, fat-pointer slices, small flat tuples)
@@ -1354,6 +1599,31 @@ fn is_f64_const(s: &str) -> bool {
     !is_radix && s.ends_with("f64")
 }
 
+/// Check whether a MIR constant operand is an `f32` literal or named `f32` constant.
+fn is_f32_const(s: &str) -> bool {
+    let s = s.trim();
+    let s = s.strip_prefix("const ").unwrap_or(s).trim();
+    if matches!(
+        s,
+        "f32::INFINITY" | "f32::NEG_INFINITY" | "f32::NAN" | "f32::MIN" | "f32::MAX"
+    ) {
+        return true;
+    }
+    let is_radix = s.starts_with("0x")
+        || s.starts_with("0X")
+        || s.starts_with("-0x")
+        || s.starts_with("-0X")
+        || s.starts_with("0b")
+        || s.starts_with("0B")
+        || s.starts_with("0o")
+        || s.starts_with("0O");
+    !is_radix && s.ends_with("f32")
+}
+
+fn is_float_const(s: &str) -> bool {
+    is_f64_const(s) || is_f32_const(s)
+}
+
 /// Parse an integer/bool/char/f64/named MIR constant like:
 /// `const 42_i64`, `const -1_i64`, `const 0xff_u32`, `const true`, `const false`,
 /// `const 0_usize`, `const i64::MIN`, `const 'a'`, `const 0.5f64`, `const ()`, or bare `42`.
@@ -1402,6 +1672,11 @@ fn parse_mir_const(s: &str) -> Result<i64, String> {
         "f64::NAN" => return Ok(f64::NAN.to_bits() as i64),
         "f64::MIN" => return Ok(f64::MIN.to_bits() as i64),
         "f64::MAX" => return Ok(f64::MAX.to_bits() as i64),
+        "f32::INFINITY" => return Ok((f32::INFINITY as f64).to_bits() as i64),
+        "f32::NEG_INFINITY" => return Ok((f32::NEG_INFINITY as f64).to_bits() as i64),
+        "f32::NAN" => return Ok((f32::NAN as f64).to_bits() as i64),
+        "f32::MIN" => return Ok((f32::MIN as f64).to_bits() as i64),
+        "f32::MAX" => return Ok((f32::MAX as f64).to_bits() as i64),
         "i8::MIN" => return Ok(i8::MIN as i64),
         "i8::MAX" => return Ok(i8::MAX as i64),
         "u8::MIN" => return Ok(0),
@@ -1428,6 +1703,15 @@ fn parse_mir_const(s: &str) -> Result<i64, String> {
             .parse::<f64>()
             .map(|v| v.to_bits() as i64)
             .map_err(|e| format!("invalid f64 MIR const '{s}': {e}"));
+    }
+
+    if is_f32_const(s) {
+        let num_part = s.strip_suffix("f32").unwrap().trim_end_matches('_');
+        let clean: String = num_part.chars().filter(|&c| c != '_').collect();
+        return clean
+            .parse::<f32>()
+            .map(|v| (v as f64).to_bits() as i64)
+            .map_err(|e| format!("invalid f32 MIR const '{s}': {e}"));
     }
 
     if s.starts_with('\'') && s.ends_with('\'') {
@@ -1550,18 +1834,24 @@ fn extract_downcast_place(t: &str) -> Option<PlaceRef> {
         return None;
     }
     let mut inner = t.trim();
-    // Split optional trailing `: Type`
+    // Split optional trailing `: Type` (finding the single `:`, not `::` in paths like `std::num::NonZero<u64>`)
     let mut ty_hint = None;
-    if let Some(colon) = inner.rfind(':') {
-        // Ensure the colon is not inside `::`
-        let bytes = inner.as_bytes();
-        let is_double = (colon > 0 && bytes[colon - 1] == b':')
-            || (colon + 1 < bytes.len() && bytes[colon + 1] == b':');
-        if !is_double {
-            let ty_part = inner[colon + 1..].trim();
-            ty_hint = ScalarTy::parse(ty_part);
-            inner = inner[..colon].trim();
+    let bytes = inner.as_bytes();
+    let mut single_colon = None;
+    for i in 0..bytes.len() {
+        if bytes[i] == b':' {
+            let prev_colon = i > 0 && bytes[i - 1] == b':';
+            let next_colon = i + 1 < bytes.len() && bytes[i + 1] == b':';
+            if !prev_colon && !next_colon {
+                single_colon = Some(i);
+                break;
+            }
         }
+    }
+    if let Some(colon) = single_colon {
+        let ty_part = inner[colon + 1..].trim();
+        ty_hint = ScalarTy::parse(ty_part);
+        inner = inner[..colon].trim();
     }
     // Expect `(_N as VariantName).<field_idx>`
     let dot = inner.rfind('.')?;
@@ -2136,6 +2426,7 @@ fn fold_const_cast(val: i64, target_ty: ScalarTy) -> i64 {
         ScalarTy::I32 => (val as i32) as i64,
         ScalarTy::I64
         | ScalarTy::U64
+        | ScalarTy::F32
         | ScalarTy::F64
         | ScalarTy::Ptr(_)
         | ScalarTy::Slice(_)
@@ -2160,7 +2451,57 @@ struct LoweredFn {
     call_sites: Vec<(usize, String)>,
 }
 
-struct FnLowerer {
+/// Shift all register operands in a `MirInst` by `offset` (used when splicing an inlined closure).
+fn remap_inst_regs(inst: &mut MirInst, offset: u16) {
+    let op = inst.op;
+    if op == MirOp::Nop as u16 || op == MirOp::Label as u16 || op == MirOp::Jmp as u16 {
+        return;
+    }
+    if op == MirOp::ConstI64 as u16 || op == MirOp::Param as u16 || op == MirOp::Call as u16 {
+        inst.dst = inst.dst.saturating_add(offset);
+        return;
+    }
+    if op == MirOp::BrIfZero as u16 || op == MirOp::Ret as u16 || op == MirOp::Arg as u16 {
+        inst.lhs = inst.lhs.saturating_add(offset);
+        return;
+    }
+    if op == MirOp::Copy as u16
+        || op == MirOp::Neg as u16
+        || op == MirOp::I64ToF64 as u16
+        || op == MirOp::F64ToI64 as u16
+        || op == MirOp::Load8 as u16
+        || op == MirOp::Load32 as u16
+    {
+        inst.dst = inst.dst.saturating_add(offset);
+        inst.lhs = inst.lhs.saturating_add(offset);
+        return;
+    }
+    if op == MirOp::Store8 as u16 || op == MirOp::Store32 as u16 {
+        inst.lhs = inst.lhs.saturating_add(offset);
+        inst.rhs = inst.rhs.saturating_add(offset);
+        return;
+    }
+    // Binary ops, Load64, Store64, FAdd64/FSub64/FMul64/FDiv64/FCmpLt64: all three are registers.
+    inst.dst = inst.dst.saturating_add(offset);
+    inst.lhs = inst.lhs.saturating_add(offset);
+    inst.rhs = inst.rhs.saturating_add(offset);
+}
+
+struct LoweredClosure {
+    entry_bb: u32,
+    arg_regs: Vec<u16>,
+    arg_tys: Vec<ScalarTy>,
+    ret_regs: Vec<u16>,
+    ret_ty: ClosureRetTy,
+    reg_count: u16,
+    blocks: Vec<LoweredBlock>,
+}
+
+struct FnLowerer<'a> {
+    closures: &'a HashMap<String, ParsedClosureRaw>,
+    inline_depth: usize,
+    next_synth_bb: u32,
+    inlined_blocks: Vec<LoweredBlock>,
     local_to_reg: HashMap<u32, u16>,
     local_types: HashMap<u32, ScalarTy>,
     /// Raw declared type string per local (e.g. `"Acc"`, `"Pair"`, `"(i64, i64)"`) for SROA matching.
@@ -2188,9 +2529,13 @@ struct FnLowerer {
     cur_calls: Vec<(usize, String)>,
 }
 
-impl FnLowerer {
-    fn new() -> Self {
+impl<'a> FnLowerer<'a> {
+    fn new(closures: &'a HashMap<String, ParsedClosureRaw>, inline_depth: usize) -> Self {
         Self {
+            closures,
+            inline_depth,
+            next_synth_bb: 100_000,
+            inlined_blocks: Vec::new(),
             local_to_reg: HashMap::new(),
             local_types: HashMap::new(),
             local_raw_types: HashMap::new(),
@@ -2268,6 +2613,7 @@ impl FnLowerer {
             }
             ScalarTy::I64
             | ScalarTy::U64
+            | ScalarTy::F32
             | ScalarTy::F64
             | ScalarTy::Ptr(_)
             | ScalarTy::Slice(_)
@@ -3366,6 +3712,125 @@ impl FnLowerer {
                 self.emit_normalize(dst, res, ty);
                 Ok(())
             }
+            BuiltinIntOp::DivCeil => {
+                if args.len() != 2 {
+                    return Err(format!("div_ceil expects 2 args, got {}", args.len()));
+                }
+                let zero = self.emit_const(0);
+                if ty != ScalarTy::U64 {
+                    let a = self.emit_zero_extend_width(args[0], ty);
+                    let b = self.emit_zero_extend_width(args[1], ty);
+                    let q = self.alloc_tmp();
+                    let r = self.alloc_tmp();
+                    let has_rem = self.alloc_tmp();
+                    let res = self.alloc_tmp();
+                    self.cur_insts.push(MirInst::new(MirOp::Div, q, a, b, 0));
+                    self.cur_insts.push(MirInst::new(MirOp::Rem, r, a, b, 0));
+                    self.cur_insts
+                        .push(MirInst::new(MirOp::CmpNe, has_rem, r, zero, 0));
+                    self.cur_insts
+                        .push(MirInst::new(MirOp::Add, res, q, has_rem, 0));
+                    self.emit_normalize(dst, res, ty);
+                    return Ok(());
+                }
+                // Exact branchless unsigned 64-bit `a.div_ceil(b)` (for all `b > 0`).
+                let a = args[0];
+                let b = args[1];
+                let one = self.emit_const(1);
+                let two = self.emit_const(2);
+
+                // Case 1: b >= 2^63 (signed b < 0)
+                // If a == 0 => 0; else if a <= b (unsigned) => 1; else => 2.
+                let b_is_neg = self.alloc_tmp();
+                self.cur_insts
+                    .push(MirInst::new(MirOp::CmpLt, b_is_neg, b, zero, 0));
+                let a_is_zero = self.alloc_tmp();
+                self.cur_insts
+                    .push(MirInst::new(MirOp::CmpEq, a_is_zero, a, zero, 0));
+                let b_lt_a = self.emit_ult64(b, a);
+                let nz_big_res = self.alloc_tmp();
+                self.emit_select(nz_big_res, b_lt_a, two, one);
+                let res_big_b = self.alloc_tmp();
+                self.emit_select(res_big_b, a_is_zero, zero, nz_big_res);
+
+                // Guard signed Div/Rem when b < 0 (use safe_b = 1)
+                let safe_b = self.alloc_tmp();
+                self.emit_select(safe_b, b_is_neg, one, b);
+
+                // Case 2: b < 2^63 and a < 2^63 (both non-negative signed)
+                let a_is_neg = self.alloc_tmp();
+                self.cur_insts
+                    .push(MirInst::new(MirOp::CmpLt, a_is_neg, a, zero, 0));
+                let safe_a = self.alloc_tmp();
+                self.emit_select(safe_a, a_is_neg, zero, a);
+                let q_pos = self.alloc_tmp();
+                let r_pos = self.alloc_tmp();
+                let has_r_pos = self.alloc_tmp();
+                let res_pos = self.alloc_tmp();
+                self.cur_insts
+                    .push(MirInst::new(MirOp::Div, q_pos, safe_a, safe_b, 0));
+                self.cur_insts
+                    .push(MirInst::new(MirOp::Rem, r_pos, safe_a, safe_b, 0));
+                self.cur_insts
+                    .push(MirInst::new(MirOp::CmpNe, has_r_pos, r_pos, zero, 0));
+                self.cur_insts
+                    .push(MirInst::new(MirOp::Add, res_pos, q_pos, has_r_pos, 0));
+
+                // Case 3: b < 2^63 and a >= 2^63:
+                // a_half = a >>> 1 (< 2^63), q1 = a_half / safe_b, r1 = a_half % safe_b
+                // q = 2*q1, r = 2*r1 + (a & 1); if r >= safe_b { q += 1; r -= safe_b; }
+                // res = (b == 1) ? a : q + (r != 0)
+                let a_half = self.alloc_tmp();
+                self.emit_lshr(a_half, a, one, ScalarTy::U64, Some(1));
+                let q1 = self.alloc_tmp();
+                let r1 = self.alloc_tmp();
+                self.cur_insts
+                    .push(MirInst::new(MirOp::Div, q1, a_half, safe_b, 0));
+                self.cur_insts
+                    .push(MirInst::new(MirOp::Rem, r1, a_half, safe_b, 0));
+                let q2 = self.alloc_tmp();
+                let r2 = self.alloc_tmp();
+                let a_lsb = self.alloc_tmp();
+                let r_full = self.alloc_tmp();
+                self.cur_insts
+                    .push(MirInst::new(MirOp::Shl, q2, q1, one, 0));
+                self.cur_insts
+                    .push(MirInst::new(MirOp::Shl, r2, r1, one, 0));
+                self.cur_insts
+                    .push(MirInst::new(MirOp::BitAnd, a_lsb, a, one, 0));
+                self.cur_insts
+                    .push(MirInst::new(MirOp::Add, r_full, r2, a_lsb, 0));
+
+                let r_lt_b = self.emit_ult64(r_full, safe_b);
+                let r_ge_b = self.alloc_tmp();
+                self.cur_insts
+                    .push(MirInst::new(MirOp::CmpEq, r_ge_b, r_lt_b, zero, 0));
+                let q_adj = self.alloc_tmp();
+                let r_sub = self.alloc_tmp();
+                let r_adj = self.alloc_tmp();
+                self.cur_insts
+                    .push(MirInst::new(MirOp::Add, q_adj, q2, r_ge_b, 0));
+                self.cur_insts
+                    .push(MirInst::new(MirOp::Sub, r_sub, r_full, safe_b, 0));
+                self.emit_select(r_adj, r_ge_b, r_sub, r_full);
+                let has_r_big = self.alloc_tmp();
+                let q_ceil_big = self.alloc_tmp();
+                self.cur_insts
+                    .push(MirInst::new(MirOp::CmpNe, has_r_big, r_adj, zero, 0));
+                self.cur_insts
+                    .push(MirInst::new(MirOp::Add, q_ceil_big, q_adj, has_r_big, 0));
+
+                let b_is_one = self.alloc_tmp();
+                self.cur_insts
+                    .push(MirInst::new(MirOp::CmpEq, b_is_one, b, one, 0));
+                let res_big_a = self.alloc_tmp();
+                self.emit_select(res_big_a, b_is_one, a, q_ceil_big);
+
+                let res_small_b = self.alloc_tmp();
+                self.emit_select(res_small_b, a_is_neg, res_big_a, res_pos);
+                self.emit_select(dst, b_is_neg, res_big_b, res_small_b);
+                Ok(())
+            }
             BuiltinIntOp::ToLe => {
                 if args.len() != 1 {
                     return Err(format!("to_le/from_le expects 1 arg, got {}", args.len()));
@@ -4205,6 +4670,375 @@ impl FnLowerer {
         Err(format!("unsupported MIR operand '{t}'"))
     }
 
+    /// Inline a zero-sized closure combinator (`Option::map`, `Option::and_then`,
+    /// `Option::unwrap_or_else`, `Option::is_some_and`, `Result::map`, `Result::unwrap_or_else`)
+    /// directly into the caller's CFG, splicing the closure's lowered basic blocks.
+    fn emit_inlined_closure_combinator(
+        &mut self,
+        dst_local: u32,
+        comb: BuiltinClosureCombinator,
+        opt_arg: &str,
+        closure_key: &str,
+        bb_cont: u32,
+    ) -> Result<(), String> {
+        if self.inline_depth >= 8 {
+            return Err("closure inlining recursion limit exceeded".into());
+        }
+        let closure = self
+            .closures
+            .get(closure_key)
+            .ok_or_else(|| format!("unknown zero-sized closure '{closure_key}'"))?;
+
+        // Extract receiver `(tag_reg, payload_reg)` from `opt_arg`
+        let recv_place = extract_place(opt_arg)
+            .ok_or_else(|| format!("unsupported combinator receiver '{opt_arg}'"))?;
+        if recv_place.field.is_some() {
+            return Err(format!("unexpected field projection on combinator receiver '{opt_arg}'"));
+        }
+        let recv_loc = self
+            .ref_alias
+            .get(&recv_place.local)
+            .copied()
+            .unwrap_or(recv_place.local);
+        if self.sroa_arity.get(&recv_loc) != Some(&2) && !self.enum_sroa_locals.contains(&recv_loc) {
+            return Err(format!("combinator receiver _{recv_loc} is not an SROA Option/Result"));
+        }
+        let recv_tag = self.reg_for_field(recv_loc, 0)?;
+        let recv_payload = self.reg_for_field(recv_loc, 1)?;
+
+        // Lower closure body into its own fresh blocks
+        let lc = lower_closure_blocks(closure, self.closures, self.inline_depth + 1)?;
+        if lc.blocks.is_empty() {
+            return Err(format!("closure '{closure_key}' has no basic blocks"));
+        }
+
+        // Validate arg/return arity compatibility
+        match comb {
+            BuiltinClosureCombinator::OptionUnwrapOrElse => {
+                if !lc.arg_regs.is_empty() {
+                    return Err("Option::unwrap_or_else closure must take 0 args".into());
+                }
+                if lc.ret_regs.len() != 1 {
+                    return Err("Option::unwrap_or_else closure must return a scalar".into());
+                }
+            }
+            BuiltinClosureCombinator::OptionMap
+            | BuiltinClosureCombinator::OptionIsSomeAnd
+            | BuiltinClosureCombinator::ResultMap
+            | BuiltinClosureCombinator::ResultUnwrapOrElse => {
+                if lc.arg_regs.len() != 1 {
+                    return Err("combinator closure must take 1 scalar arg".into());
+                }
+                if lc.ret_regs.len() != 1 {
+                    return Err("combinator closure must return a scalar".into());
+                }
+            }
+            BuiltinClosureCombinator::OptionAndThen => {
+                if lc.arg_regs.len() != 1 {
+                    return Err("Option::and_then closure must take 1 scalar arg".into());
+                }
+                if lc.ret_regs.len() != 2 || !matches!(lc.ret_ty, ClosureRetTy::Option(_)) {
+                    return Err("Option::and_then closure must return Option<U>".into());
+                }
+            }
+        }
+
+        // Reserve register range and synthetic basic block IDs in caller
+        let reg_offset = self.next_reg;
+        self.next_reg = self
+            .next_reg
+            .checked_add(lc.reg_count)
+            .ok_or_else(|| "register overflow while inlining closure".to_string())?;
+
+        let mut bb_map: HashMap<u32, u32> = HashMap::new();
+        for blk in &lc.blocks {
+            let synth = self.next_synth_bb;
+            self.next_synth_bb += 1;
+            bb_map.insert(blk.bb, synth);
+        }
+        let closure_entry_bb = bb_map[&lc.entry_bb];
+        let zero = self.emit_const(0);
+
+        // Emit branch preamble in caller's current block and determine return destination regs
+        let ret_dst_regs: Vec<u16> = match comb {
+            BuiltinClosureCombinator::OptionMap => {
+                let dst_tag = self.reg_for_field(dst_local, 0)?;
+                let dst_payload = self.reg_for_field(dst_local, 1)?;
+                self.sroa_arity.insert(dst_local, 2);
+                self.sroa_field_types.insert((dst_local, 0), ScalarTy::I64);
+                if let ClosureRetTy::Scalar(rty) = lc.ret_ty {
+                    self.sroa_field_types.insert((dst_local, 1), rty);
+                }
+                self.enum_sroa_locals.insert(dst_local);
+
+                self.cur_insts
+                    .push(MirInst::new(MirOp::Copy, dst_tag, recv_tag, 0, 0));
+                self.cur_insts
+                    .push(MirInst::new(MirOp::ConstI64, dst_payload, 0, 0, 0));
+                self.cur_insts
+                    .push(MirInst::new(MirOp::BrIfZero, 0, recv_tag, 0, bb_cont as i64));
+                let arg_dst = lc.arg_regs[0].saturating_add(reg_offset);
+                self.cur_insts
+                    .push(MirInst::new(MirOp::Copy, arg_dst, recv_payload, 0, 0));
+                if let Some(&aty) = lc.arg_tys.first() {
+                    if aty.is_narrow_int() || aty == ScalarTy::Bool {
+                        self.emit_normalize(arg_dst, arg_dst, aty);
+                    }
+                }
+                self.cur_insts
+                    .push(MirInst::new(MirOp::Jmp, 0, 0, 0, closure_entry_bb as i64));
+                vec![dst_payload]
+            }
+            BuiltinClosureCombinator::OptionAndThen => {
+                let dst_tag = self.reg_for_field(dst_local, 0)?;
+                let dst_payload = self.reg_for_field(dst_local, 1)?;
+                self.sroa_arity.insert(dst_local, 2);
+                self.sroa_field_types.insert((dst_local, 0), ScalarTy::I64);
+                if let ClosureRetTy::Option(inner) = lc.ret_ty {
+                    self.sroa_field_types.insert((dst_local, 1), inner);
+                }
+                self.enum_sroa_locals.insert(dst_local);
+
+                self.cur_insts
+                    .push(MirInst::new(MirOp::ConstI64, dst_tag, 0, 0, 0));
+                self.cur_insts
+                    .push(MirInst::new(MirOp::ConstI64, dst_payload, 0, 0, 0));
+                self.cur_insts
+                    .push(MirInst::new(MirOp::BrIfZero, 0, recv_tag, 0, bb_cont as i64));
+                let arg_dst = lc.arg_regs[0].saturating_add(reg_offset);
+                self.cur_insts
+                    .push(MirInst::new(MirOp::Copy, arg_dst, recv_payload, 0, 0));
+                if let Some(&aty) = lc.arg_tys.first() {
+                    if aty.is_narrow_int() || aty == ScalarTy::Bool {
+                        self.emit_normalize(arg_dst, arg_dst, aty);
+                    }
+                }
+                self.cur_insts
+                    .push(MirInst::new(MirOp::Jmp, 0, 0, 0, closure_entry_bb as i64));
+                vec![dst_tag, dst_payload]
+            }
+            BuiltinClosureCombinator::OptionUnwrapOrElse => {
+                let dst_reg = self.reg_for_local(dst_local);
+                self.cur_insts
+                    .push(MirInst::new(MirOp::Copy, dst_reg, recv_payload, 0, 0));
+                let is_none = self.alloc_tmp();
+                self.cur_insts
+                    .push(MirInst::new(MirOp::CmpEq, is_none, recv_tag, zero, 0));
+                self.cur_insts
+                    .push(MirInst::new(MirOp::BrIfZero, 0, is_none, 0, bb_cont as i64));
+                self.cur_insts
+                    .push(MirInst::new(MirOp::Jmp, 0, 0, 0, closure_entry_bb as i64));
+                vec![dst_reg]
+            }
+            BuiltinClosureCombinator::OptionIsSomeAnd => {
+                let dst_reg = self.reg_for_local(dst_local);
+                self.cur_insts
+                    .push(MirInst::new(MirOp::ConstI64, dst_reg, 0, 0, 0));
+                self.cur_insts
+                    .push(MirInst::new(MirOp::BrIfZero, 0, recv_tag, 0, bb_cont as i64));
+                let arg_dst = lc.arg_regs[0].saturating_add(reg_offset);
+                self.cur_insts
+                    .push(MirInst::new(MirOp::Copy, arg_dst, recv_payload, 0, 0));
+                if let Some(&aty) = lc.arg_tys.first() {
+                    if aty.is_narrow_int() || aty == ScalarTy::Bool {
+                        self.emit_normalize(arg_dst, arg_dst, aty);
+                    }
+                }
+                self.cur_insts
+                    .push(MirInst::new(MirOp::Jmp, 0, 0, 0, closure_entry_bb as i64));
+                vec![dst_reg]
+            }
+            BuiltinClosureCombinator::ResultMap => {
+                let dst_tag = self.reg_for_field(dst_local, 0)?;
+                let dst_payload = self.reg_for_field(dst_local, 1)?;
+                self.sroa_arity.insert(dst_local, 2);
+                self.sroa_field_types.insert((dst_local, 0), ScalarTy::I64);
+                if let ClosureRetTy::Scalar(rty) = lc.ret_ty {
+                    self.sroa_field_types.insert((dst_local, 1), rty);
+                }
+                self.enum_sroa_locals.insert(dst_local);
+
+                self.cur_insts
+                    .push(MirInst::new(MirOp::Copy, dst_tag, recv_tag, 0, 0));
+                self.cur_insts
+                    .push(MirInst::new(MirOp::Copy, dst_payload, recv_payload, 0, 0));
+                let is_ok = self.alloc_tmp();
+                self.cur_insts
+                    .push(MirInst::new(MirOp::CmpEq, is_ok, recv_tag, zero, 0));
+                self.cur_insts
+                    .push(MirInst::new(MirOp::BrIfZero, 0, is_ok, 0, bb_cont as i64));
+                let arg_dst = lc.arg_regs[0].saturating_add(reg_offset);
+                self.cur_insts
+                    .push(MirInst::new(MirOp::Copy, arg_dst, recv_payload, 0, 0));
+                if let Some(&aty) = lc.arg_tys.first() {
+                    if aty.is_narrow_int() || aty == ScalarTy::Bool {
+                        self.emit_normalize(arg_dst, arg_dst, aty);
+                    }
+                }
+                self.cur_insts
+                    .push(MirInst::new(MirOp::Jmp, 0, 0, 0, closure_entry_bb as i64));
+                vec![dst_payload]
+            }
+            BuiltinClosureCombinator::ResultUnwrapOrElse => {
+                let dst_reg = self.reg_for_local(dst_local);
+                self.cur_insts
+                    .push(MirInst::new(MirOp::Copy, dst_reg, recv_payload, 0, 0));
+                // tag == 0 means Ok -> skip closure; tag != 0 means Err -> run closure with Err payload
+                self.cur_insts
+                    .push(MirInst::new(MirOp::BrIfZero, 0, recv_tag, 0, bb_cont as i64));
+                let arg_dst = lc.arg_regs[0].saturating_add(reg_offset);
+                self.cur_insts
+                    .push(MirInst::new(MirOp::Copy, arg_dst, recv_payload, 0, 0));
+                if let Some(&aty) = lc.arg_tys.first() {
+                    if aty.is_narrow_int() || aty == ScalarTy::Bool {
+                        self.emit_normalize(arg_dst, arg_dst, aty);
+                    }
+                }
+                self.cur_insts
+                    .push(MirInst::new(MirOp::Jmp, 0, 0, 0, closure_entry_bb as i64));
+                vec![dst_reg]
+            }
+        };
+
+        // Splice remapped closure blocks into `self.inlined_blocks`
+        for blk in lc.blocks {
+            let new_bb = bb_map[&blk.bb];
+            let mut new_insts = Vec::with_capacity(blk.insts.len() + 2);
+            for mut inst in blk.insts {
+                if inst.op == MirOp::Ret as u16 {
+                    for (&dst_r, &src_r) in ret_dst_regs.iter().zip(lc.ret_regs.iter()) {
+                        let mapped_src = src_r.saturating_add(reg_offset);
+                        new_insts.push(MirInst::new(MirOp::Copy, dst_r, mapped_src, 0, 0));
+                    }
+                    new_insts.push(MirInst::new(MirOp::Jmp, 0, 0, 0, bb_cont as i64));
+                } else {
+                    remap_inst_regs(&mut inst, reg_offset);
+                    if inst.op == MirOp::Jmp as u16 || inst.op == MirOp::BrIfZero as u16 {
+                        let old_target = inst.imm as u32;
+                        let &mapped_target = bb_map.get(&old_target).ok_or_else(|| {
+                            format!("jump to undefined bb{old_target} in closure '{closure_key}'")
+                        })?;
+                        inst.imm = mapped_target as i64;
+                    }
+                    new_insts.push(inst);
+                }
+            }
+            self.inlined_blocks.push(LoweredBlock {
+                bb: new_bb,
+                insts: new_insts,
+                call_sites: blk.call_sites,
+            });
+        }
+
+        Ok(())
+    }
+
+    /// Parse and lower all local declarations and `bbN: { ... }` blocks from a raw MIR body string.
+    fn lower_body_text(&mut self, body: &str) -> Result<(), String> {
+        let mut in_bb = false;
+        let mut cur_bb = 0u32;
+        let mut skip_cleanup_bb = false;
+        let mut stmt_buf = String::new();
+
+        for raw_line in body.lines() {
+            let line = strip_line_comment(raw_line).trim();
+            if line.is_empty() {
+                continue;
+            }
+
+            if !in_bb {
+                if let Some(rest) = line
+                    .strip_prefix("let mut ")
+                    .or_else(|| line.strip_prefix("let "))
+                {
+                    if let Some(colon) = rest.find(':') {
+                        let lhs = rest[..colon].trim();
+                        let ty_str = rest[colon + 1..].trim().trim_end_matches(';').trim();
+                        if let Some(loc) = parse_local_index(lhs) {
+                            self.local_raw_types.insert(loc, ty_str.to_string());
+                            if let Some(ty) = ScalarTy::parse(ty_str) {
+                                self.local_types.insert(loc, ty);
+                            } else if let Some(inner) = parse_option_type(ty_str) {
+                                self.sroa_arity.insert(loc, 2);
+                                self.sroa_field_types.insert((loc, 0), ScalarTy::I64);
+                                self.sroa_field_types.insert((loc, 1), inner);
+                                self.enum_sroa_locals.insert(loc);
+                            } else if let Some((ok_ty, _err_ty)) = parse_result_type(ty_str) {
+                                self.sroa_arity.insert(loc, 2);
+                                self.sroa_field_types.insert((loc, 0), ScalarTy::I64);
+                                self.sroa_field_types.insert((loc, 1), ok_ty);
+                                self.enum_sroa_locals.insert(loc);
+                            } else if let Some(inner) = parse_poll_type(ty_str) {
+                                self.sroa_arity.insert(loc, 2);
+                                self.sroa_field_types.insert((loc, 0), ScalarTy::I64);
+                                self.sroa_field_types.insert((loc, 1), inner);
+                                self.enum_sroa_locals.insert(loc);
+                            } else if let Some(ty) = parse_range_type(ty_str) {
+                                self.sroa_arity.insert(loc, 2);
+                                self.sroa_field_types.insert((loc, 0), ty);
+                                self.sroa_field_types.insert((loc, 1), ty);
+                            } else if let Some(fields) = parse_tuple_type(ty_str) {
+                                self.sroa_arity.insert(loc, fields.len() as u32);
+                                for (f_idx, f_ty) in fields.into_iter().enumerate() {
+                                    self.sroa_field_types.insert((loc, f_idx as u32), f_ty);
+                                }
+                            }
+                        }
+                    }
+                    continue;
+                }
+
+                if line.starts_with("bb") && line.ends_with('{') {
+                    let bb_tok: String = line
+                        .chars()
+                        .take_while(|c| c.is_ascii_alphanumeric())
+                        .collect();
+                    let bb = parse_bb_index(&bb_tok)
+                        .ok_or_else(|| format!("invalid basic block header '{line}'"))?;
+                    in_bb = true;
+                    cur_bb = bb;
+                    skip_cleanup_bb = line.contains("(cleanup)");
+                    self.cur_insts.clear();
+                    self.cur_calls.clear();
+                    stmt_buf.clear();
+                }
+            } else {
+                if line == "}" {
+                    if !skip_cleanup_bb {
+                        if !stmt_buf.trim().is_empty() {
+                            self.lower_statement(&stmt_buf)?;
+                            stmt_buf.clear();
+                        }
+                        let insts = std::mem::take(&mut self.cur_insts);
+                        let call_sites = std::mem::take(&mut self.cur_calls);
+                        self.blocks.push(LoweredBlock {
+                            bb: cur_bb,
+                            insts,
+                            call_sites,
+                        });
+                    } else {
+                        stmt_buf.clear();
+                    }
+                    in_bb = false;
+                    skip_cleanup_bb = false;
+                    continue;
+                }
+                if skip_cleanup_bb {
+                    continue;
+                }
+                if !stmt_buf.is_empty() {
+                    stmt_buf.push(' ');
+                }
+                stmt_buf.push_str(line);
+                if line.ends_with(';') {
+                    self.lower_statement(&stmt_buf)?;
+                    stmt_buf.clear();
+                }
+            }
+        }
+        Ok(())
+    }
+
     /// Extract a target basic block after a keyword like `"success:"`, `"return:"`, or `"real:"`.
     fn extract_named_bb(rhs: &str, key: &str) -> Option<u32> {
         let pos = rhs.find(key)?;
@@ -4544,6 +5378,28 @@ impl FnLowerer {
                     let args_inner = &call_part[lp + 1..call_part.len() - 1];
                     let raw_args = split_top_level_commas(args_inner);
 
+                    // Zero-sized closure combinators: `Option::{map, and_then, unwrap_or_else, is_some_and}`,
+                    // `Result::{map, unwrap_or_else}` with `const ZeroSized: {closure@...}`.
+                    if dst_place.field.is_none() && raw_args.len() == 2 {
+                        if let (Some(comb), Some(closure_key)) = (
+                            parse_builtin_closure_combinator_callee(callee),
+                            parse_zero_sized_closure_arg(raw_args[1]),
+                        ) {
+                            let bb_cont = Self::extract_named_bb(cont_part, "return:")
+                                .ok_or_else(|| {
+                                    format!("combinator '{callee}' missing return target")
+                                })?;
+                            self.emit_inlined_closure_combinator(
+                                dst_local,
+                                comb,
+                                raw_args[0],
+                                closure_key,
+                                bb_cont,
+                            )?;
+                            return Ok(());
+                        }
+                    }
+
                     // `core::str::<impl str>::as_bytes(copy _1)` is a fat-pointer identity copy `&str -> &[u8]`.
                     if dst_place.field.is_none()
                         && matches!(
@@ -4710,6 +5566,27 @@ impl FnLowerer {
                                     .push(MirInst::new(MirOp::Copy, dst_reg, norm, 0, 0));
                             }
                         }
+                    } else if dst_place.field.is_none()
+                        && parse_builtin_bool_then_some_callee(callee).is_some()
+                    {
+                        let inner_ty = parse_builtin_bool_then_some_callee(callee).unwrap();
+                        if arg_regs.len() != 2 {
+                            return Err(format!(
+                                "bool::then_some expects 2 args, got {}",
+                                arg_regs.len()
+                            ));
+                        }
+                        let zero = self.emit_const(0);
+                        let tag_reg = self.reg_for_field(dst_local, 0)?;
+                        let payload_reg = self.reg_for_field(dst_local, 1)?;
+                        self.cur_insts
+                            .push(MirInst::new(MirOp::CmpNe, tag_reg, arg_regs[0], zero, 0));
+                        self.cur_insts
+                            .push(MirInst::new(MirOp::Copy, payload_reg, arg_regs[1], 0, 0));
+                        self.sroa_arity.insert(dst_local, 2);
+                        self.sroa_field_types.insert((dst_local, 0), ScalarTy::I64);
+                        self.sroa_field_types.insert((dst_local, 1), inner_ty);
+                        self.enum_sroa_locals.insert(dst_local);
                     } else if let Some((rng_op, rng_ty)) = parse_builtin_range_callee(callee) {
                         self.emit_builtin_range_op(dst_reg, rng_op, rng_ty, &arg_regs)?;
                     } else if let Some(opt_op) = parse_builtin_option_callee(callee) {
@@ -4762,7 +5639,10 @@ impl FnLowerer {
             .strip_prefix("AlignOf(")
             .and_then(|rest| rest.strip_suffix(')'))
         {
-            if let Some(sz) = PointeeTy::parse(inner.trim()).and_then(|pt| pt.byte_size()) {
+            let align = PointeeTy::parse(inner.trim())
+                .and_then(|pt| pt.byte_size())
+                .or_else(|| ScalarTy::parse(inner.trim()).and_then(|t| t.size_and_align()).map(|(_, a)| a));
+            if let Some(sz) = align {
                 self.cur_insts.push(MirInst::new(
                     MirOp::ConstI64,
                     dst_reg,
@@ -4777,7 +5657,10 @@ impl FnLowerer {
             .strip_prefix("SizeOf(")
             .and_then(|rest| rest.strip_suffix(')'))
         {
-            if let Some(sz) = PointeeTy::parse(inner.trim()).and_then(|pt| pt.byte_size()) {
+            let size = PointeeTy::parse(inner.trim())
+                .and_then(|pt| pt.byte_size())
+                .or_else(|| ScalarTy::parse(inner.trim()).and_then(|t| t.size_and_align()).map(|(s, _)| s));
+            if let Some(sz) = size {
                 self.cur_insts.push(MirInst::new(
                     MirOp::ConstI64,
                     dst_reg,
@@ -4816,6 +5699,7 @@ impl FnLowerer {
                     "IntToInt"
                         | "IntToFloat"
                         | "FloatToInt"
+                        | "FloatToFloat"
                         | "Transmute"
                         | "PtrToPtr"
                         | "PointerExposeProvenance"
@@ -4827,7 +5711,24 @@ impl FnLowerer {
             let target_ty = ScalarTy::parse(ty_part)
                 .ok_or_else(|| format!("unsupported MIR cast target type '{ty_part}' in '{s}'"))?;
 
-            if kind_part == Some("IntToFloat") || target_ty == ScalarTy::F64 && kind_part != Some("Transmute") {
+            if kind_part == Some("FloatToFloat") {
+                if inner_op.starts_with("const ") {
+                    let bits = parse_mir_const(inner_op)?;
+                    self.cur_insts
+                        .push(MirInst::new(MirOp::ConstI64, dst_reg, 0, 0, bits));
+                    return Ok(());
+                }
+                let src_reg = self.lower_operand(inner_op)?;
+                if dst_reg != src_reg {
+                    self.cur_insts
+                        .push(MirInst::new(MirOp::Copy, dst_reg, src_reg, 0, 0));
+                }
+                return Ok(());
+            }
+
+            if kind_part == Some("IntToFloat")
+                || (target_ty.is_float() && kind_part != Some("Transmute"))
+            {
                 if inner_op.starts_with("const ") {
                     let val = parse_mir_const(inner_op)?;
                     let bits = (val as f64).to_bits() as i64;
@@ -4957,13 +5858,17 @@ impl FnLowerer {
                     }
                     "Neg" if args.len() == 1 => {
                         let a = self.lower_operand(args[0])?;
-                        let is_f64 = self.local_types.get(&dst_local).copied()
-                            == Some(ScalarTy::F64)
+                        let is_float = self
+                            .local_types
+                            .get(&dst_local)
+                            .map(|t| t.is_float())
+                            .unwrap_or(false)
                             || extract_place_local(args[0])
-                                .and_then(|l| self.local_types.get(&l).copied())
-                                == Some(ScalarTy::F64)
-                            || is_f64_const(args[0]);
-                        if is_f64 {
+                                .and_then(|l| self.local_types.get(&l))
+                                .map(|t| t.is_float())
+                                .unwrap_or(false)
+                            || is_float_const(args[0]);
+                        if is_float {
                             let sign_bit = self.emit_const(i64::MIN);
                             self.cur_insts
                                 .push(MirInst::new(MirOp::BitXor, dst_reg, a, sign_bit, 0));
@@ -5067,20 +5972,36 @@ impl FnLowerer {
                             let b = self.lower_operand(args[1])?;
                             let lhs_ty = extract_place(args[0])
                                 .and_then(|p| self.place_type(p))
-                                .or_else(|| is_f64_const(args[0]).then_some(ScalarTy::F64));
+                                .or_else(|| {
+                                    if is_f64_const(args[0]) {
+                                        Some(ScalarTy::F64)
+                                    } else if is_f32_const(args[0]) {
+                                        Some(ScalarTy::F32)
+                                    } else {
+                                        None
+                                    }
+                                });
                             let rhs_ty = extract_place(args[1])
                                 .and_then(|p| self.place_type(p))
-                                .or_else(|| is_f64_const(args[1]).then_some(ScalarTy::F64));
+                                .or_else(|| {
+                                    if is_f64_const(args[1]) {
+                                        Some(ScalarTy::F64)
+                                    } else if is_f32_const(args[1]) {
+                                        Some(ScalarTy::F32)
+                                    } else {
+                                        None
+                                    }
+                                });
                             let dst_ty = self.place_type(dst_place);
                             let op_ty = dst_ty.or(lhs_ty).or(rhs_ty);
 
-                            let is_f64_arith = matches!(
+                            let is_float_arith = matches!(
                                 mir_op,
                                 MirOp::Add | MirOp::Sub | MirOp::Mul | MirOp::Div
-                            ) && (dst_ty == Some(ScalarTy::F64)
-                                || lhs_ty == Some(ScalarTy::F64)
-                                || rhs_ty == Some(ScalarTy::F64));
-                            let is_f64_cmp = matches!(
+                            ) && (dst_ty.map(|t| t.is_float()).unwrap_or(false)
+                                || lhs_ty.map(|t| t.is_float()).unwrap_or(false)
+                                || rhs_ty.map(|t| t.is_float()).unwrap_or(false));
+                            let is_float_cmp = matches!(
                                 mir_op,
                                 MirOp::CmpEq
                                     | MirOp::CmpNe
@@ -5088,10 +6009,10 @@ impl FnLowerer {
                                     | MirOp::CmpLe
                                     | MirOp::CmpGt
                                     | MirOp::CmpGe
-                            ) && (lhs_ty == Some(ScalarTy::F64)
-                                || rhs_ty == Some(ScalarTy::F64));
+                            ) && (lhs_ty.map(|t| t.is_float()).unwrap_or(false)
+                                || rhs_ty.map(|t| t.is_float()).unwrap_or(false));
 
-                            if is_f64_arith {
+                            if is_float_arith {
                                 let fop = match mir_op {
                                     MirOp::Add => MirOp::FAdd64,
                                     MirOp::Sub => MirOp::FSub64,
@@ -5100,7 +6021,7 @@ impl FnLowerer {
                                 };
                                 self.cur_insts
                                     .push(MirInst::new(fop, dst_reg, a, b, 0));
-                            } else if is_f64_cmp {
+                            } else if is_float_cmp {
                                 self.emit_f64_cmp(dst_reg, op_name, a, b);
                             } else if mir_op == MirOp::Shr
                                 && op_ty.map(|t| t.is_unsigned_int()).unwrap_or(false)
@@ -5228,6 +6149,9 @@ impl FnLowerer {
 
     /// Perform fallthrough elision + dead-label pruning and emit the final flat instruction stream.
     fn finish(mut self, raw: &ParsedFnRaw) -> Result<LoweredFn, String> {
+        if !self.inlined_blocks.is_empty() {
+            self.blocks.append(&mut self.inlined_blocks);
+        }
         if self.blocks.is_empty() {
             return Err(format!("function '{}' has no basic blocks", raw.name));
         }
@@ -5376,8 +6300,87 @@ impl FnLowerer {
     }
 }
 
-fn lower_function(raw: &ParsedFnRaw) -> Result<LoweredFn, String> {
-    let mut lowerer = FnLowerer::new();
+fn lower_closure_blocks(
+    closure: &ParsedClosureRaw,
+    closures: &HashMap<String, ParsedClosureRaw>,
+    inline_depth: usize,
+) -> Result<LoweredClosure, String> {
+    let mut lowerer = FnLowerer::new(closures, inline_depth);
+    lowerer.inferred_enum_tags = infer_enum_variant_tags(&closure.body);
+
+    // Pre-allocate return slot `_0`
+    let ret_regs = match closure.ret_ty {
+        ClosureRetTy::Scalar(ty) => {
+            let r = lowerer.reg_for_local(0);
+            lowerer.local_types.insert(0, ty);
+            vec![r]
+        }
+        ClosureRetTy::Option(inner) => {
+            let r0 = lowerer.reg_for_field(0, 0)?;
+            let r1 = lowerer.reg_for_field(0, 1)?;
+            lowerer.sroa_field_types.insert((0, 0), ScalarTy::I64);
+            lowerer.sroa_field_types.insert((0, 1), inner);
+            lowerer.sroa_arity.insert(0, 2);
+            lowerer.enum_sroa_locals.insert(0);
+            vec![r0, r1]
+        }
+        ClosureRetTy::Result(ok_ty, _err_ty) => {
+            let r0 = lowerer.reg_for_field(0, 0)?;
+            let r1 = lowerer.reg_for_field(0, 1)?;
+            lowerer.sroa_field_types.insert((0, 0), ScalarTy::I64);
+            lowerer.sroa_field_types.insert((0, 1), ok_ty);
+            lowerer.sroa_arity.insert(0, 2);
+            lowerer.enum_sroa_locals.insert(0);
+            vec![r0, r1]
+        }
+    };
+
+    // Pre-allocate optional `_2` argument slot
+    let mut arg_regs = Vec::new();
+    let mut arg_tys = Vec::new();
+    if let Some((loc, pty)) = &closure.arg_param {
+        match pty {
+            ParamTy::Scalar(ty) if !matches!(ty, ScalarTy::Slice(_)) => {
+                let r = lowerer.reg_for_local(*loc);
+                lowerer.local_types.insert(*loc, *ty);
+                arg_regs.push(r);
+                arg_tys.push(*ty);
+            }
+            _ => {
+                return Err(format!(
+                    "unsupported closure argument type in '{}'",
+                    closure.key
+                ));
+            }
+        }
+    }
+
+    lowerer.lower_body_text(&closure.body)?;
+    if !lowerer.inlined_blocks.is_empty() {
+        lowerer.blocks.append(&mut lowerer.inlined_blocks);
+    }
+    let entry_bb = lowerer
+        .blocks
+        .first()
+        .map(|b| b.bb)
+        .ok_or_else(|| format!("closure '{}' has no basic blocks", closure.key))?;
+
+    Ok(LoweredClosure {
+        entry_bb,
+        arg_regs,
+        arg_tys,
+        ret_regs,
+        ret_ty: closure.ret_ty,
+        reg_count: lowerer.next_reg,
+        blocks: lowerer.blocks,
+    })
+}
+
+fn lower_function(
+    raw: &ParsedFnRaw,
+    closures: &HashMap<String, ParsedClosureRaw>,
+) -> Result<LoweredFn, String> {
+    let mut lowerer = FnLowerer::new(closures, 0);
     lowerer.inferred_enum_tags = infer_enum_variant_tags(&raw.body);
 
     // Pre-allocate return slot `_0` and parameter slots, and record their scalar/slice/tuple/Option/Result types.
@@ -5419,110 +6422,7 @@ fn lower_function(raw: &ParsedFnRaw) -> Result<LoweredFn, String> {
         }
     }
 
-    // Scan body line-by-line for local type declarations and `bbN: { ... }` blocks.
-    let mut in_bb = false;
-    let mut cur_bb = 0u32;
-    let mut skip_cleanup_bb = false;
-    let mut stmt_buf = String::new();
-
-    for raw_line in raw.body.lines() {
-        let line = strip_line_comment(raw_line).trim();
-        if line.is_empty() {
-            continue;
-        }
-
-        if !in_bb {
-            // Record local scalar/slice/tuple/struct types (`let [mut] _N: ty;`), including inside `scope` blocks.
-            if let Some(rest) = line
-                .strip_prefix("let mut ")
-                .or_else(|| line.strip_prefix("let "))
-            {
-                if let Some(colon) = rest.find(':') {
-                    let lhs = rest[..colon].trim();
-                    let ty_str = rest[colon + 1..].trim().trim_end_matches(';').trim();
-                    if let Some(loc) = parse_local_index(lhs) {
-                        lowerer.local_raw_types.insert(loc, ty_str.to_string());
-                        if let Some(ty) = ScalarTy::parse(ty_str) {
-                            lowerer.local_types.insert(loc, ty);
-                        } else if let Some(inner) = parse_option_type(ty_str) {
-                            lowerer.sroa_arity.insert(loc, 2);
-                            lowerer.sroa_field_types.insert((loc, 0), ScalarTy::I64);
-                            lowerer.sroa_field_types.insert((loc, 1), inner);
-                            lowerer.enum_sroa_locals.insert(loc);
-                        } else if let Some((ok_ty, _err_ty)) = parse_result_type(ty_str) {
-                            lowerer.sroa_arity.insert(loc, 2);
-                            lowerer.sroa_field_types.insert((loc, 0), ScalarTy::I64);
-                            lowerer.sroa_field_types.insert((loc, 1), ok_ty);
-                            lowerer.enum_sroa_locals.insert(loc);
-                        } else if let Some(inner) = parse_poll_type(ty_str) {
-                            lowerer.sroa_arity.insert(loc, 2);
-                            lowerer.sroa_field_types.insert((loc, 0), ScalarTy::I64);
-                            lowerer.sroa_field_types.insert((loc, 1), inner);
-                            lowerer.enum_sroa_locals.insert(loc);
-                        } else if let Some(ty) = parse_range_type(ty_str) {
-                            lowerer.sroa_arity.insert(loc, 2);
-                            lowerer.sroa_field_types.insert((loc, 0), ty);
-                            lowerer.sroa_field_types.insert((loc, 1), ty);
-                        } else if let Some(fields) = parse_tuple_type(ty_str) {
-                            lowerer.sroa_arity.insert(loc, fields.len() as u32);
-                            for (f_idx, f_ty) in fields.into_iter().enumerate() {
-                                lowerer.sroa_field_types.insert((loc, f_idx as u32), f_ty);
-                            }
-                        }
-                    }
-                }
-                continue;
-            }
-
-            // Check for basic block header: `bb0: {` or `bb3 (cleanup): {`
-            if line.starts_with("bb") && line.ends_with('{') {
-                let bb_tok: String = line
-                    .chars()
-                    .take_while(|c| c.is_ascii_alphanumeric())
-                    .collect();
-                let bb = parse_bb_index(&bb_tok)
-                    .ok_or_else(|| format!("invalid basic block header '{line}'"))?;
-                in_bb = true;
-                cur_bb = bb;
-                skip_cleanup_bb = line.contains("(cleanup)");
-                lowerer.cur_insts.clear();
-                lowerer.cur_calls.clear();
-                stmt_buf.clear();
-            }
-        } else {
-            if line == "}" {
-                if !skip_cleanup_bb {
-                    if !stmt_buf.trim().is_empty() {
-                        lowerer.lower_statement(&stmt_buf)?;
-                        stmt_buf.clear();
-                    }
-                    let insts = std::mem::take(&mut lowerer.cur_insts);
-                    let call_sites = std::mem::take(&mut lowerer.cur_calls);
-                    lowerer.blocks.push(LoweredBlock {
-                        bb: cur_bb,
-                        insts,
-                        call_sites,
-                    });
-                } else {
-                    stmt_buf.clear();
-                }
-                in_bb = false;
-                skip_cleanup_bb = false;
-                continue;
-            }
-            if skip_cleanup_bb {
-                continue;
-            }
-            if !stmt_buf.is_empty() {
-                stmt_buf.push(' ');
-            }
-            stmt_buf.push_str(line);
-            if line.ends_with(';') {
-                lowerer.lower_statement(&stmt_buf)?;
-                stmt_buf.clear();
-            }
-        }
-    }
+    lowerer.lower_body_text(&raw.body)?;
 
     // Ensure every `EnumTag` parameter was genuinely used as a scalar enum discriminant
     // or as a single-field scalar newtype wrapper (`(_loc.0: ScalarTy)`).
@@ -5547,7 +6447,7 @@ fn lower_function(raw: &ParsedFnRaw) -> Result<LoweredFn, String> {
 /// `MirImportReport` summarizing total, imported, and skipped functions.
 #[allow(dead_code)]
 pub fn parse_rustc_mir_with_report(text: &str) -> Result<(MirModule, MirImportReport), String> {
-    let (raw_fns, total_fns) = extract_functions(text);
+    let (raw_fns, closures, total_fns) = extract_functions(text);
     if raw_fns.is_empty() {
         return Err("no supported scalar `fn` definitions found in MIR text".into());
     }
@@ -5556,7 +6456,7 @@ pub fn parse_rustc_mir_with_report(text: &str) -> Result<(MirModule, MirImportRe
     let mut last_err: Option<String> = None;
 
     for raw in &raw_fns {
-        match lower_function(raw) {
+        match lower_function(raw, &closures) {
             Ok(lf) => lowered.push(lf),
             Err(e) => last_err = Some(format!("fn '{}': {e}", raw.name)),
         }
@@ -7720,6 +8620,283 @@ pub fn ord_cmp_i64(a: i64, b: i64) -> i64 {
                     gpurustc_codegen::jit_exec_i64(&res, "ord_cmp_i64", &[a, b]).unwrap();
                 assert_eq!(got, exp, "ord_cmp_i64({a}, {b})");
             }
+        }
+    }
+
+    #[test]
+    fn compiles_and_executes_real_rustc_2024_closure_combinators_and_nonzero_downcast() {
+        use std::process::Command;
+
+        let src = r#"
+use core::num::NonZeroU64;
+
+pub fn nz_map_unwrap_or(v: u64) -> u64 {
+    NonZeroU64::new(v).map(|n| n.get()).unwrap_or(1)
+}
+
+pub fn nz_match_downcast(v: u64) -> u64 {
+    match NonZeroU64::new(v) {
+        Some(n) => n.get(),
+        None => 1,
+    }
+}
+
+pub fn opt_map_and_then_unwrap_or_else(x: Option<i64>) -> i64 {
+    let a = x
+        .map(|v| v * 2 + 1)
+        .and_then(|v| if v > 10 { Some(v - 3) } else { None })
+        .unwrap_or_else(|| 42);
+    let b = if x.is_some_and(|v| v > 0) { 100 } else { 0 };
+    a + b
+}
+
+pub fn res_map_unwrap_or_else(r: Result<i64, i64>) -> i64 {
+    r.map(|v| v + 10).unwrap_or_else(|e| e * -3)
+}
+"#;
+        let tmp_dir = std::env::temp_dir();
+        let pid = std::process::id();
+        let rs_path = tmp_dir.join(format!("gpurustc_w10_closures_{pid}.rs"));
+        let mir_path = tmp_dir.join(format!("gpurustc_w10_closures_{pid}.mir"));
+        std::fs::write(&rs_path, src).expect("write temp w10 closures rs");
+
+        let status = Command::new("rustc")
+            .args([
+                "--edition=2024",
+                "--crate-name=w10_closures",
+                "--crate-type=lib",
+                "--emit=mir",
+                "-C",
+                "opt-level=0",
+            ])
+            .arg(&rs_path)
+            .arg("-o")
+            .arg(&mir_path)
+            .status()
+            .expect("invoke rustc --edition=2024 --emit=mir");
+        assert!(status.success(), "rustc --emit=mir failed for w10 closures");
+
+        let mir_text =
+            std::fs::read_to_string(&mir_path).expect("read emitted w10 closures MIR");
+        let _ = std::fs::remove_file(&rs_path);
+        let _ = std::fs::remove_file(&mir_path);
+
+        let (mut module, report) = parse_rustc_mir_with_report(&mir_text)
+            .expect("parse real rustc 2024 closure combinators MIR");
+        assert_eq!(report.imported_fns, 4);
+        assert_eq!(
+            module.func_names,
+            vec![
+                "nz_map_unwrap_or",
+                "nz_match_downcast",
+                "opt_map_and_then_unwrap_or_else",
+                "res_map_unwrap_or_else",
+            ]
+        );
+
+        gpurustc_codegen::optimize_mir_module(&mut module);
+        let res = codegen_module_cpu(&module, TargetAbi::host_default())
+            .expect("codegen real rustc 2024 closure combinators MIR");
+        assert!(res.metas.iter().all(|m| m.status == 0));
+
+        #[cfg(windows)]
+        {
+            // NonZeroU64::new(v).map(|n| n.get()).unwrap_or(1) and match downcast
+            for &(v, exp) in &[(0u64, 1u64), (1, 1), (42, 42), (u64::MAX, u64::MAX)] {
+                let got_map =
+                    gpurustc_codegen::jit_exec_i64(&res, "nz_map_unwrap_or", &[v as i64]).unwrap()
+                        as u64;
+                let got_match =
+                    gpurustc_codegen::jit_exec_i64(&res, "nz_match_downcast", &[v as i64]).unwrap()
+                        as u64;
+                assert_eq!(got_map, exp, "nz_map_unwrap_or({v})");
+                assert_eq!(got_match, exp, "nz_match_downcast({v})");
+            }
+
+            // Option::map + and_then + unwrap_or_else + is_some_and
+            // None (tag=0): a=42, b=0 -> 42
+            assert_eq!(
+                gpurustc_codegen::jit_exec_i64(
+                    &res,
+                    "opt_map_and_then_unwrap_or_else",
+                    &[0, 999]
+                )
+                .unwrap(),
+                42
+            );
+            // Some(-5) (tag=1): map->-9, and_then->None, unwrap_or_else->42; is_some_and(-5>0)->false(0) => 42
+            assert_eq!(
+                gpurustc_codegen::jit_exec_i64(
+                    &res,
+                    "opt_map_and_then_unwrap_or_else",
+                    &[1, -5]
+                )
+                .unwrap(),
+                42
+            );
+            // Some(3): map->7 (<=10), and_then->None->42; is_some_and(3>0)->true(100) => 142
+            assert_eq!(
+                gpurustc_codegen::jit_exec_i64(
+                    &res,
+                    "opt_map_and_then_unwrap_or_else",
+                    &[1, 3]
+                )
+                .unwrap(),
+                142
+            );
+            // Some(10): map->21 (>10), and_then->Some(18)->18; is_some_and(10>0)->true(100) => 118
+            assert_eq!(
+                gpurustc_codegen::jit_exec_i64(
+                    &res,
+                    "opt_map_and_then_unwrap_or_else",
+                    &[1, 10]
+                )
+                .unwrap(),
+                118
+            );
+
+            // Result::map + unwrap_or_else (Ok tag=0, Err tag=1)
+            assert_eq!(
+                gpurustc_codegen::jit_exec_i64(&res, "res_map_unwrap_or_else", &[0, 25]).unwrap(),
+                35
+            );
+            assert_eq!(
+                gpurustc_codegen::jit_exec_i64(&res, "res_map_unwrap_or_else", &[1, 7]).unwrap(),
+                -21
+            );
+        }
+    }
+
+    #[test]
+    fn compiles_and_executes_real_rustc_2024_f32_div_ceil_and_then_some() {
+        use std::process::Command;
+
+        let src = r#"
+pub fn f32_compute(a_int: i64, b_int: i64) -> i64 {
+    let a: f32 = a_int as f32;
+    let b: f32 = b_int as f32;
+    let c: f32 = (a + b) * 1.5f32 - (a / 2.0f32);
+    let d: f32 = -c;
+    let picked: f64 = if c > b && a <= b {
+        c as f64
+    } else if c < b {
+        (d + 4.0f32) as f64
+    } else {
+        (c * 2.0f32) as f64
+    };
+    picked as i64
+}
+
+pub fn div_ceil_u32_u64(a32: u32, b32: u32, a64: u64, b64: u64) -> u64 {
+    let q32 = a32.div_ceil(b32) as u64;
+    let q64 = a64.div_ceil(b64);
+    q32.wrapping_add(q64)
+}
+
+pub fn then_some_and_ord(a: u64, b: u64, flag: bool) -> u64 {
+    let lo = core::cmp::Ord::min(a, b);
+    let hi = core::cmp::Ord::max(a, b);
+    flag.then_some(hi.div_ceil(lo)).unwrap_or(hi - lo)
+}
+"#;
+        let tmp_dir = std::env::temp_dir();
+        let pid = std::process::id();
+        let rs_path = tmp_dir.join(format!("gpurustc_w10_f32_helpers_{pid}.rs"));
+        let mir_path = tmp_dir.join(format!("gpurustc_w10_f32_helpers_{pid}.mir"));
+        std::fs::write(&rs_path, src).expect("write temp w10 f32/helpers rs");
+
+        let status = Command::new("rustc")
+            .args([
+                "--edition=2024",
+                "--crate-name=w10_f32_helpers",
+                "--crate-type=lib",
+                "--emit=mir",
+                "-C",
+                "opt-level=0",
+            ])
+            .arg(&rs_path)
+            .arg("-o")
+            .arg(&mir_path)
+            .status()
+            .expect("invoke rustc --edition=2024 --emit=mir");
+        assert!(status.success(), "rustc --emit=mir failed for w10 f32/helpers");
+
+        let mir_text =
+            std::fs::read_to_string(&mir_path).expect("read emitted w10 f32/helpers MIR");
+        let _ = std::fs::remove_file(&rs_path);
+        let _ = std::fs::remove_file(&mir_path);
+
+        let (mut module, report) = parse_rustc_mir_with_report(&mir_text)
+            .expect("parse real rustc 2024 f32/div_ceil/then_some MIR");
+        assert_eq!(report.total_fns, 3);
+        assert_eq!(report.imported_fns, 3);
+        assert_eq!(report.skipped_fns, 0);
+
+        gpurustc_codegen::optimize_mir_module(&mut module);
+        let res = codegen_module_cpu(&module, TargetAbi::host_default())
+            .expect("codegen real rustc 2024 f32/div_ceil/then_some MIR");
+        assert!(res.metas.iter().all(|m| m.status == 0));
+
+        #[cfg(windows)]
+        {
+            let ref_f32 = |a_int: i64, b_int: i64| -> i64 {
+                let a: f32 = a_int as f32;
+                let b: f32 = b_int as f32;
+                let c: f32 = (a + b) * 1.5f32 - (a / 2.0f32);
+                let d: f32 = -c;
+                let picked: f64 = if c > b && a <= b {
+                    c as f64
+                } else if c < b {
+                    (d + 4.0f32) as f64
+                } else {
+                    (c * 2.0f32) as f64
+                };
+                picked as i64
+            };
+            for &(a, b) in &[(4i64, 10i64), (20, 4), (-10, 2), (8, 8)] {
+                let got =
+                    gpurustc_codegen::jit_exec_i64(&res, "f32_compute", &[a, b]).unwrap();
+                assert_eq!(got, ref_f32(a, b), "f32_compute({a}, {b})");
+            }
+
+            // div_ceil for u32 and u64 (including u64 >= 2^63!)
+            for &(a32, b32, a64, b64) in &[
+                (0u32, 5u32, 0u64, 7u64),
+                (10, 3, 100, 7),
+                (u32::MAX, 2, u64::MAX, 2),
+                (100, 10, u64::MAX, 1),
+                (7, 7, u64::MAX, 1u64 << 63),
+                (1, 2, (1u64 << 63) + 5, 3),
+            ] {
+                let exp = (a32.div_ceil(b32) as u64).wrapping_add(a64.div_ceil(b64));
+                let got = gpurustc_codegen::jit_exec_i64(
+                    &res,
+                    "div_ceil_u32_u64",
+                    &[a32 as i64, b32 as i64, a64 as i64, b64 as i64],
+                )
+                .unwrap() as u64;
+                assert_eq!(
+                    got, exp,
+                    "div_ceil_u32_u64({a32}, {b32}, {a64:#x}, {b64:#x})"
+                );
+            }
+
+            // bool::then_some + Ord::min/max + div_ceil
+            assert_eq!(
+                gpurustc_codegen::jit_exec_i64(&res, "then_some_and_ord", &[3, 10, 1]).unwrap()
+                    as u64,
+                4
+            );
+            assert_eq!(
+                gpurustc_codegen::jit_exec_i64(&res, "then_some_and_ord", &[3, 10, 0]).unwrap()
+                    as u64,
+                7
+            );
+            assert_eq!(
+                gpurustc_codegen::jit_exec_i64(&res, "then_some_and_ord", &[25, 4, 1]).unwrap()
+                    as u64,
+                7
+            );
         }
     }
 }

@@ -3,8 +3,8 @@
 All measurements below were collected on the same reference machine so wave-by-wave progress is directly comparable:
 
 - **GPU:** NVIDIA GeForce RTX 3090 (24 GB VRAM, Ampere `sm_86`)
-- **Host CPU:** AMD EPYC 64-core
-- **Baseline `rustc`:** `rustc 1.100.1`
+- **Host CPU:** AMD EPYC 64-core (Windows x64 & Linux x64)
+- **Baseline `rustc`:** `rustc 1.100.1` (Windows x64) and `rustc 1.85.1` (Linux x64)
 - **Kernel module:** Universal `cuda/gpurustc_kernels.fatbin` (`sm_75`..`sm_120` SASS + `compute_75` PTX fallback)
 
 ---
@@ -23,13 +23,14 @@ End-to-end compile throughput (`gpurustc bench`, 9 LOC/function synthetic crate,
 | `v0.6.0` | **13.53M LOC/s** | 100K funcs (`66.50 ms`) / 20K funcs (`16.23 ms`, `11.09M LOC/s`) | GPU 3-pass brace-depth fn-span index + parallel slice parser, SSE2 `f64`, `gpurustc doctor` |
 | `v0.7.0` | **31.38M LOC/s** | 100K funcs (`28.68 ms`) / 20K funcs (`6.41 ms`, `28.07M LOC/s`) | 100% VRAM-resident E2E GPU parser (`k_parse_fns_gpu`), zero MIR host roundtrip, MIR SROA/slices |
 | `v0.8.0` | **36.11M LOC/s** | 100K funcs (`24.92 ms`) / 20K funcs (`5.33 ms`, `33.75M LOC/s`) | VRAM GPU MIR optimizer (`k_optimize_mir_gpu`, −30% code size → `81.6 MB` @ `7.33 GB/s`), `Option`/`Result`/enum MIR |
+| `v0.9.0` | **36.11M LOC/s** (`161M LOC/s` lex+spans) | 100K funcs (`24.92–26.98 ms`) / 20K funcs (`5.33–5.85 ms`, `30.76–33.75M LOC/s`) | Zero-sort GPU prefix fn-span discovery (`k_find_fn_spans_ordered`, `5.59 ms` / **161M LOC/s**, −25.4% lex+spans), Windows x64 + Linux x64 parity, `Poll<T>`/`NonZero<T>`/`Range<T>` MIR (`tokio --features full`: **35 funcs** across 4 crates) |
 
-### `v0.8.0` Breakdown vs `rustc 1.100.1`
+### `v0.9.0` Breakdown vs `rustc 1.100.1` (Windows x64) & `rustc 1.85.1` (Linux x64)
 
 | Workload | Size | `gpurustc` (RTX 3090) | Stage Breakdown | Baseline / Speedup |
 | --- | --- | ---: | --- | --- |
-| **20K funcs (100% VRAM E2E)** | 180K LOC (`3.25 MB`) | **5.33 ms** (`33.75M LOC/s`) | lex `1.76 ms` · GPU parse `1.42 ms` · GPU opt+codegen `2.16 ms` (`7.20 GB/s`) | **687×** vs `rustc -O3` (`3,661 ms`), **1,712×** vs `rustc -O0` (`9,126 ms`) |
-| **100K funcs (100% VRAM E2E)** | 900K LOC (`16.29 MB`) | **24.92 ms** (`36.11M LOC/s`) | lex `7.49 ms` · GPU parse `6.81 ms` · GPU opt+codegen `10.62 ms` (`7.33 GB/s`) | `81.6 MB` optimized x86-64 (−30% size vs `v0.7.0` `116.8 MB`, 0 CUDA spills) |
+| **20K funcs (100% VRAM E2E)** | 180K LOC (`3.25 MB`) | **5.33–5.85 ms** (`30.76–33.75M LOC/s`) | zero-sort GPU `lex+spans 1.43 ms` · GPU parse `1.42 ms` · GPU opt+codegen `2.16 ms` (`7.20 GB/s`) | **625×–687×** vs `rustc -O3` (`3,661 ms`), **1,560×–1,712×** vs `rustc -O0` (`9,126 ms`) |
+| **100K funcs (100% VRAM E2E)** | 900K LOC (`16.29 MB`) | **24.92–26.98 ms** (`33.36–36.11M LOC/s`) | zero-sort GPU `lex+ordered-spans 5.59 ms` (**161M LOC/s**, −25.4%) · GPU parse `6.81 ms` · GPU opt+codegen `10.62 ms` (`7.33 GB/s`) | `81.6 MB` optimized x86-64 (−30% size vs `v0.7.0` `116.8 MB`, 0 CUDA spills) |
 
 ---
 
@@ -53,6 +54,7 @@ All kernels below are compiled from real `rustc 1.100.1 --emit=mir` output and v
 | **SROA struct (`struct Acc`)** | **0.62 ms** | Bit-exact `sroa_state_machine(16) == 389` | Scalar replacement of aggregates + loop state machine |
 | **IEEE-754 `f64` (SSE2)** | **0.91 ms** | Bit-exact `addsd`/`subsd`/`mulsd`/`divsd`/`ucomisd` | NaN-safe ordered/unordered comparisons |
 | **`Option` / `checked_*` MIR** | Bit-exact GPU verify | `option_checked_mix(10, 5) == 25` | Live `ripgrep` `cargo check` offloads **37 functions** (`4,106 B .text`, +37% funcs / +57% `.text`) across 7 crates (`regex_syntax`, `memchr`, `core_detect`, `shlex`, `anyhow`, `scopeguard`, `zmij`) |
+| **`tokio` `Poll` + `Range` MIR** | **0.66 ms** | Bit-exact `tokio_poll_range_mix(5, 10) == 15` | Live `cargo build -p tokio --features full` offloads **35 functions** across **4 crates** (`tokio`, `bytes`, `socket2`, `mio`) on Windows x64 & Linux x64 |
 
 ---
 
@@ -82,11 +84,15 @@ cargo build --release --workspace
 ./target/release/gpurustc bench --funcs 20000 --backend cpu
 ```
 
-### Head-to-Head vs `rustc -O0` / `rustc -O3` (Windows PowerShell)
+### Head-to-Head vs `rustc -O0` / `rustc -O3` (Cross-Platform One-Liner)
 
-```powershell
-.\benchmarks\bench_vs_rustc.ps1 -Funcs 2000,20000 -ExecIters 1000
+Run an automatic head-to-head comparison against your locally installed `rustc -O0` and `rustc -O3` on Windows or Linux (prints compile ms, kLOC/s, and speedup `Nx`, and cleans up all temporary `.rs`/`.rlib` files automatically):
+
+```bash
+./target/release/gpurustc bench --funcs 20000 --compare-rustc
 ```
+
+(On Windows PowerShell, use `.\target\release\gpurustc.exe bench --funcs 20000 --compare-rustc`, or run the full multi-scale + JIT execution script: `.\benchmarks\bench_vs_rustc.ps1 -Funcs 2000,20000 -ExecIters 1000`.)
 
 ### Real Corpus Lexing (`ripgrep`, `tokio`, or any Rust repo)
 

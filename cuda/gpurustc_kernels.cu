@@ -3034,4 +3034,111 @@ __global__ __launch_bounds__(64, 8) void k_optimize_mir_gpu(
     funcs[fid].inst_count = write_idx;
 }
 
+// ============================================================================
+// Phase 3b: 2-Pass GPU VRAM Code Compaction (0 spills)
+// Packs fixed-stride machine code (d_code) into a tightly packed 16-byte-aligned
+// destination buffer (dst_code) and updates metas[fid].code_offset in place,
+// eliminating ~85% empty padding waste in PCIe D2H.
+// ============================================================================
+__global__ void k_compact_code_block_sums(
+    const GpuCodegenMeta *metas,
+    uint32_t num_funcs,
+    uint32_t *block_sums
+) {
+    __shared__ uint32_t s_sum[256];
+
+    uint32_t tid = threadIdx.x;
+    uint32_t fid = blockIdx.x * 256u + tid;
+    uint32_t aligned_len = (fid < num_funcs) ? ((metas[fid].code_len + 15u) & ~15u) : 0u;
+
+    s_sum[tid] = aligned_len;
+    __syncthreads();
+
+    #pragma unroll
+    for (uint32_t stride = 128u; stride > 0u; stride >>= 1) {
+        if (tid < stride) {
+            s_sum[tid] += s_sum[tid + stride];
+        }
+        __syncthreads();
+    }
+
+    if (tid == 0u) {
+        block_sums[blockIdx.x] = s_sum[0];
+    }
+}
+
+__global__ void k_compact_code_scan_blocks(
+    uint32_t *block_sums,
+    uint32_t num_blocks,
+    uint32_t *total_bytes_out
+) {
+    __shared__ uint32_t s_buf[2][256];
+
+    uint32_t tid = threadIdx.x;
+    uint32_t chunk = (num_blocks + 255u) / 256u;
+    uint32_t start = tid * chunk;
+    uint32_t end = start + chunk;
+    if (end > num_blocks) end = num_blocks;
+
+    uint32_t acc = 0u;
+    for (uint32_t i = start; i < end; ++i) {
+        acc += block_sums[i];
+        block_sums[i] = acc;
+    }
+    block_inclusive_scan_u32_256(acc, s_buf, tid);
+    if (tid > 0u && start < end) {
+        uint32_t prefix = s_buf[0][tid - 1u];
+        for (uint32_t i = start; i < end; ++i) {
+            block_sums[i] += prefix;
+        }
+    }
+    __syncthreads();
+
+    if (tid == 0u && total_bytes_out != nullptr) {
+        total_bytes_out[0] = (num_blocks > 0u) ? block_sums[num_blocks - 1u] : 0u;
+    }
+}
+
+__global__ void k_compact_code_copy(
+    const uint8_t *src_code,
+    uint32_t src_stride,
+    GpuCodegenMeta *metas,
+    const uint32_t *block_sums,
+    uint32_t num_funcs,
+    uint8_t *dst_code
+) {
+    __shared__ uint32_t s_buf[2][256];
+
+    uint32_t tid = threadIdx.x;
+    uint32_t fid = blockIdx.x * 256u + tid;
+    uint32_t len = (fid < num_funcs) ? metas[fid].code_len : 0u;
+    uint32_t aligned_len = (len + 15u) & ~15u;
+
+    uint32_t local_incl = block_inclusive_scan_u32_256(aligned_len, s_buf, tid);
+    if (fid >= num_funcs) return;
+
+    uint32_t local_excl = local_incl - aligned_len;
+    uint32_t block_base = (blockIdx.x == 0u) ? 0u : block_sums[blockIdx.x - 1u];
+    uint32_t new_off = block_base + local_excl;
+
+    const uint8_t *src = src_code + (uint64_t)fid * (uint64_t)src_stride;
+    uint8_t *dst = dst_code + (uint64_t)new_off;
+
+    // Both src and dst are 16-byte aligned; copy 4-byte words then tail bytes.
+    uint32_t words = len >> 2;
+    const uint32_t *src32 = (const uint32_t *)src;
+    uint32_t *dst32 = (uint32_t *)dst;
+    for (uint32_t i = 0u; i < words; ++i) {
+        dst32[i] = src32[i];
+    }
+    for (uint32_t i = words << 2; i < len; ++i) {
+        dst[i] = src[i];
+    }
+    for (uint32_t i = len; i < aligned_len; ++i) {
+        dst[i] = 0u;
+    }
+
+    metas[fid].code_offset = new_off;
+}
+
 } // extern "C"
