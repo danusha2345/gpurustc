@@ -1,3 +1,4 @@
+mod doctor;
 mod mir_import;
 mod wrapper;
 
@@ -49,28 +50,76 @@ fn compile_bytes(
 ) -> Result<(CodegenResult, String, f64, f64, f64), String> {
     let gpu = init_gpu_for_backend(backend)?;
 
-    let t0 = Instant::now();
-    let states = if let Some(ref g) = gpu {
-        let gs = g.dfa_lex_gpu(src)?;
-        if backend == "verify" {
+    let (mut module, lex_ms, parse_ms) = if let Some(ref g) = gpu {
+        if backend != "verify" {
+            // Fast GPU path: 3-pass DFA + 3-pass brace-depth fn-span finder in VRAM (zero states D2H)
+            // followed by parallel per-function slice parsing (zero global Vec<Token>).
+            let t0 = Instant::now();
+            if let Ok(spans) = g.find_fn_spans_gpu(src) {
+                if !spans.is_empty() {
+                    let lex_ms = t0.elapsed().as_secs_f64() * 1000.0;
+                    let t1 = Instant::now();
+                    let mut module = gpurustc_frontend::parse_source_from_fn_spans(src, &spans)?;
+                    if optimize {
+                        optimize_mir_module(&mut module);
+                    }
+                    let parse_ms = t1.elapsed().as_secs_f64() * 1000.0;
+                    (module, lex_ms, parse_ms)
+                } else {
+                    let states = g.dfa_lex_gpu(src)?;
+                    let toks = tokens_from_states(src, &states);
+                    let lex_ms = t0.elapsed().as_secs_f64() * 1000.0;
+                    let t1 = Instant::now();
+                    let mut module = Parser::new(src, &toks).parse_module()?;
+                    if optimize {
+                        optimize_mir_module(&mut module);
+                    }
+                    let parse_ms = t1.elapsed().as_secs_f64() * 1000.0;
+                    (module, lex_ms, parse_ms)
+                }
+            } else {
+                let states = g.dfa_lex_gpu(src)?;
+                let toks = tokens_from_states(src, &states);
+                let lex_ms = t0.elapsed().as_secs_f64() * 1000.0;
+                let t1 = Instant::now();
+                let mut module = Parser::new(src, &toks).parse_module()?;
+                if optimize {
+                    optimize_mir_module(&mut module);
+                }
+                let parse_ms = t1.elapsed().as_secs_f64() * 1000.0;
+                (module, lex_ms, parse_ms)
+            }
+        } else {
+            let t0 = Instant::now();
+            let gs = g.dfa_lex_gpu(src)?;
             let cs = dfa_monoid_scan_states(src);
             if gs != cs {
                 return Err("GPU DFA states != CPU oracle!".into());
             }
+            let toks = tokens_from_states(src, &gs);
+            let lex_ms = t0.elapsed().as_secs_f64() * 1000.0;
+            let t1 = Instant::now();
+            let mut module = Parser::new(src, &toks).parse_module()?;
+            if optimize {
+                optimize_mir_module(&mut module);
+            }
+            let parse_ms = t1.elapsed().as_secs_f64() * 1000.0;
+            (module, lex_ms, parse_ms)
         }
-        gs
     } else {
-        dfa_monoid_scan_states(src)
+        let t0 = Instant::now();
+        let states = dfa_monoid_scan_states(src);
+        let toks = tokens_from_states(src, &states);
+        let lex_ms = t0.elapsed().as_secs_f64() * 1000.0;
+        let t1 = Instant::now();
+        let mut module = Parser::new(src, &toks).parse_module()?;
+        if optimize {
+            optimize_mir_module(&mut module);
+        }
+        let parse_ms = t1.elapsed().as_secs_f64() * 1000.0;
+        (module, lex_ms, parse_ms)
     };
-    let toks = tokens_from_states(src, &states);
-    let lex_ms = t0.elapsed().as_secs_f64() * 1000.0;
-
-    let t1 = Instant::now();
-    let mut module = Parser::new(src, &toks).parse_module()?;
-    if optimize {
-        optimize_mir_module(&mut module);
-    }
-    let parse_ms = t1.elapsed().as_secs_f64() * 1000.0;
+    let _ = &mut module;
 
     let t2 = Instant::now();
     let res = if let Some(ref g) = gpu {
@@ -258,7 +307,7 @@ fn collect_rs_files(dir: &Path, out: &mut Vec<PathBuf>) -> Result<(), String> {
 }
 
 fn print_usage() {
-    eprintln!("gpurustc v0.1.0 — GPU-Accelerated Rust Compiler");
+    eprintln!("gpurustc v0.6.0 — GPU-Accelerated Rust Compiler");
     eprintln!("Usage:");
     eprintln!("  gpurustc compile <file.rs> -o <out.obj> [--emit coff|elf] [--backend auto|gpu|cpu|verify] [--no-opt]");
     eprintln!("  gpurustc run <file.rs> --fn <name> [--arg <i64> ...] [--backend auto|gpu|cpu|verify] [--no-opt]");
@@ -266,6 +315,7 @@ fn print_usage() {
     eprintln!("  gpurustc bench [--funcs 10000] [--backend auto|gpu|cpu|verify] [--dump-src <path.rs>] [--no-opt]");
     eprintln!("  gpurustc corpus <dir> [--backend auto|gpu|cpu|verify]");
     eprintln!("  gpurustc mir-compile <file.mir> [--fn <name> --arg <i64> ...] [-o <out.obj>] [--emit coff|elf] [--backend auto|gpu|cpu|verify] [--no-opt]");
+    eprintln!("  gpurustc doctor");
     eprintln!("  gpurustc wrap <rustc> <rustc-args...>   (or set RUSTC_WRAPPER=gpurustc)");
 }
 
@@ -298,6 +348,9 @@ fn main() {
     let optimize = !args.iter().any(|a| a == "--no-opt");
 
     match args[1].as_str() {
+        "doctor" => {
+            std::process::exit(doctor::run_doctor());
+        }
         "compile" => {
             if args.len() < 3 {
                 eprintln!("ERROR: missing input file");

@@ -144,19 +144,19 @@ impl<'a> FnScratch<'a> {
 
 /// Bounded slice parser that borrows an immutable `func_indices` map, allowing
 /// lock-free parallel parsing across worker threads via `std::thread::scope`.
-struct SliceParser<'a, 'm> {
+struct SliceParser<'a, 't, 'm> {
     src: &'a [u8],
-    toks: &'a [Token],
+    toks: &'t [Token],
     pos: usize,
     end: usize,
     func_indices: &'m FastMap<&'a str, usize>,
 }
 
-impl<'a, 'm> SliceParser<'a, 'm> {
+impl<'a, 't, 'm> SliceParser<'a, 't, 'm> {
     #[inline]
     fn new(
         src: &'a [u8],
-        toks: &'a [Token],
+        toks: &'t [Token],
         pos: usize,
         end: usize,
         func_indices: &'m FastMap<&'a str, usize>,
@@ -1017,6 +1017,500 @@ pub fn parse_rust_to_mir(src: &[u8]) -> Result<MirModule, String> {
     Parser::new(src, &toks).parse_module()
 }
 
+// ============================================================================
+// Direct Per-Function Byte-Span Lexing & Parallel Parsing (GPU Span Fast Path)
+// ============================================================================
+
+#[inline]
+fn classify_ident_fast(s: &[u8]) -> TokenKind {
+    match s {
+        b"fn" => TokenKind::KwFn,
+        b"let" => TokenKind::KwLet,
+        b"mut" => TokenKind::KwMut,
+        b"if" => TokenKind::KwIf,
+        b"else" => TokenKind::KwElse,
+        b"while" => TokenKind::KwWhile,
+        b"return" => TokenKind::KwReturn,
+        b"pub" => TokenKind::KwPub,
+        b"struct" => TokenKind::KwStruct,
+        b"impl" => TokenKind::KwImpl,
+        b"true" => TokenKind::KwTrue,
+        b"false" => TokenKind::KwFalse,
+        b"loop" => TokenKind::KwLoop,
+        b"break" => TokenKind::KwBreak,
+        b"continue" => TokenKind::KwContinue,
+        b"i64" => TokenKind::KwI64,
+        b"u64" => TokenKind::KwU64,
+        b"i32" => TokenKind::KwI32,
+        b"bool" => TokenKind::KwBool,
+        _ => TokenKind::Ident,
+    }
+}
+
+#[inline]
+fn utf8_char_len_fast(first: u8) -> usize {
+    if first < 0x80 {
+        1
+    } else if (first & 0xE0) == 0xC0 {
+        2
+    } else if (first & 0xF0) == 0xE0 {
+        3
+    } else if (first & 0xF8) == 0xF0 {
+        4
+    } else {
+        1
+    }
+}
+
+#[inline]
+fn scan_block_comment_end_fast(src: &[u8], i: usize, end: usize) -> usize {
+    let mut j = i + 2;
+    let mut depth = 1usize;
+    while j < end && depth > 0 {
+        if j + 1 < end && src[j] == b'/' && src[j + 1] == b'*' {
+            depth += 1;
+            j += 2;
+        } else if j + 1 < end && src[j] == b'*' && src[j + 1] == b'/' {
+            depth -= 1;
+            j += 2;
+        } else {
+            j += 1;
+        }
+    }
+    j
+}
+
+#[inline]
+fn raw_string_start_fast(src: &[u8], i: usize, end: usize) -> Option<(usize, usize)> {
+    let prefix_len = if src[i] == b'r' {
+        1
+    } else if (src[i] == b'b' || src[i] == b'c') && i + 1 < end && src[i + 1] == b'r' {
+        2
+    } else {
+        return None;
+    };
+    let mut j = i + prefix_len;
+    let mut hashes = 0usize;
+    while j < end && src[j] == b'#' {
+        hashes += 1;
+        j += 1;
+    }
+    if j < end && src[j] == b'"' {
+        Some((j + 1, hashes))
+    } else {
+        None
+    }
+}
+
+#[inline]
+fn scan_raw_string_end_fast(src: &[u8], content_start: usize, hashes: usize, end: usize) -> usize {
+    let mut j = content_start;
+    while j < end {
+        if src[j] == b'"' {
+            let mut k = 0usize;
+            while k < hashes && j + 1 + k < end && src[j + 1 + k] == b'#' {
+                k += 1;
+            }
+            if k == hashes {
+                return j + 1 + hashes;
+            }
+        }
+        j += 1;
+    }
+    end
+}
+
+#[inline]
+fn try_scan_char_literal_fast(src: &[u8], i: usize, end: usize) -> Option<usize> {
+    if i + 1 >= end {
+        return None;
+    }
+    let b1 = src[i + 1];
+    if b1 == b'\\' {
+        let mut j = i + 2;
+        if j >= end {
+            return None;
+        }
+        j += 1;
+        let limit = (i + 16).min(end);
+        while j < limit {
+            if src[j] == b'\'' {
+                return Some(j + 1);
+            }
+            if src[j] == b'\n' || src[j] == b'\r' {
+                return None;
+            }
+            j += 1;
+        }
+        None
+    } else if b1 != b'\'' && b1 != b'\n' && b1 != b'\r' {
+        let ch_len = utf8_char_len_fast(b1);
+        let end_ch = i + 1 + ch_len;
+        if end_ch < end && src[end_ch] == b'\'' {
+            Some(end_ch + 1)
+        } else {
+            None
+        }
+    } else {
+        None
+    }
+}
+
+#[inline]
+fn match_two_char_op_fast(b: u8, next_b: u8) -> Option<TokenKind> {
+    match (b, next_b) {
+        (b'-', b'>') => Some(TokenKind::Arrow),
+        (b'=', b'=') => Some(TokenKind::EqEq),
+        (b'!', b'=') => Some(TokenKind::Ne),
+        (b'<', b'=') => Some(TokenKind::Le),
+        (b'>', b'=') => Some(TokenKind::Ge),
+        (b'<', b'<') => Some(TokenKind::Shl),
+        (b'>', b'>') => Some(TokenKind::Shr),
+        (b'+', b'=') => Some(TokenKind::PlusEq),
+        (b'-', b'=') => Some(TokenKind::MinusEq),
+        _ => None,
+    }
+}
+
+#[inline]
+fn match_one_char_tok_fast(b: u8) -> TokenKind {
+    match b {
+        b'(' => TokenKind::LParen,
+        b')' => TokenKind::RParen,
+        b'{' => TokenKind::LBrace,
+        b'}' => TokenKind::RBrace,
+        b'[' => TokenKind::LBracket,
+        b']' => TokenKind::RBracket,
+        b',' => TokenKind::Comma,
+        b':' => TokenKind::Colon,
+        b';' => TokenKind::Semi,
+        b'+' => TokenKind::Plus,
+        b'-' => TokenKind::Minus,
+        b'*' => TokenKind::Star,
+        b'/' => TokenKind::Slash,
+        b'%' => TokenKind::Percent,
+        b'&' => TokenKind::Amp,
+        b'|' => TokenKind::Pipe,
+        b'^' => TokenKind::Caret,
+        b'=' => TokenKind::Eq,
+        b'<' => TokenKind::Lt,
+        b'>' => TokenKind::Gt,
+        b'!' => TokenKind::Bang,
+        _ => TokenKind::Unknown,
+    }
+}
+
+/// Fast zero-allocation per-function slice lexer writing tokens with global byte offsets
+/// directly into a reusable per-thread `Vec<Token>`.
+fn lex_slice_into(src: &[u8], start: usize, end: usize, out: &mut Vec<Token>) {
+    out.clear();
+    let mut i = start;
+    while i < end {
+        let b = src[i];
+        if b.is_ascii_whitespace() {
+            i += 1;
+            continue;
+        }
+        if b == b'/' && i + 1 < end {
+            let nb = src[i + 1];
+            if nb == b'/' {
+                i += 2;
+                while i < end && src[i] != b'\n' {
+                    i += 1;
+                }
+                continue;
+            }
+            if nb == b'*' {
+                i = scan_block_comment_end_fast(src, i, end);
+                continue;
+            }
+        }
+        if b.is_ascii_alphabetic() || b == b'_' {
+            if b == b'r' || b == b'b' || b == b'c' {
+                if let Some((content_start, hashes)) = raw_string_start_fast(src, i, end) {
+                    let s_end = scan_raw_string_end_fast(src, content_start, hashes, end);
+                    out.push(Token {
+                        kind: TokenKind::StrLit as u16,
+                        flags: 0,
+                        start: i as u32,
+                        len: (s_end - i) as u32,
+                    });
+                    i = s_end;
+                    continue;
+                }
+            }
+            let s = i;
+            i += 1;
+            while i < end && (src[i].is_ascii_alphanumeric() || src[i] == b'_') {
+                i += 1;
+            }
+            let kind = classify_ident_fast(&src[s..i]);
+            out.push(Token {
+                kind: kind as u16,
+                flags: 0,
+                start: s as u32,
+                len: (i - s) as u32,
+            });
+            continue;
+        }
+        if b.is_ascii_digit() {
+            let s = i;
+            i += 1;
+            while i < end && (src[i].is_ascii_alphanumeric() || src[i] == b'_') {
+                i += 1;
+            }
+            out.push(Token {
+                kind: TokenKind::IntLit as u16,
+                flags: 0,
+                start: s as u32,
+                len: (i - s) as u32,
+            });
+            continue;
+        }
+        if b == b'"' {
+            let s = i;
+            i += 1;
+            while i < end {
+                if src[i] == b'\\' {
+                    i = (i + 2).min(end);
+                } else if src[i] == b'"' {
+                    i += 1;
+                    break;
+                } else {
+                    i += 1;
+                }
+            }
+            out.push(Token {
+                kind: TokenKind::StrLit as u16,
+                flags: 0,
+                start: s as u32,
+                len: (i - s) as u32,
+            });
+            continue;
+        }
+        if b == b'\'' {
+            if let Some(c_end) = try_scan_char_literal_fast(src, i, end) {
+                out.push(Token {
+                    kind: TokenKind::Unknown as u16,
+                    flags: 0,
+                    start: i as u32,
+                    len: (c_end - i) as u32,
+                });
+                i = c_end;
+                continue;
+            }
+        }
+        if i + 1 < end {
+            if let Some(k) = match_two_char_op_fast(b, src[i + 1]) {
+                out.push(Token {
+                    kind: k as u16,
+                    flags: 0,
+                    start: i as u32,
+                    len: 2,
+                });
+                i += 2;
+                continue;
+            }
+        }
+        let step = if b >= 0x80 {
+            utf8_char_len_fast(b).min(end - i)
+        } else {
+            1
+        };
+        out.push(Token {
+            kind: match_one_char_tok_fast(b) as u16,
+            flags: 0,
+            start: i as u32,
+            len: step as u32,
+        });
+        i += step;
+    }
+}
+
+/// Extract the function name directly from a byte span `[start..=end]` whose start points
+/// at `fn` (or `pub fn`) without lexing the function body.
+#[inline]
+fn extract_fn_name_from_span<'a>(src: &'a [u8], start: usize, end_excl: usize) -> Result<&'a str, String> {
+    let mut i = start;
+    let skip_ws_and_comments = |idx: &mut usize| {
+        while *idx < end_excl {
+            let b = src[*idx];
+            if b.is_ascii_whitespace() {
+                *idx += 1;
+            } else if b == b'/' && *idx + 1 < end_excl && src[*idx + 1] == b'/' {
+                *idx += 2;
+                while *idx < end_excl && src[*idx] != b'\n' {
+                    *idx += 1;
+                }
+            } else if b == b'/' && *idx + 1 < end_excl && src[*idx + 1] == b'*' {
+                *idx = scan_block_comment_end_fast(src, *idx, end_excl);
+            } else {
+                break;
+            }
+        }
+    };
+
+    skip_ws_and_comments(&mut i);
+    // Optional `pub`
+    if i + 3 <= end_excl
+        && &src[i..i + 3] == b"pub"
+        && (i + 3 == end_excl || !(src[i + 3].is_ascii_alphanumeric() || src[i + 3] == b'_'))
+    {
+        i += 3;
+        skip_ws_and_comments(&mut i);
+    }
+    // Required `fn`
+    if i + 2 > end_excl || &src[i..i + 2] != b"fn" {
+        return Err(format!("expected 'fn' at span start byte {start}"));
+    }
+    i += 2;
+    skip_ws_and_comments(&mut i);
+    if i >= end_excl || !(src[i].is_ascii_alphabetic() || src[i] == b'_') {
+        return Err(format!("expected function name identifier at byte {i}"));
+    }
+    let name_start = i;
+    i += 1;
+    while i < end_excl && (src[i].is_ascii_alphanumeric() || src[i] == b'_') {
+        i += 1;
+    }
+    std::str::from_utf8(&src[name_start..i])
+        .map_err(|e| format!("invalid UTF-8 in function name at byte {name_start}: {e}"))
+}
+
+fn parse_span_chunk<'a>(
+    src: &'a [u8],
+    func_indices: &FastMap<&'a str, usize>,
+    spans: &[(u32, u32)],
+) -> Result<ChunkOutput, String> {
+    let mut func_names = Vec::with_capacity(spans.len());
+    let mut funcs = Vec::with_capacity(spans.len());
+    let mut insts = Vec::with_capacity(spans.len() * 24);
+    let mut scratch = FnScratch::new();
+    let mut tok_buf = Vec::with_capacity(128);
+
+    for &(start_u32, end_u32) in spans {
+        let start = start_u32 as usize;
+        let end_excl = (end_u32 as usize)
+            .checked_add(1)
+            .ok_or_else(|| "span end overflow".to_string())?;
+        if start >= end_excl || end_excl > src.len() {
+            return Err(format!(
+                "invalid fn span ({start_u32}, {end_u32}) for source len {}",
+                src.len()
+            ));
+        }
+        lex_slice_into(src, start, end_excl, &mut tok_buf);
+        let mut p = SliceParser::new(src, &tok_buf, 0, tok_buf.len(), func_indices);
+        p.parse_single_fn(&mut scratch, &mut func_names, &mut funcs, &mut insts)?;
+    }
+
+    Ok(ChunkOutput {
+        func_names,
+        funcs,
+        insts,
+    })
+}
+
+/// Lex and parse top-level functions directly from precomputed `(start_byte, end_byte)`
+/// byte spans (inclusive of closing `}`, e.g. from `GpuCompilerContext::find_fn_spans_gpu`)
+/// in parallel across CPU cores, avoiding any global `Vec<Token>` allocation or
+/// single-threaded token scan.
+///
+/// Produces the exact byte-for-byte identical `MirModule` (`func_names`, `MirFuncHeader`,
+/// and `MirInst` stream) as `Parser::parse_module`.
+pub fn parse_source_from_fn_spans(src: &[u8], spans: &[(u32, u32)]) -> Result<MirModule, String> {
+    if spans.is_empty() {
+        return Ok(MirModule {
+            func_names: Vec::new(),
+            funcs: Vec::new(),
+            insts: Vec::new(),
+        });
+    }
+
+    // Pass 1: build `func_indices` directly from each span's `fn <name>` header.
+    let mut func_indices: FastMap<&str, usize> = FastMap::default();
+    func_indices.reserve(spans.len());
+    for (idx, &(start_u32, end_u32)) in spans.iter().enumerate() {
+        let start = start_u32 as usize;
+        let end_excl = (end_u32 as usize)
+            .checked_add(1)
+            .ok_or_else(|| "span end overflow".to_string())?;
+        if start >= end_excl || end_excl > src.len() {
+            return Err(format!(
+                "invalid fn span ({start_u32}, {end_u32}) for source len {}",
+                src.len()
+            ));
+        }
+        let name = extract_fn_name_from_span(src, start, end_excl)?;
+        func_indices.insert(name, idx);
+    }
+
+    // Pass 2: parallel per-function lex + parse when >= PARALLEL_FN_THRESHOLD functions.
+    if spans.len() >= PARALLEL_FN_THRESHOLD {
+        let num_threads = std::thread::available_parallelism()
+            .map(|n| n.get())
+            .unwrap_or(1)
+            .min(MAX_PARSE_THREADS)
+            .min(spans.len() / 16)
+            .max(1);
+
+        if num_threads > 1 {
+            let chunk_size = spans.len().div_ceil(num_threads);
+            let func_indices_ref = &func_indices;
+
+            let chunk_outputs: Result<Vec<ChunkOutput>, String> = std::thread::scope(|s| {
+                let mut chunks_iter = spans.chunks(chunk_size);
+                let first_chunk = chunks_iter.next().unwrap_or(&[]);
+                let mut handles = Vec::with_capacity(num_threads.saturating_sub(1));
+                for chunk in chunks_iter {
+                    handles.push(s.spawn(move || {
+                        parse_span_chunk(src, func_indices_ref, chunk)
+                    }));
+                }
+                let first_out = parse_span_chunk(src, func_indices_ref, first_chunk)?;
+                let mut out = Vec::with_capacity(handles.len() + 1);
+                out.push(first_out);
+                for h in handles {
+                    let res = h
+                        .join()
+                        .map_err(|_| "parser worker thread panicked".to_string())??;
+                    out.push(res);
+                }
+                Ok(out)
+            });
+            let chunk_outputs = chunk_outputs?;
+
+            let total_fns = spans.len();
+            let total_insts: usize = chunk_outputs.iter().map(|c| c.insts.len()).sum();
+            let mut module = MirModule {
+                func_names: Vec::with_capacity(total_fns),
+                funcs: Vec::with_capacity(total_fns),
+                insts: Vec::with_capacity(total_insts),
+            };
+
+            for chunk in chunk_outputs {
+                let base_offset = module.insts.len() as u32;
+                for mut hdr in chunk.funcs {
+                    hdr.inst_offset += base_offset;
+                    module.funcs.push(hdr);
+                }
+                module.func_names.extend(chunk.func_names);
+                module.insts.extend(chunk.insts);
+            }
+
+            return Ok(module);
+        }
+    }
+
+    // Single-threaded fast path (< 64 functions or 1 core).
+    let out = parse_span_chunk(src, &func_indices, spans)?;
+    Ok(MirModule {
+        func_names: out.func_names,
+        funcs: out.funcs,
+        insts: out.insts,
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1084,6 +1578,123 @@ mod tests {
         assert_eq!(par.func_names, seq.func_names);
         assert_eq!(par.funcs, seq.funcs);
         assert_eq!(par.insts, seq.insts);
+    }
+
+    /// CPU reference helper mimicking GPU `find_fn_spans_gpu` using `gpurustc-lexer`
+    /// DFA states + brace depth, returning `(fn_start_byte, closing_brace_byte)` pairs.
+    fn cpu_find_fn_spans(src: &[u8]) -> Vec<(u32, u32)> {
+        let states = gpurustc_lexer::dfa_monoid_scan_states(src);
+        let n = src.len();
+        let mut depth = 0i32;
+        let mut starts = Vec::new();
+        let mut ends = Vec::new();
+        for i in 0..n {
+            let b = src[i];
+            let st = states[i];
+            let d_before = depth;
+            if st == gpurustc_lexer::ST_NORMAL {
+                if b == b'{' {
+                    depth += 1;
+                } else if b == b'}' {
+                    depth -= 1;
+                }
+            }
+            if d_before == 0 && st == gpurustc_lexer::ST_IDENT && b == b'f' && i + 2 <= n {
+                let prev_st = if i == 0 { gpurustc_lexer::ST_NORMAL } else { states[i - 1] };
+                if prev_st != gpurustc_lexer::ST_IDENT
+                    && src[i + 1] == b'n'
+                    && (i + 2 == n || states[i + 2] != gpurustc_lexer::ST_IDENT)
+                {
+                    starts.push(i as u32);
+                }
+            }
+            if d_before == 1 && depth == 0 {
+                ends.push(i as u32);
+            }
+        }
+        let mut spans = Vec::with_capacity(starts.len());
+        let mut ei = 0usize;
+        for &s in &starts {
+            while ei < ends.len() && ends[ei] <= s {
+                ei += 1;
+            }
+            spans.push((s, ends[ei]));
+            ei += 1;
+        }
+        spans
+    }
+
+    #[test]
+    fn parse_source_from_fn_spans_matches_parse_tokens_bit_for_bit() {
+        // 1. Small multi-function module with forward calls, recursion, loops, comments, and pub/non-pub fns.
+        let small_src = br#"
+            // top-level comment with fn fake() { }
+            pub fn entry(buf: i64, n: i64) -> i64 {
+                /* block comment with } and fn bogus() {} */
+                let mut acc = 0;
+                for i in 0..n {
+                    let v = ptr_read(buf, i);
+                    ptr_write(buf, i, v + 1);
+                    acc += v;
+                }
+                let mut k = 0;
+                while k < 4 {
+                    k += 1;
+                }
+                loop {
+                    k += 1;
+                    if k == 6 { continue; }
+                    if k >= 9 { break; }
+                }
+                return acc + fib_rec(k) + helper(n);
+            }
+
+            fn fib_rec(n: i64) -> i64 {
+                if n <= 1 { return n; }
+                return fib_rec(n - 1) + fib_rec(n - 2);
+            }
+
+            pub fn helper(x: i64) -> i64 {
+                let mut y = (x << 2) ^ 0x55;
+                y += 10;
+                y -= 3;
+                y
+            }
+        "#;
+        let expected_small = parse_rust_to_mir(small_src).expect("parse_rust_to_mir failed");
+        let small_spans = cpu_find_fn_spans(small_src);
+        assert_eq!(small_spans.len(), 3);
+        let actual_small =
+            parse_source_from_fn_spans(small_src, &small_spans).expect("span parse failed");
+        assert_eq!(actual_small.func_names, expected_small.func_names);
+        assert_eq!(actual_small.funcs, expected_small.funcs);
+        assert_eq!(actual_small.insts, expected_small.insts);
+
+        // 2. Large module (>= 64 functions) exercising the parallel std::thread::scope fast path
+        //    with cross-chunk forward calls, recursion, and loops.
+        let n = 256usize;
+        let mut big_src = String::with_capacity(n * 180);
+        for i in 0..n {
+            let next = (i + 1) % n;
+            let vis = if i % 2 == 0 { "pub " } else { "" };
+            big_src.push_str(&format!(
+                "{vis}fn f_{i}(a: i64, b: i64) -> i64 {{\n\
+                 \tlet mut x = a * 3 + b;\n\
+                 \tfor k in 0..4 {{ x += k; }}\n\
+                 \tif x > 100 {{ return f_{next}(x - 1, b); }}\n\
+                 \treturn x + {i};\n\
+                 }}\n"
+            ));
+        }
+        let big_bytes = big_src.as_bytes();
+        let expected_big = parse_rust_to_mir(big_bytes).expect("big parse_rust_to_mir failed");
+        let big_spans = cpu_find_fn_spans(big_bytes);
+        assert_eq!(big_spans.len(), n);
+        let actual_big =
+            parse_source_from_fn_spans(big_bytes, &big_spans).expect("big span parse failed");
+        assert_eq!(actual_big.func_names, expected_big.func_names);
+        assert_eq!(actual_big.funcs, expected_big.funcs);
+        assert_eq!(actual_big.insts, expected_big.insts);
     }
 
     #[test]

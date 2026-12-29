@@ -184,7 +184,7 @@ fn can_elide_spill_store(
     }
     let nxt = insts[nk];
     if nxt.lhs == dst {
-        matches!(nxt.op, 2..=19 | 22 | 23 | 27 | 28)
+        matches!(nxt.op, 2..=19 | 22 | 23 | 27..=39)
     } else if nxt.rhs == dst && nk == k + 1 {
         matches!(nxt.op, 3 | 5 | 8 | 9 | 10)
     } else {
@@ -246,11 +246,15 @@ impl RegAlloc {
             match inst.op {
                 0 | 20 | 21 => {}
                 1 => bump(&mut reg_uses, &mut reg_score, inst.dst, w),
-                2 | 13 => {
+                2 | 13 | 29 | 31 | 37 | 38 => {
                     bump(&mut reg_uses, &mut reg_score, inst.dst, w);
                     bump(&mut reg_uses, &mut reg_score, inst.lhs, w);
                 }
-                3..=12 | 14..=19 | 27 | 28 => {
+                30 | 32 => {
+                    bump(&mut reg_uses, &mut reg_score, inst.lhs, w);
+                    bump(&mut reg_uses, &mut reg_score, inst.rhs, w);
+                }
+                3..=12 | 14..=19 | 27 | 28 | 33..=36 | 39 => {
                     bump(&mut reg_uses, &mut reg_score, inst.dst, w);
                     bump(&mut reg_uses, &mut reg_score, inst.lhs, w);
                     bump(&mut reg_uses, &mut reg_score, inst.rhs, w);
@@ -509,13 +513,21 @@ pub fn optimize_mir_module(module: &mut MirModule) {
                     || x == MirOp::Neg as u16
                     || x == MirOp::BrIfZero as u16
                     || x == MirOp::Ret as u16
-                    || x == MirOp::Arg as u16 =>
+                    || x == MirOp::Arg as u16
+                    || x == MirOp::Load8 as u16
+                    || x == MirOp::Load32 as u16
+                    || x == MirOp::I64ToF64 as u16
+                    || x == MirOp::F64ToI64 as u16 =>
                 {
                     inst.lhs = resolve_copy(inst.lhs, &copy_of);
                 }
                 x if (x >= MirOp::Add as u16 && x <= MirOp::Shr as u16)
                     || (x >= MirOp::CmpEq as u16 && x <= MirOp::CmpGe as u16)
-                    || x == MirOp::Load64 as u16 =>
+                    || x == MirOp::Load64 as u16
+                    || x == MirOp::Store8 as u16
+                    || x == MirOp::Store32 as u16
+                    || (x >= MirOp::FAdd64 as u16 && x <= MirOp::FDiv64 as u16)
+                    || x == MirOp::FCmpLt64 as u16 =>
                 {
                     inst.lhs = resolve_copy(inst.lhs, &copy_of);
                     inst.rhs = resolve_copy(inst.rhs, &copy_of);
@@ -533,6 +545,8 @@ pub fn optimize_mir_module(module: &mut MirModule) {
                 || op == MirOp::Ret as u16
                 || op == MirOp::Call as u16
                 || op == MirOp::Store64 as u16
+                || op == MirOp::Store8 as u16
+                || op == MirOp::Store32 as u16
             {
                 reset_block(&mut const_val, &mut copy_of);
                 func_insts.push(inst);
@@ -543,7 +557,11 @@ pub fn optimize_mir_module(module: &mut MirModule) {
                 func_insts.push(inst);
                 continue;
             }
-            if op == MirOp::Param as u16 || op == MirOp::Load64 as u16 {
+            if op == MirOp::Param as u16
+                || op == MirOp::Load64 as u16
+                || op == MirOp::Load8 as u16
+                || op == MirOp::Load32 as u16
+            {
                 invalidate_reg(inst.dst, &mut const_val, &mut copy_of);
                 func_insts.push(inst);
                 continue;
@@ -727,7 +745,11 @@ pub fn optimize_mir_module(module: &mut MirModule) {
                         || x == MirOp::Neg as u16
                         || x == MirOp::BrIfZero as u16
                         || x == MirOp::Ret as u16
-                        || x == MirOp::Arg as u16 =>
+                        || x == MirOp::Arg as u16
+                        || x == MirOp::Load8 as u16
+                        || x == MirOp::Load32 as u16
+                        || x == MirOp::I64ToF64 as u16
+                        || x == MirOp::F64ToI64 as u16 =>
                     {
                         if (inst.lhs as usize) < use_count.len() {
                             use_count[inst.lhs as usize] =
@@ -736,7 +758,11 @@ pub fn optimize_mir_module(module: &mut MirModule) {
                     }
                     x if (x >= MirOp::Add as u16 && x <= MirOp::Shr as u16)
                         || (x >= MirOp::CmpEq as u16 && x <= MirOp::CmpGe as u16)
-                        || x == MirOp::Load64 as u16 =>
+                        || x == MirOp::Load64 as u16
+                        || x == MirOp::Store8 as u16
+                        || x == MirOp::Store32 as u16
+                        || (x >= MirOp::FAdd64 as u16 && x <= MirOp::FDiv64 as u16)
+                        || x == MirOp::FCmpLt64 as u16 =>
                     {
                         if (inst.lhs as usize) < use_count.len() {
                             use_count[inst.lhs as usize] =
@@ -775,6 +801,7 @@ pub fn optimize_mir_module(module: &mut MirModule) {
                         || x == MirOp::Sub as u16
                         || x == MirOp::Mul as u16
                         || (x >= MirOp::BitAnd as u16 && x <= MirOp::CmpGe as u16)
+                        || (x >= MirOp::FAdd64 as u16 && x <= MirOp::FCmpLt64 as u16)
                 );
                 if is_pure
                     && (inst.dst as usize) < use_count.len()
@@ -910,6 +937,75 @@ pub fn emit_function_x86_64_with_relocs(
                 rax_vreg = -1;
                 ra.emit_load(&mut out, 1, inst.dst, &mut rax_vreg);
                 out.extend_from_slice(&[0x48, 0x89, 0x08]); // mov [rax], rcx
+            }
+            x if x == MirOp::Load8 as u16 => {
+                ra.emit_load(&mut out, 0, inst.lhs, &mut rax_vreg);
+                out.extend_from_slice(&[0x0F, 0xB6, 0x00]); // movzx eax, byte ptr [rax]
+                ra.emit_store_rax_or_elide(&mut out, insts, k, inst.dst, &mut rax_vreg);
+            }
+            x if x == MirOp::Store8 as u16 => {
+                ra.emit_load(&mut out, 0, inst.lhs, &mut rax_vreg);
+                ra.emit_load(&mut out, 1, inst.rhs, &mut rax_vreg);
+                out.extend_from_slice(&[0x88, 0x08]); // mov byte ptr [rax], cl
+            }
+            x if x == MirOp::Load32 as u16 => {
+                ra.emit_load(&mut out, 0, inst.lhs, &mut rax_vreg);
+                out.extend_from_slice(&[0x8B, 0x00]); // mov eax, dword ptr [rax]
+                ra.emit_store_rax_or_elide(&mut out, insts, k, inst.dst, &mut rax_vreg);
+            }
+            x if x == MirOp::Store32 as u16 => {
+                ra.emit_load(&mut out, 0, inst.lhs, &mut rax_vreg);
+                ra.emit_load(&mut out, 1, inst.rhs, &mut rax_vreg);
+                out.extend_from_slice(&[0x89, 0x08]); // mov dword ptr [rax], ecx
+            }
+            x if x == MirOp::FAdd64 as u16
+                || x == MirOp::FSub64 as u16
+                || x == MirOp::FMul64 as u16
+                || x == MirOp::FDiv64 as u16 =>
+            {
+                let sse_op: u8 = match x {
+                    o if o == MirOp::FAdd64 as u16 => 0x58, // addsd
+                    o if o == MirOp::FSub64 as u16 => 0x5C, // subsd
+                    o if o == MirOp::FMul64 as u16 => 0x59, // mulsd
+                    _ => 0x5E,                              // divsd
+                };
+                ra.emit_load(&mut out, 0, inst.lhs, &mut rax_vreg);
+                ra.emit_load(&mut out, 1, inst.rhs, &mut rax_vreg);
+                out.extend_from_slice(&[
+                    0x66, 0x48, 0x0F, 0x6E, 0xC0, // movq xmm0, rax
+                    0x66, 0x48, 0x0F, 0x6E, 0xC9, // movq xmm1, rcx
+                    0xF2, 0x0F, sse_op, 0xC1,     // {add,sub,mul,div}sd xmm0, xmm1
+                    0x66, 0x48, 0x0F, 0x7E, 0xC0, // movq rax, xmm0
+                ]);
+                ra.emit_store_rax_or_elide(&mut out, insts, k, inst.dst, &mut rax_vreg);
+            }
+            x if x == MirOp::I64ToF64 as u16 => {
+                ra.emit_load(&mut out, 0, inst.lhs, &mut rax_vreg);
+                out.extend_from_slice(&[
+                    0xF2, 0x48, 0x0F, 0x2A, 0xC0, // cvtsi2sd xmm0, rax
+                    0x66, 0x48, 0x0F, 0x7E, 0xC0, // movq rax, xmm0
+                ]);
+                ra.emit_store_rax_or_elide(&mut out, insts, k, inst.dst, &mut rax_vreg);
+            }
+            x if x == MirOp::F64ToI64 as u16 => {
+                ra.emit_load(&mut out, 0, inst.lhs, &mut rax_vreg);
+                out.extend_from_slice(&[
+                    0x66, 0x48, 0x0F, 0x6E, 0xC0, // movq xmm0, rax
+                    0xF2, 0x48, 0x0F, 0x2C, 0xC0, // cvttsd2si rax, xmm0
+                ]);
+                ra.emit_store_rax_or_elide(&mut out, insts, k, inst.dst, &mut rax_vreg);
+            }
+            x if x == MirOp::FCmpLt64 as u16 => {
+                ra.emit_load(&mut out, 0, inst.lhs, &mut rax_vreg);
+                ra.emit_load(&mut out, 1, inst.rhs, &mut rax_vreg);
+                out.extend_from_slice(&[
+                    0x66, 0x48, 0x0F, 0x6E, 0xC0, // movq xmm0, rax
+                    0x66, 0x48, 0x0F, 0x6E, 0xC9, // movq xmm1, rcx
+                    0x31, 0xC0,                   // xor eax, eax
+                    0x66, 0x0F, 0x2E, 0xC8,       // ucomisd xmm1, xmm0
+                    0x0F, 0x97, 0xC0,             // seta al (true iff xmm1 > xmm0 && !NaN)
+                ]);
+                ra.emit_store_rax_or_elide(&mut out, insts, k, inst.dst, &mut rax_vreg);
             }
             x if x == MirOp::ConstI64 as u16 => {
                 let pd = ra.phys(inst.dst);
@@ -1924,6 +2020,143 @@ mod tests {
                 assert_eq!(jit_exec_i64(&unopt_res, "fold_test", &[x]).unwrap(), expected);
                 assert_eq!(jit_exec_i64(&opt_res, "fold_test", &[x]).unwrap(), expected);
             }
+        }
+    }
+
+    #[test]
+    fn jit_executes_load8_store8_and_load32_store32() {
+        // fn rw_subword(p8: *mut u8, p32: *mut u32) -> i64 {
+        //   let b = *p8;        // zero-extended u8 (0xFF -> 255)
+        //   let w = *p32;       // zero-extended u32 (0xDEAD_BEEF -> 0x0000_0000_DEAD_BEEF)
+        //   *p8 = (b ^ 0xAA);
+        //   *p32 = (w + 1);
+        //   return b + w;
+        // }
+        let mut m = MirModule::default();
+        let insts = vec![
+            MirInst::new(MirOp::Param, 0, 0, 0, 0),       // r0 = p8
+            MirInst::new(MirOp::Param, 1, 0, 0, 1),       // r1 = p32
+            MirInst::new(MirOp::Load8, 2, 0, 0, 0),       // r2 = *(u8*)r0
+            MirInst::new(MirOp::Load32, 3, 1, 0, 0),      // r3 = *(u32*)r1
+            MirInst::new(MirOp::ConstI64, 4, 0, 0, 0xAA), // r4 = 0xAA
+            MirInst::new(MirOp::BitXor, 5, 2, 4, 0),      // r5 = r2 ^ 0xAA
+            MirInst::new(MirOp::Store8, 0, 0, 5, 0),      // *(u8*)r0 = r5 as u8
+            MirInst::new(MirOp::ConstI64, 6, 0, 0, 1),    // r6 = 1
+            MirInst::new(MirOp::Add, 7, 3, 6, 0),         // r7 = r3 + 1
+            MirInst::new(MirOp::Store32, 0, 1, 7, 0),     // *(u32*)r1 = r7 as u32
+            MirInst::new(MirOp::Add, 8, 2, 3, 0),         // r8 = r2 + r3
+            MirInst::new(MirOp::Ret, 0, 8, 0, 0),
+        ];
+        m.func_names.push("rw_subword".into());
+        m.funcs.push(MirFuncHeader {
+            inst_offset: 0,
+            inst_count: insts.len() as u32,
+            param_count: 2,
+            reg_count: 9,
+            flags: 0,
+        });
+        m.insts = insts;
+
+        // Ensure optimize_mir_module preserves Store8/Store32 side effects.
+        optimize_mir_module(&mut m);
+        assert!(m.insts.iter().any(|i| i.op == MirOp::Store8 as u16));
+        assert!(m.insts.iter().any(|i| i.op == MirOp::Store32 as u16));
+
+        let res = codegen_module_cpu(&m, TargetAbi::host_default()).unwrap();
+        let _sysv = codegen_module_cpu(&m, TargetAbi::SysV).unwrap();
+
+        #[cfg(windows)]
+        {
+            let mut bytes: [u8; 4] = [0xFF, 0x11, 0x22, 0x33];
+            let mut words: [u32; 2] = [0xDEAD_BEEF, 0xCAFE_BABE];
+            let ret = jit_exec_i64(
+                &res,
+                "rw_subword",
+                &[bytes.as_mut_ptr() as i64, words.as_mut_ptr() as i64],
+            )
+            .unwrap();
+            assert_eq!(ret, 0xFFi64 + 0xDEAD_BEEFi64);
+            // Adjacent bytes/words must be untouched!
+            assert_eq!(bytes, [0x55, 0x11, 0x22, 0x33]);
+            assert_eq!(words, [0xDEAD_BEF0, 0xCAFE_BABE]);
+        }
+    }
+
+    #[test]
+    fn jit_executes_f64_sse2_arithmetic_and_nan_safe_cmp() {
+        let mut m = MirModule::default();
+
+        // fn f64_formula(a: i64, b: i64) -> i64 {
+        //   // (((a as f64) + (b as f64)) * 3.5 - 1.25) / 2.0 -> as i64
+        // }
+        let f1 = vec![
+            MirInst::new(MirOp::Param, 0, 0, 0, 0),
+            MirInst::new(MirOp::Param, 1, 0, 0, 1),
+            MirInst::new(MirOp::I64ToF64, 2, 0, 0, 0),
+            MirInst::new(MirOp::I64ToF64, 3, 1, 0, 0),
+            MirInst::new(MirOp::FAdd64, 4, 2, 3, 0),
+            MirInst::new(MirOp::ConstI64, 5, 0, 0, 3.5f64.to_bits() as i64),
+            MirInst::new(MirOp::FMul64, 6, 4, 5, 0),
+            MirInst::new(MirOp::ConstI64, 7, 0, 0, 1.25f64.to_bits() as i64),
+            MirInst::new(MirOp::FSub64, 8, 6, 7, 0),
+            MirInst::new(MirOp::ConstI64, 9, 0, 0, 2.0f64.to_bits() as i64),
+            MirInst::new(MirOp::FDiv64, 10, 8, 9, 0),
+            MirInst::new(MirOp::F64ToI64, 11, 10, 0, 0),
+            MirInst::new(MirOp::Ret, 0, 11, 0, 0),
+        ];
+
+        // fn f64_lt_bits(a_bits: i64, b_bits: i64) -> i64 { (a < b) as i64 }
+        let f2 = vec![
+            MirInst::new(MirOp::Param, 0, 0, 0, 0),
+            MirInst::new(MirOp::Param, 1, 0, 0, 1),
+            MirInst::new(MirOp::FCmpLt64, 2, 0, 1, 0),
+            MirInst::new(MirOp::Ret, 0, 2, 0, 0),
+        ];
+
+        m.func_names.push("f64_formula".into());
+        m.funcs.push(MirFuncHeader {
+            inst_offset: 0,
+            inst_count: f1.len() as u32,
+            param_count: 2,
+            reg_count: 12,
+            flags: 0,
+        });
+        let f2_off = f1.len() as u32;
+        m.func_names.push("f64_lt_bits".into());
+        m.funcs.push(MirFuncHeader {
+            inst_offset: f2_off,
+            inst_count: f2.len() as u32,
+            param_count: 2,
+            reg_count: 3,
+            flags: 0,
+        });
+        m.insts.extend(f1);
+        m.insts.extend(f2);
+
+        optimize_mir_module(&mut m);
+        let res = codegen_module_cpu(&m, TargetAbi::host_default()).unwrap();
+        let _sysv = codegen_module_cpu(&m, TargetAbi::SysV).unwrap();
+
+        #[cfg(windows)]
+        {
+            // (((10 + 5) * 3.5) - 1.25) / 2.0 = (52.5 - 1.25) / 2.0 = 25.625 -> 25
+            assert_eq!(jit_exec_i64(&res, "f64_formula", &[10, 5]).unwrap(), 25);
+            // (((-10 + -4) * 3.5) - 1.25) / 2.0 = (-49.0 - 1.25) / 2.0 = -25.125 -> -25
+            assert_eq!(jit_exec_i64(&res, "f64_formula", &[-10, -4]).unwrap(), -25);
+
+            let lt = |a: f64, b: f64| -> i64 {
+                jit_exec_i64(&res, "f64_lt_bits", &[a.to_bits() as i64, b.to_bits() as i64])
+                    .unwrap()
+            };
+            assert_eq!(lt(1.5, 2.5), 1);
+            assert_eq!(lt(2.5, 1.5), 0);
+            assert_eq!(lt(2.5, 2.5), 0);
+            assert_eq!(lt(-0.0, 0.0), 0);
+            assert_eq!(lt(-1.0, 0.0), 1);
+            // IEEE-754 NaN comparisons must ALL return 0 (false)
+            assert_eq!(lt(f64::NAN, 1.0), 0);
+            assert_eq!(lt(1.0, f64::NAN), 0);
+            assert_eq!(lt(f64::NAN, f64::NAN), 0);
         }
     }
 }

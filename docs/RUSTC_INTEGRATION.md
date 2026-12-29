@@ -19,10 +19,52 @@ Works with **any** installed `rustc` toolchain (`stable`, `beta`, `nightly`, `1.
 3. **Optional MIR offload (`GPURUSTC_MIR_OFFLOAD=1`)**:
    - When `GPURUSTC_MIR_OFFLOAD=1` is set and the invocation compiles a `.rs` crate (skipping `--version`, `--print`, Cargo's `___` probe, and `build_script_*`), `gpurustc` runs a shadow `<rustc> --emit=mir -o <temp.mir>` (stripping conflicting `--emit`, `-o`, `--out-dir`, `--json`, and `--error-format` flags).
    - Eligible scalar functions are imported via `mir_import::parse_rustc_mir`, optimized with `optimize_mir_module`, and lowered to x86-64 machine code on GPU (or CPU fallback).
+   - For every crate with at least one offloaded function, `gpurustc` emits two sidecar artifacts into `--out-dir` (or `GPURUSTC_OFFLOAD_DIR` if set, falling back to the OS temp directory):
+     1. `<crate_name>.gpurustc.obj` (Win64 COFF on Windows) or `<crate_name>.gpurustc.o` (ELF64 on Unix) containing the compiled x86-64 machine code for all offloaded functions.
+     2. `<crate_name>.gpurustc.json` manifest describing the offloaded crate and compiled functions.
    - A single summary line is logged to stderr without interfering with Cargo's JSON diagnostics or exit code:
      ```text
-     [gpurustc-wrapper] crate=<name> rustc=<ver> offloaded=<N> funcs (<B> B x86-64 on <GPU/CPU>)
+     [gpurustc-wrapper] crate=<name> rustc=<ver> offloaded=<N> funcs (<B> B x86-64 on <GPU/CPU>) -> <out_dir>/<crate_name>.gpurustc.obj
      ```
+
+### Sidecar Offload Artifacts (`.gpurustc.obj` / `.gpurustc.json`)
+
+Each offloaded crate produces a standard linkable object file (`COFF` on Windows, `ELF64` on Unix) alongside a machine-readable JSON manifest:
+
+```json
+{
+  "crate_name": "my_crate",
+  "rustc_version": "1.86.0",
+  "backend": "GPU (NVIDIA GeForce RTX ...)",
+  "offloaded_funcs": 4,
+  "total_text_bytes": 384,
+  "mir_parse_ms": 0.412,
+  "codegen_ms": 0.185,
+  "obj_path": "target\\debug\\deps\\my_crate.gpurustc.obj",
+  "func_names": [
+    "add",
+    "fib",
+    "gcd",
+    "sum_range"
+  ]
+}
+```
+
+### Self-Diagnostics (`gpurustc doctor`)
+
+Run `gpurustc doctor` before enabling `RUSTC_WRAPPER` to verify your toolchain, CUDA GPU / kernel binary, and live compiler parity:
+
+```powershell
+gpurustc doctor
+```
+
+`gpurustc doctor` checks:
+- `gpurustc` version, host OS/architecture, and target ABI (`Win64 COFF` or `SysV ELF64`).
+- Installed `rustc --version` and `cargo --version`.
+- Presence and size of `gpurustc_kernels.fatbin` / `gpurustc_kernels.ptx`.
+- CUDA Driver API / NVIDIA GPU detection (or clear CPU fallback status).
+- Live end-to-end self-test compiling `fib(20)` (verifying bit-exact GPU vs CPU x86-64 parity when a GPU is active, and JIT-executing `fib(20) == 6765` on Windows x64).
+- Prints ready-to-paste PowerShell and Bash `RUSTC_WRAPPER` setup snippets.
 
 ### Usage
 
@@ -48,7 +90,8 @@ gpurustc wrap rustc --crate-type lib src/lib.rs
 | Variable | Values | Description |
 |---|---|---|
 | `RUSTC_WRAPPER` | Path to `gpurustc.exe` | Enables Cargo wrapper mode automatically. |
-| `GPURUSTC_MIR_OFFLOAD` | `1` / `true` / `yes` | Enables shadow `--emit=mir` + GPU/CPU x86-64 offload. |
+| `GPURUSTC_MIR_OFFLOAD` | `1` / `true` / `yes` | Enables shadow `--emit=mir` + GPU/CPU x86-64 offload and `.gpurustc.obj`/`.json` emission. |
+| `GPURUSTC_OFFLOAD_DIR` | Directory path | Overrides `--out-dir` as the destination for `<crate_name>.gpurustc.{obj,o}` and `<crate_name>.gpurustc.json`. |
 | `GPURUSTC_BACKEND` | `auto` (default), `gpu`, `cpu`, `verify` | Selects codegen backend during MIR offload. |
 | `GPURUSTC_KERNEL_PATH` | Path to `.fatbin` or `.ptx` | Overrides kernel binary discovery when running outside the repo root. |
 

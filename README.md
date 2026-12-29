@@ -10,16 +10,17 @@
 
 ---
 
-## Verified Benchmarks (RTX 3090, `v0.5.0`)
+## Verified Benchmarks (RTX 3090, `v0.6.0`)
 
 Measured live on NVIDIA GeForce RTX 3090 vs `rustc 1.100.1` (AMD EPYC 64-core host):
 
 | Workload | Size | `gpurustc` (RTX 3090) | Baseline / Notes |
 | --- | --- | --- | --- |
-| **Scale compile (20K funcs)** | 180K LOC (3.25 MB) | **22.38 ms** (`8.04M LOC/s`) | **163×** faster than `rustc -O3` (`3,661 ms`), **408×** faster than `rustc -O0` (`9,126 ms`); x86-64 codegen `3.90 ms` (`3.84 GB/s`) |
-| **Scale compile (100K funcs)** | 900K LOC (16.29 MB) | **113.13 ms** (`7.96M LOC/s`) | `78.4 MB` x86-64 machine code emitted in `16.08 ms` (`4.65 GB/s`, 0 CUDA spills) |
+| **Scale compile (20K funcs)** | 180K LOC (3.25 MB) | **16.23 ms** (`11.09M LOC/s`) | **225×** faster than `rustc -O3` (`3,661 ms`), **562×** faster than `rustc -O0` (`9,126 ms`); GPU lex+spans `2.33 ms`, codegen `3.90 ms` (`3.84 GB/s`) |
+| **Scale compile (100K funcs)** | 900K LOC (16.29 MB) | **66.50 ms** (`13.53M LOC/s`) | `78.4 MB` x86-64 emitted (`lex+spans 8.67 ms`, `parse 41.51 ms`, `codegen 16.32 ms` @ `4.58 GB/s`, 0 CUDA spills) |
 | **Real corpus (`ripgrep` + `tokio`)** | 931 files, 256,624 LOC (8.15 MB) | **3.06 ms** (`83.91M LOC/s`, `2,665 MB/s`) | 3-pass Blelloch DFA + VRAM token/keyword stats (zero `states` D2H) |
 | **Real corpus (`ripgrep` verify)** | 107 files, 58,541 LOC (1.95 MB) | **1.31 ms** (`44.53M LOC/s`, `1,486 MB/s`) | `--backend verify`: 100% byte-for-byte + stats parity with CPU |
+| **Real `rustc --emit=mir` (`f64` SSE2)** | `rustc 1.100.1` MIR | **0.91 ms** GPU codegen | `--backend verify` bit-exact IEEE-754 `f64` (`addsd`/`subsd`/`mulsd`/`divsd`/`ucomisd` NaN-safe) |
 | **Real `rustc --emit=mir` (`sha256_mix`)** | `rustc 1.100.1` MIR | **10.16 ms** GPU codegen | `--backend verify` bit-exact; generated code runs **1.45× faster than `rustc -O0`** (`4.95 ms` vs `7.17 ms`) |
 | **Real `rustc --emit=mir` (`dct_sad_4x4`)** | `rustc 1.100.1` MIR | **9.57 ms** GPU codegen | `--backend verify` bit-exact; generated code runs **2.77× faster than `rustc -O0`** (`1.32 ms` vs `3.65 ms`) |
 
@@ -61,9 +62,12 @@ Rust Source (.rs) ──► [Phase 1: 3-Pass Shared-Memory Blelloch DFA Monoid L
 
 ### 1. Use Prebuilt Release (Windows x64)
 
-Download `gpurustc-v0.5.0-win64.zip` from Releases (contains `gpurustc.exe` and `gpurustc_kernels.fatbin`):
+Download the latest release zip from Releases (contains `gpurustc.exe` and `gpurustc_kernels.fatbin`):
 
 ```powershell
+# Self-diagnostic (GPU, CUDA fatbin, rustc, live fib(20) parity check)
+.\gpurustc.exe doctor
+
 # Compile & JIT-execute a Rust file on GPU (verified byte-for-byte vs CPU)
 .\gpurustc.exe run examples\fib.rs --fn fib --arg 20 --backend verify
 

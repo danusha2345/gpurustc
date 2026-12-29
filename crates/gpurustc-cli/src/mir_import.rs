@@ -35,7 +35,7 @@ pub struct MirImportReport {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum ScalarTy {
+enum PointeeTy {
     Bool,
     I8,
     I16,
@@ -45,12 +45,11 @@ enum ScalarTy {
     U16,
     U32,
     U64,
+    F64,
     Unit,
-    /// Simple C-like enum parameter represented as a scalar discriminant tag.
-    EnumTag,
 }
 
-impl ScalarTy {
+impl PointeeTy {
     fn parse(raw: &str) -> Option<Self> {
         match raw.trim() {
             "bool" => Some(Self::Bool),
@@ -62,8 +61,71 @@ impl ScalarTy {
             "u16" => Some(Self::U16),
             "u32" | "char" => Some(Self::U32),
             "u64" | "usize" => Some(Self::U64),
+            "f64" => Some(Self::F64),
             "()" => Some(Self::Unit),
             _ => None,
+        }
+    }
+
+    fn byte_size(self) -> Option<u64> {
+        match self {
+            Self::Bool | Self::I8 | Self::U8 => Some(1),
+            Self::I16 | Self::U16 => Some(2),
+            Self::I32 | Self::U32 => Some(4),
+            Self::I64 | Self::U64 | Self::F64 => Some(8),
+            Self::Unit => None,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ScalarTy {
+    Bool,
+    I8,
+    I16,
+    I32,
+    I64,
+    U8,
+    U16,
+    U32,
+    U64,
+    F64,
+    Ptr(PointeeTy),
+    Unit,
+    /// Simple C-like enum parameter represented as a scalar discriminant tag.
+    EnumTag,
+}
+
+impl ScalarTy {
+    fn parse(raw: &str) -> Option<Self> {
+        let t = raw.trim();
+        if let Some(rest) = t.strip_prefix("*const ").or_else(|| t.strip_prefix("*mut ")) {
+            return PointeeTy::parse(rest).map(Self::Ptr);
+        }
+        match t {
+            "bool" => Some(Self::Bool),
+            "i8" => Some(Self::I8),
+            "i16" => Some(Self::I16),
+            "i32" => Some(Self::I32),
+            "i64" | "isize" => Some(Self::I64),
+            "u8" => Some(Self::U8),
+            "u16" => Some(Self::U16),
+            "u32" | "char" => Some(Self::U32),
+            "u64" | "usize" => Some(Self::U64),
+            "f64" => Some(Self::F64),
+            "()" => Some(Self::Unit),
+            _ => None,
+        }
+    }
+
+    fn size_and_align(self) -> Option<(u64, u64)> {
+        match self {
+            Self::Bool | Self::I8 | Self::U8 => Some((1, 1)),
+            Self::I16 | Self::U16 => Some((2, 2)),
+            Self::I32 | Self::U32 => Some((4, 4)),
+            Self::I64 | Self::U64 | Self::F64 | Self::Ptr(_) => Some((8, 8)),
+            Self::Unit => Some((0, 1)),
+            Self::EnumTag => None,
         }
     }
 
@@ -142,6 +204,42 @@ enum BuiltinIntOp {
     SaturatingSub,
     Min,
     Max,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum BuiltinPtrOp {
+    Add,
+    Sub,
+    ByteAdd,
+    ByteSub,
+}
+
+/// Recognize raw pointer arithmetic calls emitted by `rustc --emit=mir`:
+/// - `std::ptr::const_ptr::<impl *const T>::{add,sub,offset,wrapping_add,wrapping_sub,wrapping_offset,byte_add,byte_sub}`
+/// - `core::ptr::mut_ptr::<impl *mut T>::{add,sub,...}`
+fn parse_builtin_ptr_callee(callee: &str) -> Option<(BuiltinPtrOp, PointeeTy)> {
+    let c = callee.trim();
+    if let Some(impl_pos) = c.find("<impl ") {
+        let after_impl = &c[impl_pos + 6..];
+        if let Some(end_ty) = after_impl.find(">::") {
+            let ty_str = after_impl[..end_ty].trim();
+            let method = after_impl[end_ty + 3..].trim();
+            let ScalarTy::Ptr(pt) = ScalarTy::parse(ty_str)? else {
+                return None;
+            };
+            let op = match method {
+                "add" | "wrapping_add" | "offset" | "wrapping_offset" => BuiltinPtrOp::Add,
+                "sub" | "wrapping_sub" => BuiltinPtrOp::Sub,
+                "byte_add" | "wrapping_byte_add" | "byte_offset" | "wrapping_byte_offset" => {
+                    BuiltinPtrOp::ByteAdd
+                }
+                "byte_sub" | "wrapping_byte_sub" => BuiltinPtrOp::ByteSub,
+                _ => return None,
+            };
+            return Some((op, pt));
+        }
+    }
+    None
 }
 
 /// Recognize common Rust integer/Ord method calls emitted in `rustc --emit=mir`:
@@ -638,17 +736,66 @@ fn parse_char_literal(s: &str) -> Option<i64> {
     }
 }
 
-/// Parse an integer/bool/char/named MIR constant like:
+/// Check whether a MIR constant operand is an `f64` literal or named `f64` constant.
+fn is_f64_const(s: &str) -> bool {
+    let s = s.trim();
+    let s = s.strip_prefix("const ").unwrap_or(s).trim();
+    if matches!(
+        s,
+        "f64::INFINITY" | "f64::NEG_INFINITY" | "f64::NAN" | "f64::MIN" | "f64::MAX"
+    ) {
+        return true;
+    }
+    let is_radix = s.starts_with("0x")
+        || s.starts_with("0X")
+        || s.starts_with("-0x")
+        || s.starts_with("-0X")
+        || s.starts_with("0b")
+        || s.starts_with("0B")
+        || s.starts_with("0o")
+        || s.starts_with("0O");
+    !is_radix && s.ends_with("f64")
+}
+
+/// Parse an integer/bool/char/f64/named MIR constant like:
 /// `const 42_i64`, `const -1_i64`, `const 0xff_u32`, `const true`, `const false`,
-/// `const 0_usize`, `const i64::MIN`, `const 'a'`, `const ()`, or bare `42`.
+/// `const 0_usize`, `const i64::MIN`, `const 'a'`, `const 0.5f64`, `const ()`, or bare `42`.
 fn parse_mir_const(s: &str) -> Result<i64, String> {
     let s = s.trim();
     let s = s.strip_prefix("const ").unwrap_or(s).trim();
+
+    // `<T as std::mem::SizedTypeProperties>::SIZE` / `::ALIGN`
+    if let Some(rest) = s.strip_prefix('<') {
+        if let Some(as_pos) = rest.find(" as ") {
+            let ty_str = rest[..as_pos].trim();
+            let after_as = &rest[as_pos + 4..];
+            if let Some(close_pos) = after_as.find(">::") {
+                let trait_part = after_as[..close_pos].trim();
+                let assoc = after_as[close_pos + 3..].trim();
+                if trait_part.ends_with("SizedTypeProperties") {
+                    if let Some(ty) = ScalarTy::parse(ty_str) {
+                        if let Some((sz, align)) = ty.size_and_align() {
+                            match assoc {
+                                "SIZE" => return Ok(sz as i64),
+                                "ALIGN" => return Ok(align as i64),
+                                _ => {}
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
 
     match s {
         "true" => return Ok(1),
         "false" => return Ok(0),
         "()" => return Ok(0),
+        "f64::INFINITY" => return Ok(f64::INFINITY.to_bits() as i64),
+        "f64::NEG_INFINITY" => return Ok(f64::NEG_INFINITY.to_bits() as i64),
+        "f64::NAN" => return Ok(f64::NAN.to_bits() as i64),
+        "f64::MIN" => return Ok(f64::MIN.to_bits() as i64),
+        "f64::MAX" => return Ok(f64::MAX.to_bits() as i64),
         "i8::MIN" => return Ok(i8::MIN as i64),
         "i8::MAX" => return Ok(i8::MAX as i64),
         "u8::MIN" => return Ok(0),
@@ -666,6 +813,15 @@ fn parse_mir_const(s: &str) -> Result<i64, String> {
         "u64::MIN" | "usize::MIN" => return Ok(0),
         "u64::MAX" | "usize::MAX" => return Ok(u64::MAX as i64),
         _ => {}
+    }
+
+    if is_f64_const(s) {
+        let num_part = s.strip_suffix("f64").unwrap().trim_end_matches('_');
+        let clean: String = num_part.chars().filter(|&c| c != '_').collect();
+        return clean
+            .parse::<f64>()
+            .map(|v| v.to_bits() as i64)
+            .map_err(|e| format!("invalid f64 MIR const '{s}': {e}"));
     }
 
     if s.starts_with('\'') && s.ends_with('\'') {
@@ -806,6 +962,41 @@ fn extract_place_local(s: &str) -> Option<u32> {
     parse_local_index(t)
 }
 
+/// Find `" as "` at top-level (outside `(...)`, `<...>`, `[...]`), so Rvalues like
+/// `Ne(const <u8 as std::mem::SizedTypeProperties>::SIZE, const 0_usize)` are not
+/// mistaken for cast expressions.
+fn find_top_level_as(s: &str) -> Option<usize> {
+    let bytes = s.as_bytes();
+    let mut depth = 0i32;
+    let mut i = 0usize;
+    while i + 4 <= bytes.len() {
+        match bytes[i] {
+            b'(' | b'<' | b'[' => depth += 1,
+            b')' | b'>' | b']' => depth -= 1,
+            b' ' if depth == 0 && &bytes[i..i + 4] == b" as " => return Some(i),
+            _ => {}
+        }
+        i += 1;
+    }
+    None
+}
+
+/// Extract the pointer local `_N` from a simple dereference place such as
+/// `(*_9)`, `copy (*_9)`, `move (*_9)`, or `*_1`.
+fn extract_deref_local(s: &str) -> Option<u32> {
+    let mut t = s.trim();
+    if let Some(r) = t.strip_prefix("copy ") {
+        t = r.trim();
+    } else if let Some(r) = t.strip_prefix("move ") {
+        t = r.trim();
+    }
+    while t.starts_with('(') && t.ends_with(')') {
+        t = t[1..t.len() - 1].trim();
+    }
+    let rest = t.strip_prefix('*')?.trim();
+    parse_local_index(rest)
+}
+
 /// Fold a constant value through an integer cast `val as target_ty`.
 fn fold_const_cast(val: i64, target_ty: ScalarTy) -> i64 {
     match target_ty {
@@ -816,7 +1007,12 @@ fn fold_const_cast(val: i64, target_ty: ScalarTy) -> i64 {
         ScalarTy::I8 => (val as i8) as i64,
         ScalarTy::I16 => (val as i16) as i64,
         ScalarTy::I32 => (val as i32) as i64,
-        ScalarTy::I64 | ScalarTy::U64 | ScalarTy::Unit | ScalarTy::EnumTag => val,
+        ScalarTy::I64
+        | ScalarTy::U64
+        | ScalarTy::F64
+        | ScalarTy::Ptr(_)
+        | ScalarTy::Unit
+        | ScalarTy::EnumTag => val,
     }
 }
 
@@ -915,7 +1111,12 @@ impl FnLowerer {
                 self.cur_insts
                     .push(MirInst::new(MirOp::Shr, dst, tmp, sh, 0));
             }
-            ScalarTy::I64 | ScalarTy::U64 | ScalarTy::Unit | ScalarTy::EnumTag => {
+            ScalarTy::I64
+            | ScalarTy::U64
+            | ScalarTy::F64
+            | ScalarTy::Ptr(_)
+            | ScalarTy::Unit
+            | ScalarTy::EnumTag => {
                 if dst != src {
                     self.cur_insts
                         .push(MirInst::new(MirOp::Copy, dst, src, 0, 0));
@@ -1346,7 +1547,219 @@ impl FnLowerer {
         r
     }
 
-    /// Lower an operand (`const ...`, `copy _N`, `move _N`, `move (_N.0: i64)`, `_N`) into a register.
+    /// Load from a raw pointer local `(*_ptr_local)` using `Load8`/`Load32`/`Load64`.
+    fn emit_load_from_ptr(
+        &mut self,
+        dst: u16,
+        ptr_local: u32,
+        hint_ty: Option<ScalarTy>,
+    ) -> Result<(), String> {
+        let pointee = match self.local_types.get(&ptr_local).copied() {
+            Some(ScalarTy::Ptr(pt)) if pt != PointeeTy::Unit => pt,
+            _ => match hint_ty {
+                Some(ScalarTy::U8) => PointeeTy::U8,
+                Some(ScalarTy::I8) => PointeeTy::I8,
+                Some(ScalarTy::Bool) => PointeeTy::Bool,
+                Some(ScalarTy::U32) => PointeeTy::U32,
+                Some(ScalarTy::I32) => PointeeTy::I32,
+                Some(ScalarTy::U64) => PointeeTy::U64,
+                Some(ScalarTy::I64) => PointeeTy::I64,
+                Some(ScalarTy::F64) => PointeeTy::F64,
+                _ => {
+                    return Err(format!(
+                        "unsupported pointer deref load from local _{ptr_local}"
+                    ));
+                }
+            },
+        };
+        let ptr_reg = self.reg_for_local(ptr_local);
+        match pointee {
+            PointeeTy::U8 | PointeeTy::Bool => {
+                self.cur_insts
+                    .push(MirInst::new(MirOp::Load8, dst, ptr_reg, 0, 0));
+            }
+            PointeeTy::I8 => {
+                let tmp = self.alloc_tmp();
+                self.cur_insts
+                    .push(MirInst::new(MirOp::Load8, tmp, ptr_reg, 0, 0));
+                self.emit_normalize(dst, tmp, ScalarTy::I8);
+            }
+            PointeeTy::U32 => {
+                self.cur_insts
+                    .push(MirInst::new(MirOp::Load32, dst, ptr_reg, 0, 0));
+            }
+            PointeeTy::I32 => {
+                let tmp = self.alloc_tmp();
+                self.cur_insts
+                    .push(MirInst::new(MirOp::Load32, tmp, ptr_reg, 0, 0));
+                self.emit_normalize(dst, tmp, ScalarTy::I32);
+            }
+            PointeeTy::U64 | PointeeTy::I64 | PointeeTy::F64 => {
+                let zero = self.emit_const(0);
+                self.cur_insts
+                    .push(MirInst::new(MirOp::Load64, dst, ptr_reg, zero, 0));
+            }
+            _ => {
+                return Err(format!(
+                    "unsupported pointee type {:?} for deref load from _{ptr_local}",
+                    pointee
+                ));
+            }
+        }
+        Ok(())
+    }
+
+    /// Store to a raw pointer local `(*_ptr_local) = val_reg` using `Store8`/`Store32`/`Store64`.
+    fn emit_store_to_ptr(&mut self, ptr_local: u32, val_reg: u16) -> Result<(), String> {
+        let pointee = match self.local_types.get(&ptr_local).copied() {
+            Some(ScalarTy::Ptr(pt)) => pt,
+            _ => {
+                return Err(format!(
+                    "unsupported pointer deref store to local _{ptr_local}"
+                ));
+            }
+        };
+        let ptr_reg = self.reg_for_local(ptr_local);
+        match pointee {
+            PointeeTy::U8 | PointeeTy::I8 | PointeeTy::Bool => {
+                self.cur_insts
+                    .push(MirInst::new(MirOp::Store8, 0, ptr_reg, val_reg, 0));
+            }
+            PointeeTy::U32 | PointeeTy::I32 => {
+                self.cur_insts
+                    .push(MirInst::new(MirOp::Store32, 0, ptr_reg, val_reg, 0));
+            }
+            PointeeTy::U64 | PointeeTy::I64 | PointeeTy::F64 => {
+                let zero = self.emit_const(0);
+                self.cur_insts
+                    .push(MirInst::new(MirOp::Store64, val_reg, ptr_reg, zero, 0));
+            }
+            _ => {
+                return Err(format!(
+                    "unsupported pointee type {:?} for deref store to _{ptr_local}",
+                    pointee
+                ));
+            }
+        }
+        Ok(())
+    }
+
+    /// Lower raw pointer arithmetic (`ptr.add(n)`, `ptr.sub(n)`, `ptr.byte_add(n)`, `Offset`).
+    fn emit_builtin_ptr_op(
+        &mut self,
+        dst: u16,
+        op: BuiltinPtrOp,
+        pt: PointeeTy,
+        args: &[u16],
+    ) -> Result<(), String> {
+        if args.len() != 2 {
+            return Err(format!("ptr op expects 2 args, got {}", args.len()));
+        }
+        let (is_sub, scale) = match op {
+            BuiltinPtrOp::Add => (
+                false,
+                pt.byte_size()
+                    .ok_or_else(|| format!("unsized pointee {:?} in ptr add", pt))?,
+            ),
+            BuiltinPtrOp::Sub => (
+                true,
+                pt.byte_size()
+                    .ok_or_else(|| format!("unsized pointee {:?} in ptr sub", pt))?,
+            ),
+            BuiltinPtrOp::ByteAdd => (false, 1),
+            BuiltinPtrOp::ByteSub => (true, 1),
+        };
+        let offset_reg = if scale == 1 {
+            args[1]
+        } else {
+            let shift = self.emit_const(scale.trailing_zeros() as i64);
+            let scaled = self.alloc_tmp();
+            self.cur_insts
+                .push(MirInst::new(MirOp::Shl, scaled, args[1], shift, 0));
+            scaled
+        };
+        let mir_op = if is_sub { MirOp::Sub } else { MirOp::Add };
+        self.cur_insts
+            .push(MirInst::new(mir_op, dst, args[0], offset_reg, 0));
+        Ok(())
+    }
+
+    /// IEEE-754 `!is_nan(a)`: `(a & i64::MAX) <= 0x7FF0_0000_0000_0000`.
+    fn emit_f64_not_nan(&mut self, a: u16) -> u16 {
+        let abs_mask = self.emit_const(i64::MAX);
+        let inf_bits = self.emit_const(0x7FF0_0000_0000_0000_u64 as i64);
+        let abs_val = self.alloc_tmp();
+        let res = self.alloc_tmp();
+        self.cur_insts
+            .push(MirInst::new(MirOp::BitAnd, abs_val, a, abs_mask, 0));
+        self.cur_insts
+            .push(MirInst::new(MirOp::CmpLe, res, abs_val, inf_bits, 0));
+        res
+    }
+
+    /// IEEE-754 `f64` comparisons (`Lt`/`Le`/`Gt`/`Ge`/`Eq`/`Ne`), NaN-compliant.
+    fn emit_f64_cmp(&mut self, dst: u16, op_name: &str, a: u16, b: u16) {
+        match op_name {
+            "Lt" => {
+                self.cur_insts
+                    .push(MirInst::new(MirOp::FCmpLt64, dst, a, b, 0));
+            }
+            "Gt" => {
+                self.cur_insts
+                    .push(MirInst::new(MirOp::FCmpLt64, dst, b, a, 0));
+            }
+            "Le" | "Ge" => {
+                let (x, y) = if op_name == "Le" { (b, a) } else { (a, b) };
+                let gt = self.alloc_tmp();
+                self.cur_insts
+                    .push(MirInst::new(MirOp::FCmpLt64, gt, x, y, 0));
+                let zero = self.emit_const(0);
+                let not_gt = self.alloc_tmp();
+                self.cur_insts
+                    .push(MirInst::new(MirOp::CmpEq, not_gt, gt, zero, 0));
+                let ok_a = self.emit_f64_not_nan(a);
+                let ok_b = self.emit_f64_not_nan(b);
+                let ok_ab = self.alloc_tmp();
+                self.cur_insts
+                    .push(MirInst::new(MirOp::BitAnd, ok_ab, ok_a, ok_b, 0));
+                self.cur_insts
+                    .push(MirInst::new(MirOp::BitAnd, dst, not_gt, ok_ab, 0));
+            }
+            "Eq" | "Ne" => {
+                let lt = self.alloc_tmp();
+                let gt = self.alloc_tmp();
+                self.cur_insts
+                    .push(MirInst::new(MirOp::FCmpLt64, lt, a, b, 0));
+                self.cur_insts
+                    .push(MirInst::new(MirOp::FCmpLt64, gt, b, a, 0));
+                let any_ord_ne = self.alloc_tmp();
+                self.cur_insts
+                    .push(MirInst::new(MirOp::BitOr, any_ord_ne, lt, gt, 0));
+                let zero = self.emit_const(0);
+                let neither = self.alloc_tmp();
+                self.cur_insts
+                    .push(MirInst::new(MirOp::CmpEq, neither, any_ord_ne, zero, 0));
+                let ok_a = self.emit_f64_not_nan(a);
+                let ok_b = self.emit_f64_not_nan(b);
+                let ok_ab = self.alloc_tmp();
+                self.cur_insts
+                    .push(MirInst::new(MirOp::BitAnd, ok_ab, ok_a, ok_b, 0));
+                if op_name == "Eq" {
+                    self.cur_insts
+                        .push(MirInst::new(MirOp::BitAnd, dst, neither, ok_ab, 0));
+                } else {
+                    let eq = self.alloc_tmp();
+                    self.cur_insts
+                        .push(MirInst::new(MirOp::BitAnd, eq, neither, ok_ab, 0));
+                    self.cur_insts
+                        .push(MirInst::new(MirOp::CmpEq, dst, eq, zero, 0));
+                }
+            }
+            _ => {}
+        }
+    }
+
+    /// Lower an operand (`const ...`, `copy _N`, `move _N`, `copy (*_N)`, `move (_N.0: i64)`, `_N`) into a register.
     fn lower_operand(&mut self, op_str: &str) -> Result<u16, String> {
         let t = op_str.trim();
         if t.starts_with("const ") {
@@ -1354,6 +1767,11 @@ impl FnLowerer {
             let tmp = self.alloc_tmp();
             self.cur_insts
                 .push(MirInst::new(MirOp::ConstI64, tmp, 0, 0, val));
+            return Ok(tmp);
+        }
+        if let Some(ptr_loc) = extract_deref_local(t) {
+            let tmp = self.alloc_tmp();
+            self.emit_load_from_ptr(tmp, ptr_loc, None)?;
             return Ok(tmp);
         }
         if let Some(loc) = extract_place_local(t) {
@@ -1536,6 +1954,13 @@ impl FnLowerer {
         let lhs_str = s[..eq_pos].trim();
         let rhs_str = s[eq_pos + 1..].trim();
 
+        // Pointer deref store: `(*_ptr) = <operand>`
+        if let Some(ptr_local) = extract_deref_local(lhs_str) {
+            let val_reg = self.lower_operand(rhs_str)?;
+            self.emit_store_to_ptr(ptr_local, val_reg)?;
+            return Ok(());
+        }
+
         let dst_local = extract_place_local(lhs_str)
             .ok_or_else(|| format!("unsupported MIR assignment LHS '{lhs_str}'"))?;
         let dst_reg = self.reg_for_local(dst_local);
@@ -1559,12 +1984,14 @@ impl FnLowerer {
                         .map(|a| self.lower_operand(a))
                         .collect::<Result<Vec<_>, _>>()?;
 
-                    // Lower recognized Rust integer/Ord methods inline to flat MirOp sequences.
+                    // Lower recognized Rust integer/Ord/ptr methods inline to flat MirOp sequences.
                     if let Some((builtin_op, builtin_ty)) = parse_builtin_int_callee(
                         callee,
                         self.local_types.get(&dst_local).copied(),
                     ) {
                         self.emit_builtin_int_op(dst_reg, builtin_op, builtin_ty, &arg_regs)?;
+                    } else if let Some((ptr_op, pt)) = parse_builtin_ptr_callee(callee) {
+                        self.emit_builtin_ptr_op(dst_reg, ptr_op, pt, &arg_regs)?;
                     } else {
                         for (idx, reg) in arg_regs.into_iter().enumerate() {
                             self.cur_insts
@@ -1585,30 +2012,79 @@ impl FnLowerer {
             }
         }
 
-        // Cast: `move _1 as u32 (IntToInt)` or `const 6_i32 as u32 (IntToInt)`
-        if let Some(as_pos) = rhs_str.find(" as ") {
+        // Cast: `move _1 as u32 (IntToInt)`, `copy _1 as f64 (IntToFloat)`, `move _2 as i64 (FloatToInt)`, `copy _9 as *const () (PtrToPtr)`
+        if let Some(as_pos) = find_top_level_as(rhs_str) {
             let inner_op = rhs_str[..as_pos].trim();
             let after_as = rhs_str[as_pos + 4..].trim();
 
             // Parse `<target_ty>` and optional `(<cast_kind>)`
-            let (ty_part, kind_part) = if let Some(lp) = after_as.find('(') {
-                let kind = after_as[lp + 1..]
-                    .trim()
-                    .strip_suffix(')')
-                    .unwrap_or("")
-                    .trim();
-                (after_as[..lp].trim(), Some(kind))
+            let (ty_part, kind_part) = if let Some(lp) = after_as.rfind('(') {
+                if after_as.ends_with(')') && after_as[lp + 1..after_as.len() - 1]
+                    .bytes()
+                    .all(|b| b.is_ascii_alphabetic())
+                    && !after_as[lp + 1..after_as.len() - 1].is_empty()
+                {
+                    let kind = after_as[lp + 1..after_as.len() - 1].trim();
+                    (after_as[..lp].trim(), Some(kind))
+                } else {
+                    (after_as, None)
+                }
             } else {
                 (after_as, None)
             };
 
             if let Some(kind) = kind_part {
-                if kind != "IntToInt" && kind != "Transmute" {
+                if !matches!(
+                    kind,
+                    "IntToInt"
+                        | "IntToFloat"
+                        | "FloatToInt"
+                        | "Transmute"
+                        | "PtrToPtr"
+                        | "PointerExposeProvenance"
+                        | "PointerWithExposedProvenance"
+                ) {
                     return Err(format!("unsupported MIR cast kind '({kind})' in '{s}'"));
                 }
             }
             let target_ty = ScalarTy::parse(ty_part)
                 .ok_or_else(|| format!("unsupported MIR cast target type '{ty_part}' in '{s}'"))?;
+
+            if kind_part == Some("IntToFloat") || target_ty == ScalarTy::F64 && kind_part != Some("Transmute") {
+                if inner_op.starts_with("const ") {
+                    let val = parse_mir_const(inner_op)?;
+                    let bits = (val as f64).to_bits() as i64;
+                    self.cur_insts
+                        .push(MirInst::new(MirOp::ConstI64, dst_reg, 0, 0, bits));
+                    return Ok(());
+                }
+                let src_reg = self.lower_operand(inner_op)?;
+                self.cur_insts
+                    .push(MirInst::new(MirOp::I64ToF64, dst_reg, src_reg, 0, 0));
+                return Ok(());
+            }
+
+            if kind_part == Some("FloatToInt") {
+                if inner_op.starts_with("const ") {
+                    let bits = parse_mir_const(inner_op)?;
+                    let iv = f64::from_bits(bits as u64) as i64;
+                    let folded = fold_const_cast(iv, target_ty);
+                    self.cur_insts
+                        .push(MirInst::new(MirOp::ConstI64, dst_reg, 0, 0, folded));
+                    return Ok(());
+                }
+                let src_reg = self.lower_operand(inner_op)?;
+                if matches!(target_ty, ScalarTy::I64 | ScalarTy::U64) {
+                    self.cur_insts
+                        .push(MirInst::new(MirOp::F64ToI64, dst_reg, src_reg, 0, 0));
+                } else {
+                    let tmp = self.alloc_tmp();
+                    self.cur_insts
+                        .push(MirInst::new(MirOp::F64ToI64, tmp, src_reg, 0, 0));
+                    self.emit_normalize(dst_reg, tmp, target_ty);
+                }
+                return Ok(());
+            }
 
             // Constant-fold cast when operand is a literal
             if inner_op.starts_with("const ") {
@@ -1656,8 +2132,37 @@ impl FnLowerer {
                     }
                     "Neg" if args.len() == 1 => {
                         let a = self.lower_operand(args[0])?;
-                        self.cur_insts
-                            .push(MirInst::new(MirOp::Neg, dst_reg, a, 0, 0));
+                        let is_f64 = self.local_types.get(&dst_local).copied()
+                            == Some(ScalarTy::F64)
+                            || extract_place_local(args[0])
+                                .and_then(|l| self.local_types.get(&l).copied())
+                                == Some(ScalarTy::F64)
+                            || is_f64_const(args[0]);
+                        if is_f64 {
+                            let sign_bit = self.emit_const(i64::MIN);
+                            self.cur_insts
+                                .push(MirInst::new(MirOp::BitXor, dst_reg, a, sign_bit, 0));
+                        } else {
+                            self.cur_insts
+                                .push(MirInst::new(MirOp::Neg, dst_reg, a, 0, 0));
+                        }
+                        return Ok(());
+                    }
+                    "Offset" if args.len() == 2 => {
+                        let ptr_reg = self.lower_operand(args[0])?;
+                        let cnt_reg = self.lower_operand(args[1])?;
+                        let pt = extract_place_local(args[0])
+                            .and_then(|l| self.local_types.get(&l).copied())
+                            .or_else(|| self.local_types.get(&dst_local).copied());
+                        let Some(ScalarTy::Ptr(pointee)) = pt else {
+                            return Err(format!("unsupported Offset base in '{s}'"));
+                        };
+                        self.emit_builtin_ptr_op(
+                            dst_reg,
+                            BuiltinPtrOp::Add,
+                            pointee,
+                            &[ptr_reg, cnt_reg],
+                        )?;
                         return Ok(());
                     }
                     "Not" if args.len() == 1 => {
@@ -1736,17 +2241,43 @@ impl FnLowerer {
                             let a = self.lower_operand(args[0])?;
                             let b = self.lower_operand(args[1])?;
                             let lhs_ty = extract_place_local(args[0])
-                                .and_then(|l| self.local_types.get(&l).copied());
+                                .and_then(|l| self.local_types.get(&l).copied())
+                                .or_else(|| is_f64_const(args[0]).then_some(ScalarTy::F64));
                             let rhs_ty = extract_place_local(args[1])
-                                .and_then(|l| self.local_types.get(&l).copied());
-                            let op_ty = self
-                                .local_types
-                                .get(&dst_local)
-                                .copied()
-                                .or(lhs_ty)
-                                .or(rhs_ty);
+                                .and_then(|l| self.local_types.get(&l).copied())
+                                .or_else(|| is_f64_const(args[1]).then_some(ScalarTy::F64));
+                            let dst_ty = self.local_types.get(&dst_local).copied();
+                            let op_ty = dst_ty.or(lhs_ty).or(rhs_ty);
 
-                            if mir_op == MirOp::Shr
+                            let is_f64_arith = matches!(
+                                mir_op,
+                                MirOp::Add | MirOp::Sub | MirOp::Mul | MirOp::Div
+                            ) && (dst_ty == Some(ScalarTy::F64)
+                                || lhs_ty == Some(ScalarTy::F64)
+                                || rhs_ty == Some(ScalarTy::F64));
+                            let is_f64_cmp = matches!(
+                                mir_op,
+                                MirOp::CmpEq
+                                    | MirOp::CmpNe
+                                    | MirOp::CmpLt
+                                    | MirOp::CmpLe
+                                    | MirOp::CmpGt
+                                    | MirOp::CmpGe
+                            ) && (lhs_ty == Some(ScalarTy::F64)
+                                || rhs_ty == Some(ScalarTy::F64));
+
+                            if is_f64_arith {
+                                let fop = match mir_op {
+                                    MirOp::Add => MirOp::FAdd64,
+                                    MirOp::Sub => MirOp::FSub64,
+                                    MirOp::Mul => MirOp::FMul64,
+                                    _ => MirOp::FDiv64,
+                                };
+                                self.cur_insts
+                                    .push(MirInst::new(fop, dst_reg, a, b, 0));
+                            } else if is_f64_cmp {
+                                self.emit_f64_cmp(dst_reg, op_name, a, b);
+                            } else if mir_op == MirOp::Shr
                                 && op_ty.map(|t| t.is_unsigned_int()).unwrap_or(false)
                             {
                                 let const_shift = if args[1].trim().starts_with("const ") {
@@ -1795,6 +2326,13 @@ impl FnLowerer {
                     }
                 }
             }
+        }
+
+        // Deref load: `_8 = copy (*_9)`, `_5 = move (*_1)`, `_0 = (*_3)`
+        if let Some(ptr_local) = extract_deref_local(rhs_str) {
+            let hint_ty = self.local_types.get(&dst_local).copied();
+            self.emit_load_from_ptr(dst_reg, ptr_local, hint_ty)?;
+            return Ok(());
         }
 
         // Plain copy / move / tuple-field extraction: `copy _4`, `move (_10.0: i64)`, `_3`
@@ -2917,6 +3455,145 @@ fn unpack(_1: usize, _2: usize, _3: u32) -> usize {
                 gpurustc_codegen::jit_exec_i64(&res, "unpack", &[src, mask, 56]).unwrap(),
                 0xAB
             );
+        }
+    }
+
+    #[test]
+    fn compiles_and_executes_real_rustc_f64_and_byte_pointer_mir() {
+        use std::process::Command;
+
+        let src = r#"
+pub fn f64_horner_loop(x: i64, n: i64) -> i64 {
+    let mut acc: f64 = 0.5;
+    let fx: f64 = x as f64;
+    let mut i: i64 = 0;
+    while i < n {
+        acc = (acc * fx + 1.5) / 2.0 - 0.25;
+        if acc < 100.0 {
+            acc = acc + 1.0;
+        }
+        i += 1;
+    }
+    acc as i64
+}
+
+pub unsafe fn byte_scan(ptr: *const u8, len: usize, target: u8) -> usize {
+    let mut i: usize = 0;
+    let mut count: usize = 0;
+    while i < len {
+        let b = *ptr.add(i);
+        if b == target {
+            count += 1;
+        }
+        i += 1;
+    }
+    count
+}
+
+pub unsafe fn write_u8_u32_u64(p8: *mut u8, p32: *mut u32, p64: *mut u64) -> u64 {
+    *p8 = 0xAB;
+    *p32 = 0x1234_5678;
+    let sum = (*p8 as u64) + (*p32 as u64);
+    *p64 = sum;
+    *p64
+}
+"#;
+        let tmp_dir = std::env::temp_dir();
+        let pid = std::process::id();
+        let rs_path = tmp_dir.join(format!("gpurustc_w6_probe_{pid}.rs"));
+        let mir_path = tmp_dir.join(format!("gpurustc_w6_probe_{pid}.mir"));
+        std::fs::write(&rs_path, src).expect("write temp rs");
+
+        let status = Command::new("rustc")
+            .args([
+                "--crate-name=w6_probe",
+                "--crate-type=lib",
+                "--emit=mir",
+                "-C",
+                "opt-level=0",
+            ])
+            .arg(&rs_path)
+            .arg("-o")
+            .arg(&mir_path)
+            .status()
+            .expect("invoke rustc --emit=mir");
+        assert!(status.success(), "rustc --emit=mir failed");
+
+        let mir_text = std::fs::read_to_string(&mir_path).expect("read emitted MIR");
+        let _ = std::fs::remove_file(&rs_path);
+        let _ = std::fs::remove_file(&mir_path);
+
+        let (mut module, report) =
+            parse_rustc_mir_with_report(&mir_text).expect("parse real rustc f64/ptr MIR");
+        assert_eq!(report.total_fns, 3);
+        assert_eq!(report.imported_fns, 3);
+        assert_eq!(report.skipped_fns, 0);
+        assert_eq!(
+            module.func_names,
+            vec!["f64_horner_loop", "byte_scan", "write_u8_u32_u64"]
+        );
+
+        gpurustc_codegen::optimize_mir_module(&mut module);
+        let res = codegen_module_cpu(&module, TargetAbi::host_default())
+            .expect("codegen real rustc f64/ptr MIR");
+        assert!(res.metas.iter().all(|m| m.status == 0));
+
+        #[cfg(windows)]
+        {
+            // Reference Rust computation for f64_horner_loop
+            let ref_f64 = |x: i64, n: i64| -> i64 {
+                let mut acc: f64 = 0.5;
+                let fx = x as f64;
+                for _ in 0..n {
+                    acc = (acc * fx + 1.5) / 2.0 - 0.25;
+                    if acc < 100.0 {
+                        acc += 1.0;
+                    }
+                }
+                acc as i64
+            };
+            for &(x, n) in &[(2, 5), (3, 10), (4, 8), (-2, 6)] {
+                let got = gpurustc_codegen::jit_exec_i64(&res, "f64_horner_loop", &[x, n]).unwrap();
+                assert_eq!(got, ref_f64(x, n), "f64_horner_loop({x}, {n}) mismatch");
+            }
+
+            // Byte pointer scan (like ripgrep / memchr inner loop)
+            let haystack = b"the quick brown fox jumps over the lazy dog; ripgrep!";
+            let cnt_e = gpurustc_codegen::jit_exec_i64(
+                &res,
+                "byte_scan",
+                &[haystack.as_ptr() as i64, haystack.len() as i64, b'e' as i64],
+            )
+            .unwrap();
+            let expected_e = haystack.iter().filter(|&&b| b == b'e').count() as i64;
+            assert_eq!(cnt_e, expected_e);
+
+            let cnt_z = gpurustc_codegen::jit_exec_i64(
+                &res,
+                "byte_scan",
+                &[haystack.as_ptr() as i64, haystack.len() as i64, b'Z' as i64],
+            )
+            .unwrap();
+            assert_eq!(cnt_z, 0);
+
+            // Sub-word & 64-bit pointer read/write
+            let mut v8: u8 = 0;
+            let mut v32: u32 = 0;
+            let mut v64: u64 = 0;
+            let got_sum = gpurustc_codegen::jit_exec_i64(
+                &res,
+                "write_u8_u32_u64",
+                &[
+                    &mut v8 as *mut u8 as i64,
+                    &mut v32 as *mut u32 as i64,
+                    &mut v64 as *mut u64 as i64,
+                ],
+            )
+            .unwrap();
+            assert_eq!(v8, 0xAB);
+            assert_eq!(v32, 0x1234_5678);
+            assert_eq!(v64, 0xABu64 + 0x1234_5678u64);
+            assert_eq!(got_sum as u64, v64);
         }
     }
 }

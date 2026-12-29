@@ -12,13 +12,16 @@
 //!   `.rs` crate (not `--version`, `--print`, or a build script), `gpurustc`
 //!   also runs a shadow `<rustc> --emit=mir -o <temp.mir>`, imports eligible
 //!   functions via `mir_import`, optimizes MIR, runs GPU/CPU x86-64 codegen,
-//!   and logs a single summary line to stderr without breaking Cargo's JSON
-//!   diagnostics or exit code.
+//!   writes `<crate_name>.gpurustc.obj` (COFF on Windows) or `.gpurustc.o`
+//!   (ELF64 on Unix) plus a `<crate_name>.gpurustc.json` manifest, and logs a
+//!   single summary line to stderr without breaking Cargo's JSON diagnostics or
+//!   exit code.
 
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
+use std::time::Instant;
 
-use gpurustc_codegen::optimize_mir_module;
+use gpurustc_codegen::{optimize_mir_module, write_coff_x64, write_elf64_x86_64};
 use gpurustc_ir::TargetAbi;
 
 use crate::{codegen_mir_module, mir_import};
@@ -190,9 +193,8 @@ fn query_rustc_version(rustc_path: &str) -> String {
     }
 }
 
-fn temp_mir_path(crate_name: &str) -> PathBuf {
-    let pid = std::process::id();
-    let safe_name: String = crate_name
+fn sanitize_filename(name: &str) -> String {
+    let s: String = name
         .chars()
         .map(|c| {
             if c.is_ascii_alphanumeric() || c == '_' || c == '-' {
@@ -202,11 +204,145 @@ fn temp_mir_path(crate_name: &str) -> PathBuf {
             }
         })
         .collect();
+    if s.is_empty() {
+        "unknown".to_string()
+    } else {
+        s
+    }
+}
+
+fn temp_mir_path(crate_name: &str) -> PathBuf {
+    let pid = std::process::id();
+    let safe_name = sanitize_filename(crate_name);
     std::env::temp_dir().join(format!("gpurustc_wrap_{safe_name}_{pid}.mir"))
 }
 
+/// Extract `--out-dir <DIR>` or `--out-dir=<DIR>` from `rustc` arguments.
+/// If specified multiple times, the last value wins (matching `rustc`).
+pub fn extract_out_dir(rustc_args: &[String]) -> Option<PathBuf> {
+    let mut found: Option<PathBuf> = None;
+    let mut i = 0;
+    while i < rustc_args.len() {
+        let a = rustc_args[i].as_str();
+        if a == "--out-dir" && i + 1 < rustc_args.len() {
+            found = Some(PathBuf::from(&rustc_args[i + 1]));
+            i += 2;
+            continue;
+        }
+        if let Some(rest) = a.strip_prefix("--out-dir=") {
+            if !rest.is_empty() {
+                found = Some(PathBuf::from(rest));
+            }
+            i += 1;
+            continue;
+        }
+        i += 1;
+    }
+    found
+}
+
+/// Resolve the directory where `.gpurustc.obj`/`.o` and `.gpurustc.json`
+/// offload artifacts are written:
+/// 1. `GPURUSTC_OFFLOAD_DIR` override (if `Some` and non-empty),
+/// 2. `--out-dir` from `rustc_args`,
+/// 3. `std::env::temp_dir()` fallback.
+pub fn resolve_offload_dir(rustc_args: &[String], env_override: Option<&str>) -> PathBuf {
+    if let Some(dir) = env_override {
+        let trimmed = dir.trim();
+        if !trimmed.is_empty() {
+            return PathBuf::from(trimmed);
+        }
+    }
+    extract_out_dir(rustc_args).unwrap_or_else(std::env::temp_dir)
+}
+
+/// Escape a string for safe embedding inside a JSON string literal.
+pub fn json_escape(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    for ch in s.chars() {
+        match ch {
+            '"' => out.push_str("\\\""),
+            '\\' => out.push_str("\\\\"),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\t' => out.push_str("\\t"),
+            c if (c as u32) < 0x20 => {
+                out.push_str(&format!("\\u{:04x}", c as u32));
+            }
+            c => out.push(c),
+        }
+    }
+    out
+}
+
+/// Metadata written to `<out_dir>/<crate_name>.gpurustc.json`.
+pub struct OffloadManifest<'a> {
+    pub crate_name: &'a str,
+    pub rustc_version: &'a str,
+    pub backend: &'a str,
+    pub offloaded_funcs: usize,
+    pub total_text_bytes: usize,
+    pub mir_parse_ms: f64,
+    pub codegen_ms: f64,
+    pub obj_path: &'a str,
+    pub func_names: &'a [String],
+}
+
+/// Format an `OffloadManifest` as clean, indented JSON (zero external crates).
+pub fn format_offload_manifest(m: &OffloadManifest<'_>) -> String {
+    let mir_parse_ms = if m.mir_parse_ms.is_finite() {
+        m.mir_parse_ms
+    } else {
+        0.0
+    };
+    let codegen_ms = if m.codegen_ms.is_finite() {
+        m.codegen_ms
+    } else {
+        0.0
+    };
+
+    let mut out = String::with_capacity(256 + m.func_names.len() * 24);
+    out.push_str("{\n");
+    out.push_str(&format!(
+        "  \"crate_name\": \"{}\",\n",
+        json_escape(m.crate_name)
+    ));
+    out.push_str(&format!(
+        "  \"rustc_version\": \"{}\",\n",
+        json_escape(m.rustc_version)
+    ));
+    out.push_str(&format!(
+        "  \"backend\": \"{}\",\n",
+        json_escape(m.backend)
+    ));
+    out.push_str(&format!("  \"offloaded_funcs\": {},\n", m.offloaded_funcs));
+    out.push_str(&format!(
+        "  \"total_text_bytes\": {},\n",
+        m.total_text_bytes
+    ));
+    out.push_str(&format!("  \"mir_parse_ms\": {:.3},\n", mir_parse_ms));
+    out.push_str(&format!("  \"codegen_ms\": {:.3},\n", codegen_ms));
+    out.push_str(&format!(
+        "  \"obj_path\": \"{}\",\n",
+        json_escape(m.obj_path)
+    ));
+    if m.func_names.is_empty() {
+        out.push_str("  \"func_names\": []\n");
+    } else {
+        out.push_str("  \"func_names\": [\n");
+        for (idx, name) in m.func_names.iter().enumerate() {
+            let comma = if idx + 1 < m.func_names.len() { "," } else { "" };
+            out.push_str(&format!("    \"{}\"{comma}\n", json_escape(name)));
+        }
+        out.push_str("  ]\n");
+    }
+    out.push_str("}\n");
+    out
+}
+
 /// Run the shadow MIR emit + `mir_import` + MIR optimization + GPU/CPU x86-64
-/// codegen. Never fails the host Cargo build.
+/// codegen, writing `<crate_name>.gpurustc.{obj,o}` and
+/// `<crate_name>.gpurustc.json`. Never fails the host Cargo build.
 fn try_offload_mir(rustc_path: &str, rustc_args: &[String]) {
     let crate_name = extract_crate_name(rustc_args);
     let rustc_ver = query_rustc_version(rustc_path);
@@ -237,6 +373,7 @@ fn try_offload_mir(rustc_path: &str, rustc_args: &[String]) {
     let _ = std::fs::remove_file(&mir_path);
 
     let backend = std::env::var("GPURUSTC_BACKEND").unwrap_or_else(|_| "auto".to_string());
+    let t_parse = Instant::now();
     let mut module = match mir_import::parse_rustc_mir(&mir_text) {
         Ok(m) if !m.funcs.is_empty() => m,
         _ => {
@@ -248,25 +385,74 @@ fn try_offload_mir(rustc_path: &str, rustc_args: &[String]) {
     };
 
     optimize_mir_module(&mut module);
+    let mir_parse_ms = t_parse.elapsed().as_secs_f64() * 1000.0;
 
-    match codegen_mir_module(&module, &backend, TargetAbi::host_default()) {
-        Ok((res, label, _cg_ms)) => {
-            let mut offloaded = 0usize;
+    let abi = TargetAbi::host_default();
+    match codegen_mir_module(&module, &backend, abi) {
+        Ok((res, label, cg_ms)) => {
+            let mut offloaded_names = Vec::new();
             let mut code_bytes = 0usize;
-            for meta in &res.metas {
+            for (i, meta) in res.metas.iter().enumerate() {
                 if meta.status == 0 {
-                    offloaded += 1;
+                    if let Some(name) = res.func_names.get(i) {
+                        offloaded_names.push(name.clone());
+                    }
                     code_bytes += meta.code_len as usize;
                 }
             }
+            let offloaded = offloaded_names.len();
             let target_tag = if label.starts_with("GPU") {
                 label
             } else {
                 "CPU".to_string()
             };
-            eprintln!(
-                "[gpurustc-wrapper] crate={crate_name} rustc={rustc_ver} offloaded={offloaded} funcs ({code_bytes} B x86-64 on {target_tag})"
-            );
+
+            if offloaded > 0 {
+                let env_dir = std::env::var("GPURUSTC_OFFLOAD_DIR").ok();
+                let out_dir = resolve_offload_dir(rustc_args, env_dir.as_deref());
+                let _ = std::fs::create_dir_all(&out_dir);
+
+                let safe_crate = sanitize_filename(&crate_name);
+                let (obj_bytes, obj_ext) = match abi {
+                    TargetAbi::Win64 => (write_coff_x64(&res), "gpurustc.obj"),
+                    TargetAbi::SysV => (write_elf64_x86_64(&res), "gpurustc.o"),
+                };
+                let obj_path = out_dir.join(format!("{safe_crate}.{obj_ext}"));
+                let json_path = out_dir.join(format!("{safe_crate}.gpurustc.json"));
+                let obj_path_str = obj_path.to_string_lossy().into_owned();
+
+                let manifest = OffloadManifest {
+                    crate_name: &crate_name,
+                    rustc_version: &rustc_ver,
+                    backend: &target_tag,
+                    offloaded_funcs: offloaded,
+                    total_text_bytes: code_bytes,
+                    mir_parse_ms,
+                    codegen_ms: cg_ms,
+                    obj_path: &obj_path_str,
+                    func_names: &offloaded_names,
+                };
+                let json_text = format_offload_manifest(&manifest);
+
+                let obj_ok = std::fs::write(&obj_path, &obj_bytes).is_ok();
+                let json_ok = std::fs::write(&json_path, json_text.as_bytes()).is_ok();
+
+                if obj_ok && json_ok {
+                    eprintln!(
+                        "[gpurustc-wrapper] crate={crate_name} rustc={rustc_ver} offloaded={offloaded} funcs ({code_bytes} B x86-64 on {target_tag}) -> {}",
+                        obj_path.display()
+                    );
+                } else {
+                    eprintln!(
+                        "[gpurustc-wrapper] crate={crate_name} rustc={rustc_ver} offloaded={offloaded} funcs ({code_bytes} B x86-64 on {target_tag}) [warn: failed to write offload artifacts in {}]",
+                        out_dir.display()
+                    );
+                }
+            } else {
+                eprintln!(
+                    "[gpurustc-wrapper] crate={crate_name} rustc={rustc_ver} offloaded=0 funcs (0 B x86-64 on {target_tag})"
+                );
+            }
         }
         Err(_) => {
             // Never break Cargo's build on offload errors.
@@ -396,5 +582,92 @@ mod tests {
             parse_rustc_version_short("rustc 1.90.0-nightly (abc123 2026-01-01)"),
             "1.90.0-nightly"
         );
+    }
+
+    #[test]
+    fn parses_out_dir_and_resolves_offload_dir() {
+        let s = |xs: &[&str]| xs.iter().map(|x| x.to_string()).collect::<Vec<_>>();
+
+        assert_eq!(
+            extract_out_dir(&s(&["--crate-name", "demo", "--out-dir", r"G:\build\deps"])),
+            Some(PathBuf::from(r"G:\build\deps"))
+        );
+        assert_eq!(
+            extract_out_dir(&s(&["--out-dir=/tmp/cargo/deps", "src/lib.rs"])),
+            Some(PathBuf::from("/tmp/cargo/deps"))
+        );
+        // Last --out-dir wins
+        assert_eq!(
+            extract_out_dir(&s(&["--out-dir", "first", "--out-dir=second"])),
+            Some(PathBuf::from("second"))
+        );
+        assert_eq!(extract_out_dir(&s(&["src/lib.rs"])), None);
+
+        // GPURUSTC_OFFLOAD_DIR override takes precedence over --out-dir
+        assert_eq!(
+            resolve_offload_dir(
+                &s(&["--out-dir", r"G:\build\deps"]),
+                Some(r"G:\custom_offload")
+            ),
+            PathBuf::from(r"G:\custom_offload")
+        );
+        // Whitespace-only env override falls back to --out-dir
+        assert_eq!(
+            resolve_offload_dir(&s(&["--out-dir", r"G:\build\deps"]), Some("   ")),
+            PathBuf::from(r"G:\build\deps")
+        );
+        // Missing --out-dir and no env override falls back to temp_dir()
+        assert_eq!(
+            resolve_offload_dir(&s(&["src/lib.rs"]), None),
+            std::env::temp_dir()
+        );
+    }
+
+    #[test]
+    fn formats_valid_json_offload_manifest() {
+        let funcs = vec!["fib".to_string(), "math::add\"quote\"".to_string()];
+        let manifest = OffloadManifest {
+            crate_name: "demo_crate",
+            rustc_version: "1.86.0",
+            backend: "GPU (NVIDIA GeForce RTX 4090)",
+            offloaded_funcs: 2,
+            total_text_bytes: 196,
+            mir_parse_ms: 0.4125,
+            codegen_ms: 0.1851,
+            obj_path: r"G:\gpurustc\target\debug\deps\demo_crate.gpurustc.obj",
+            func_names: &funcs,
+        };
+        let json = format_offload_manifest(&manifest);
+        assert!(json.starts_with("{\n"));
+        assert!(json.ends_with("}\n"));
+        assert!(json.contains("\"crate_name\": \"demo_crate\","));
+        assert!(json.contains("\"rustc_version\": \"1.86.0\","));
+        assert!(json.contains("\"backend\": \"GPU (NVIDIA GeForce RTX 4090)\","));
+        assert!(json.contains("\"offloaded_funcs\": 2,"));
+        assert!(json.contains("\"total_text_bytes\": 196,"));
+        assert!(json.contains("\"mir_parse_ms\": 0.412,") || json.contains("\"mir_parse_ms\": 0.413,"));
+        assert!(json.contains("\"codegen_ms\": 0.185,"));
+        assert!(json.contains(
+            r#""obj_path": "G:\\gpurustc\\target\\debug\\deps\\demo_crate.gpurustc.obj","#
+        ));
+        assert!(json.contains("\"fib\","));
+        assert!(json.contains(r#""math::add\"quote\"""#));
+
+        // Empty func_names renders as []
+        let empty = OffloadManifest {
+            crate_name: "empty",
+            rustc_version: "1.86.0",
+            backend: "CPU",
+            offloaded_funcs: 0,
+            total_text_bytes: 0,
+            mir_parse_ms: f64::NAN,
+            codegen_ms: f64::INFINITY,
+            obj_path: "/tmp/empty.gpurustc.o",
+            func_names: &[],
+        };
+        let empty_json = format_offload_manifest(&empty);
+        assert!(empty_json.contains("\"mir_parse_ms\": 0.000,"));
+        assert!(empty_json.contains("\"codegen_ms\": 0.000,"));
+        assert!(empty_json.contains("\"func_names\": []"));
     }
 }

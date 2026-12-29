@@ -304,6 +304,198 @@ __global__ void k_token_stats_gpu(
 }
 
 // ============================================================================
+// Phase 1c / Phase 2: GPU Structural Brace-Depth & Top-Level `fn` Span Finder
+// Runs directly on (src, states, n) already in VRAM after k_dfa_apply_prefix.
+// Eliminates the 16 MB states D2H copy & single-threaded CPU token scan.
+// ============================================================================
+static __device__ __forceinline__ int32_t block_inclusive_scan_i32_256(
+    int32_t val,
+    int32_t s_buf[2][256],
+    uint32_t tid
+) {
+    int cur = 0;
+    s_buf[0][tid] = val;
+    __syncthreads();
+    #pragma unroll
+    for (uint32_t offset = 1u; offset < 256u; offset <<= 1) {
+        int nxt = cur ^ 1;
+        int32_t v = s_buf[cur][tid];
+        if (tid >= offset) {
+            v += s_buf[cur][tid - offset];
+        }
+        s_buf[nxt][tid] = v;
+        __syncthreads();
+        cur = nxt;
+    }
+    return s_buf[cur][tid];
+}
+
+// Pass 1c-1: Each 256-thread block sums net brace delta (+1 '{', -1 '}' when
+// states[i] == 0) across 1024 bytes and writes block_deltas[blockIdx.x].
+__global__ void k_brace_block_scan(
+    const uint8_t *src,
+    const uint8_t *states,
+    int32_t *block_deltas,
+    uint32_t n
+) {
+    __shared__ int32_t s_delta[256];
+
+    uint32_t tid = threadIdx.x;
+    uint32_t base = blockIdx.x * 1024u;
+    int32_t local_delta = 0;
+
+    #pragma unroll
+    for (uint32_t k = 0; k < 4; ++k) {
+        uint32_t idx = base + tid + k * 256u;
+        if (idx < n && states[idx] == 0u) {
+            uint8_t b = src[idx];
+            if (b == '{') {
+                local_delta += 1;
+            } else if (b == '}') {
+                local_delta -= 1;
+            }
+        }
+    }
+
+    s_delta[tid] = local_delta;
+    __syncthreads();
+
+    #pragma unroll
+    for (uint32_t stride = 128u; stride > 0u; stride >>= 1) {
+        if (tid < stride) {
+            s_delta[tid] += s_delta[tid + stride];
+        }
+        __syncthreads();
+    }
+
+    if (tid == 0u) {
+        block_deltas[blockIdx.x] = s_delta[0];
+    }
+}
+
+// Pass 1c-2: Single-block (256 threads) inclusive prefix sum over block_deltas[0..num_blocks].
+__global__ void k_brace_scan_blocks(
+    int32_t *block_deltas,
+    uint32_t num_blocks
+) {
+    __shared__ int32_t s_buf[2][256];
+
+    uint32_t tid = threadIdx.x;
+    uint32_t chunk = (num_blocks + 255u) / 256u;
+    uint32_t start = tid * chunk;
+    uint32_t end = start + chunk;
+    if (end > num_blocks) end = num_blocks;
+
+    int32_t acc = 0;
+    for (uint32_t i = start; i < end; ++i) {
+        acc += block_deltas[i];
+        block_deltas[i] = acc;
+    }
+
+    block_inclusive_scan_i32_256(acc, s_buf, tid);
+
+    if (tid > 0u && start < end) {
+        int32_t prefix = s_buf[0][tid - 1u];
+        for (uint32_t i = start; i < end; ++i) {
+            block_deltas[i] += prefix;
+        }
+    }
+}
+
+// Pass 1c-3: Each 256-thread block resolves exact per-byte brace depth over 1024 bytes,
+// records every top-level `fn` keyword byte offset into fn_starts (counts[0])
+// and every depth 1->0 closing `}` byte offset into fn_ends (counts[1]).
+__global__ void k_find_fn_spans(
+    const uint8_t *src,
+    const uint8_t *states,
+    const int32_t *block_deltas,
+    uint32_t n,
+    uint32_t *fn_starts,
+    uint32_t *fn_ends,
+    uint32_t *counts,
+    uint32_t max_fns
+) {
+    __shared__ uint8_t s_src[1024];
+    __shared__ uint8_t s_st[1024];
+    __shared__ int32_t s_scan[2][256];
+
+    uint32_t tid = threadIdx.x;
+    uint32_t base = blockIdx.x * 1024u;
+
+    // Coalesced load of 1024 bytes of src and states
+    #pragma unroll
+    for (uint32_t k = 0; k < 4; ++k) {
+        uint32_t off = tid + k * 256u;
+        uint32_t idx = base + off;
+        if (idx < n) {
+            s_src[off] = src[idx];
+            s_st[off] = states[idx];
+        } else {
+            s_src[off] = 0u;
+            s_st[off] = 0u;
+        }
+    }
+    __syncthreads();
+
+    uint32_t local_off = tid * 4u;
+    int32_t acc = 0;
+    #pragma unroll
+    for (uint32_t k = 0; k < 4; ++k) {
+        uint32_t off = local_off + k;
+        if (base + off < n && s_st[off] == 0u) {
+            uint8_t b = s_src[off];
+            if (b == '{') acc += 1;
+            else if (b == '}') acc -= 1;
+        }
+    }
+
+    block_inclusive_scan_i32_256(acc, s_scan, tid);
+
+    int32_t block_init = (blockIdx.x == 0u) ? 0 : block_deltas[blockIdx.x - 1u];
+    int32_t depth = block_init + ((tid == 0u) ? 0 : s_scan[0][tid - 1u]);
+
+    #pragma unroll
+    for (uint32_t k = 0; k < 4; ++k) {
+        uint32_t off = local_off + k;
+        uint32_t idx = base + off;
+        if (idx >= n) break;
+
+        uint8_t b = s_src[off];
+        uint8_t st = s_st[off];
+        int32_t d_before = depth;
+        int32_t delta = (st == 0u) ? ((b == '{') ? 1 : ((b == '}') ? -1 : 0)) : 0;
+        depth = d_before + delta;
+
+        // Top-level `fn` keyword start at brace depth 0
+        if (d_before == 0 && st == 1u && b == 'f' && idx + 2u <= n) {
+            uint8_t prev_st = (off > 0u) ? s_st[off - 1u] : ((idx == 0u) ? 0u : states[idx - 1u]);
+            if (prev_st != 1u) {
+                uint8_t b1 = (off + 1u < 1024u) ? s_src[off + 1u] : src[idx + 1u];
+                if (b1 == 'n') {
+                    uint8_t st2 = (idx + 2u == n)
+                        ? 0u
+                        : ((off + 2u < 1024u) ? s_st[off + 2u] : states[idx + 2u]);
+                    if (st2 != 1u) {
+                        uint32_t slot = atomicAdd(&counts[0], 1u);
+                        if (slot < max_fns) {
+                            fn_starts[slot] = idx;
+                        }
+                    }
+                }
+            }
+        }
+
+        // Top-level closing `}` (depth 1 -> 0)
+        if (d_before == 1 && depth == 0) {
+            uint32_t slot = atomicAdd(&counts[1], 1u);
+            if (slot < max_fns) {
+                fn_ends[slot] = idx;
+            }
+        }
+    }
+}
+
+// ============================================================================
 // Phase 3: Massively Parallel Per-Function x86-64 Codegen (1 thread / fn)
 // Matches gpurustc-ir & gpurustc-codegen byte-for-byte!
 // ============================================================================
@@ -637,7 +829,7 @@ static __device__ __forceinline__ bool can_elide_spill_store(
     if (nk >= inst_count) return false;
     GpuMirInst nxt = insts[inst_offset + nk];
     if (nxt.lhs == dst) {
-        return (nxt.op >= 2 && nxt.op <= 19) || nxt.op == 22 || nxt.op == 23 || nxt.op == 27 || nxt.op == 28;
+        return (nxt.op >= 2 && nxt.op <= 19) || nxt.op == 22 || nxt.op == 23 || (nxt.op >= 27 && nxt.op <= 39);
     } else if (nxt.rhs == dst && nk == k + 1) {
         return nxt.op == 3 || nxt.op == 5 || nxt.op == 8 || nxt.op == 9 || nxt.op == 10;
     }
@@ -778,13 +970,17 @@ static __device__ __forceinline__ void mir_to_x86_64_impl(
         switch (in.op) {
         case 0: case 20: case 21: break;
         case 1: bump_use(ra, sc.ra.u.reg_score, in.dst, w); break;
-        case 2: case 13:
+        case 2: case 13: case 29: case 31: case 37: case 38:
             bump_use(ra, sc.ra.u.reg_score, in.dst, w);
             bump_use(ra, sc.ra.u.reg_score, in.lhs, w);
             break;
+        case 30: case 32:
+            bump_use(ra, sc.ra.u.reg_score, in.lhs, w);
+            bump_use(ra, sc.ra.u.reg_score, in.rhs, w);
+            break;
         case 3: case 4: case 5: case 6: case 7: case 8: case 9: case 10: case 11: case 12:
         case 14: case 15: case 16: case 17: case 18: case 19:
-        case 27: case 28:
+        case 27: case 28: case 33: case 34: case 35: case 36: case 39:
             bump_use(ra, sc.ra.u.reg_score, in.dst, w);
             bump_use(ra, sc.ra.u.reg_score, in.lhs, w);
             bump_use(ra, sc.ra.u.reg_score, in.rhs, w);
@@ -1246,6 +1442,59 @@ static __device__ __forceinline__ void mir_to_x86_64_impl(
             rax_vreg = -1;
             ra_emit_load(ra, buf, pos, stride_bytes, 1, in.dst, rax_vreg, err);
             emit_u8(buf, pos, stride_bytes, 0x48, err); emit_u8(buf, pos, stride_bytes, 0x89, err); emit_u8(buf, pos, stride_bytes, 0x08, err);
+            break;
+        case 29: // Load8 (dst, lhs=ptr)
+            ra_emit_load(ra, buf, pos, stride_bytes, 0, in.lhs, rax_vreg, err);
+            emit_u8(buf, pos, stride_bytes, 0x0F, err); emit_u8(buf, pos, stride_bytes, 0xB6, err); emit_u8(buf, pos, stride_bytes, 0x00, err);
+            ra_emit_store_rax_or_elide(ra, buf, pos, stride_bytes, insts, fn.inst_offset, fn.inst_count, k, in.dst, rax_vreg, err);
+            break;
+        case 30: // Store8 (lhs=ptr, rhs=val)
+            ra_emit_load(ra, buf, pos, stride_bytes, 0, in.lhs, rax_vreg, err);
+            ra_emit_load(ra, buf, pos, stride_bytes, 1, in.rhs, rax_vreg, err);
+            emit_u8(buf, pos, stride_bytes, 0x88, err); emit_u8(buf, pos, stride_bytes, 0x08, err);
+            break;
+        case 31: // Load32 (dst, lhs=ptr)
+            ra_emit_load(ra, buf, pos, stride_bytes, 0, in.lhs, rax_vreg, err);
+            emit_u8(buf, pos, stride_bytes, 0x8B, err); emit_u8(buf, pos, stride_bytes, 0x00, err);
+            ra_emit_store_rax_or_elide(ra, buf, pos, stride_bytes, insts, fn.inst_offset, fn.inst_count, k, in.dst, rax_vreg, err);
+            break;
+        case 32: // Store32 (lhs=ptr, rhs=val)
+            ra_emit_load(ra, buf, pos, stride_bytes, 0, in.lhs, rax_vreg, err);
+            ra_emit_load(ra, buf, pos, stride_bytes, 1, in.rhs, rax_vreg, err);
+            emit_u8(buf, pos, stride_bytes, 0x89, err); emit_u8(buf, pos, stride_bytes, 0x08, err);
+            break;
+        case 33: case 34: case 35: case 36: { // FAdd64, FSub64, FMul64, FDiv64
+            uint8_t sse_op = (in.op == 33) ? 0x58 : (in.op == 34) ? 0x5C : (in.op == 35) ? 0x59 : 0x5E;
+            ra_emit_load(ra, buf, pos, stride_bytes, 0, in.lhs, rax_vreg, err);
+            ra_emit_load(ra, buf, pos, stride_bytes, 1, in.rhs, rax_vreg, err);
+            emit_u8(buf, pos, stride_bytes, 0x66, err); emit_u8(buf, pos, stride_bytes, 0x48, err); emit_u8(buf, pos, stride_bytes, 0x0F, err); emit_u8(buf, pos, stride_bytes, 0x6E, err); emit_u8(buf, pos, stride_bytes, 0xC0, err);
+            emit_u8(buf, pos, stride_bytes, 0x66, err); emit_u8(buf, pos, stride_bytes, 0x48, err); emit_u8(buf, pos, stride_bytes, 0x0F, err); emit_u8(buf, pos, stride_bytes, 0x6E, err); emit_u8(buf, pos, stride_bytes, 0xC9, err);
+            emit_u8(buf, pos, stride_bytes, 0xF2, err); emit_u8(buf, pos, stride_bytes, 0x0F, err); emit_u8(buf, pos, stride_bytes, sse_op, err); emit_u8(buf, pos, stride_bytes, 0xC1, err);
+            emit_u8(buf, pos, stride_bytes, 0x66, err); emit_u8(buf, pos, stride_bytes, 0x48, err); emit_u8(buf, pos, stride_bytes, 0x0F, err); emit_u8(buf, pos, stride_bytes, 0x7E, err); emit_u8(buf, pos, stride_bytes, 0xC0, err);
+            ra_emit_store_rax_or_elide(ra, buf, pos, stride_bytes, insts, fn.inst_offset, fn.inst_count, k, in.dst, rax_vreg, err);
+            break;
+        }
+        case 37: // I64ToF64
+            ra_emit_load(ra, buf, pos, stride_bytes, 0, in.lhs, rax_vreg, err);
+            emit_u8(buf, pos, stride_bytes, 0xF2, err); emit_u8(buf, pos, stride_bytes, 0x48, err); emit_u8(buf, pos, stride_bytes, 0x0F, err); emit_u8(buf, pos, stride_bytes, 0x2A, err); emit_u8(buf, pos, stride_bytes, 0xC0, err);
+            emit_u8(buf, pos, stride_bytes, 0x66, err); emit_u8(buf, pos, stride_bytes, 0x48, err); emit_u8(buf, pos, stride_bytes, 0x0F, err); emit_u8(buf, pos, stride_bytes, 0x7E, err); emit_u8(buf, pos, stride_bytes, 0xC0, err);
+            ra_emit_store_rax_or_elide(ra, buf, pos, stride_bytes, insts, fn.inst_offset, fn.inst_count, k, in.dst, rax_vreg, err);
+            break;
+        case 38: // F64ToI64
+            ra_emit_load(ra, buf, pos, stride_bytes, 0, in.lhs, rax_vreg, err);
+            emit_u8(buf, pos, stride_bytes, 0x66, err); emit_u8(buf, pos, stride_bytes, 0x48, err); emit_u8(buf, pos, stride_bytes, 0x0F, err); emit_u8(buf, pos, stride_bytes, 0x6E, err); emit_u8(buf, pos, stride_bytes, 0xC0, err);
+            emit_u8(buf, pos, stride_bytes, 0xF2, err); emit_u8(buf, pos, stride_bytes, 0x48, err); emit_u8(buf, pos, stride_bytes, 0x0F, err); emit_u8(buf, pos, stride_bytes, 0x2C, err); emit_u8(buf, pos, stride_bytes, 0xC0, err);
+            ra_emit_store_rax_or_elide(ra, buf, pos, stride_bytes, insts, fn.inst_offset, fn.inst_count, k, in.dst, rax_vreg, err);
+            break;
+        case 39: // FCmpLt64
+            ra_emit_load(ra, buf, pos, stride_bytes, 0, in.lhs, rax_vreg, err);
+            ra_emit_load(ra, buf, pos, stride_bytes, 1, in.rhs, rax_vreg, err);
+            emit_u8(buf, pos, stride_bytes, 0x66, err); emit_u8(buf, pos, stride_bytes, 0x48, err); emit_u8(buf, pos, stride_bytes, 0x0F, err); emit_u8(buf, pos, stride_bytes, 0x6E, err); emit_u8(buf, pos, stride_bytes, 0xC0, err);
+            emit_u8(buf, pos, stride_bytes, 0x66, err); emit_u8(buf, pos, stride_bytes, 0x48, err); emit_u8(buf, pos, stride_bytes, 0x0F, err); emit_u8(buf, pos, stride_bytes, 0x6E, err); emit_u8(buf, pos, stride_bytes, 0xC9, err);
+            emit_u8(buf, pos, stride_bytes, 0x31, err); emit_u8(buf, pos, stride_bytes, 0xC0, err);
+            emit_u8(buf, pos, stride_bytes, 0x66, err); emit_u8(buf, pos, stride_bytes, 0x0F, err); emit_u8(buf, pos, stride_bytes, 0x2E, err); emit_u8(buf, pos, stride_bytes, 0xC8, err);
+            emit_u8(buf, pos, stride_bytes, 0x0F, err); emit_u8(buf, pos, stride_bytes, 0x97, err); emit_u8(buf, pos, stride_bytes, 0xC0, err);
+            ra_emit_store_rax_or_elide(ra, buf, pos, stride_bytes, insts, fn.inst_offset, fn.inst_count, k, in.dst, rax_vreg, err);
             break;
         default:
             err = 6;

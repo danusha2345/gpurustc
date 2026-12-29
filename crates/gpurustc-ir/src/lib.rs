@@ -117,6 +117,17 @@ pub enum MirOp {
     Call = 26,      // dst = call func_index(imm)
     Load64 = 27,    // dst = *(i64*)(lhs + rhs * 8)
     Store64 = 28,   // *(i64*)(lhs + rhs * 8) = dst
+    Load8 = 29,     // dst = *(u8*)lhs (zero-extended)
+    Store8 = 30,    // *(u8*)lhs = rhs as u8
+    Load32 = 31,    // dst = *(u32*)lhs (zero-extended)
+    Store32 = 32,   // *(u32*)lhs = rhs as u32
+    FAdd64 = 33,    // dst = f64(lhs) + f64(rhs) (IEEE-754 bits in u64 vreg)
+    FSub64 = 34,    // dst = f64(lhs) - f64(rhs)
+    FMul64 = 35,    // dst = f64(lhs) * f64(rhs)
+    FDiv64 = 36,    // dst = f64(lhs) / f64(rhs)
+    I64ToF64 = 37,  // dst = (lhs as i64) as f64 (bits)
+    F64ToI64 = 38,  // dst = f64(lhs) as i64 (truncating toward zero)
+    FCmpLt64 = 39,  // dst = (f64(lhs) < f64(rhs)) ? 1 : 0 (false on NaN)
 }
 
 /// 16-byte coalesced GPU-friendly MIR instruction matching CUDA `struct GpuMirInst`.
