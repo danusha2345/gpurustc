@@ -1,0 +1,202 @@
+//! Shared `#[repr(C)]` GPU/CPU intermediate representation for `gpurustc`.
+//!
+//! Every struct here has a fixed, pointer-free layout that matches
+//! `cuda/gpurustc_kernels.cu` byte-for-byte so buffers can be uploaded directly
+//! into GPU VRAM with a single `cuMemcpyHtoD`.
+
+/// Token kinds emitted by both the CPU oracle and CUDA DFA monoid lexer.
+#[repr(u16)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TokenKind {
+    Eof = 0,
+    Ident = 1,
+    IntLit = 2,
+    StrLit = 3,
+    // Keywords
+    KwFn = 10,
+    KwLet = 11,
+    KwMut = 12,
+    KwIf = 13,
+    KwElse = 14,
+    KwWhile = 15,
+    KwReturn = 16,
+    KwPub = 17,
+    KwStruct = 18,
+    KwImpl = 19,
+    KwTrue = 20,
+    KwFalse = 21,
+    KwLoop = 22,
+    KwBreak = 23,
+    KwContinue = 24,
+    KwI64 = 25,
+    KwU64 = 26,
+    KwI32 = 27,
+    KwBool = 28,
+    // Punctuation & operators
+    LParen = 40,
+    RParen = 41,
+    LBrace = 42,
+    RBrace = 43,
+    LBracket = 44,
+    RBracket = 45,
+    Comma = 46,
+    Colon = 47,
+    Semi = 48,
+    Arrow = 49,     // ->
+    Plus = 50,
+    Minus = 51,
+    Star = 52,
+    Slash = 53,
+    Percent = 54,
+    Amp = 55,
+    Pipe = 56,
+    Caret = 57,
+    Shl = 58,       // <<
+    Shr = 59,       // >>
+    Eq = 60,        // =
+    EqEq = 61,      // ==
+    Ne = 62,        // !=
+    Lt = 63,        // <
+    Le = 64,        // <=
+    Gt = 65,        // >
+    Ge = 66,        // >=
+    Bang = 67,      // !
+    PlusEq = 68,    // +=
+    MinusEq = 69,   // -=
+    Unknown = 255,
+}
+
+/// Compact 12-byte token matching CUDA `struct GpuToken`.
+#[repr(C)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Token {
+    pub kind: u16,
+    pub flags: u16,
+    pub start: u32,
+    pub len: u32,
+}
+
+impl Token {
+    pub fn slice<'a>(&self, src: &'a [u8]) -> &'a str {
+        let s = self.start as usize;
+        let e = s.saturating_add(self.len as usize).min(src.len());
+        core::str::from_utf8(&src[s..e]).unwrap_or("")
+    }
+}
+
+/// Flat MIR opcodes (matching `cuda/gpurustc_kernels.cu` `enum MirOp`).
+#[repr(u16)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MirOp {
+    Nop = 0,
+    ConstI64 = 1,   // dst = imm
+    Copy = 2,       // dst = lhs
+    Add = 3,        // dst = lhs + rhs
+    Sub = 4,        // dst = lhs - rhs
+    Mul = 5,        // dst = lhs * rhs
+    Div = 6,        // dst = lhs / rhs (signed i64)
+    Rem = 7,        // dst = lhs % rhs (signed i64)
+    BitAnd = 8,     // dst = lhs & rhs
+    BitOr = 9,      // dst = lhs | rhs
+    BitXor = 10,    // dst = lhs ^ rhs
+    Shl = 11,       // dst = lhs << rhs
+    Shr = 12,       // dst = lhs >> rhs (arithmetic)
+    Neg = 13,       // dst = -lhs
+    CmpEq = 14,     // dst = (lhs == rhs)
+    CmpNe = 15,     // dst = (lhs != rhs)
+    CmpLt = 16,     // dst = (lhs < rhs)
+    CmpLe = 17,     // dst = (lhs <= rhs)
+    CmpGt = 18,     // dst = (lhs > rhs)
+    CmpGe = 19,     // dst = (lhs >= rhs)
+    Label = 20,     // label id = imm
+    Jmp = 21,       // unconditional jump to label id = imm
+    BrIfZero = 22,  // if lhs == 0 jump to label id = imm
+    Ret = 23,       // return lhs
+    Param = 24,     // dst = arg[imm] (0..3 in Win64 / 0..5 in SysV)
+}
+
+/// 16-byte coalesced GPU-friendly MIR instruction matching CUDA `struct GpuMirInst`.
+#[repr(C)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct MirInst {
+    pub op: u16,
+    pub dst: u16,
+    pub lhs: u16,
+    pub rhs: u16,
+    pub imm: i64,
+}
+
+impl MirInst {
+    pub const fn new(op: MirOp, dst: u16, lhs: u16, rhs: u16, imm: i64) -> Self {
+        Self { op: op as u16, dst, lhs, rhs, imm }
+    }
+}
+
+/// 16-byte function descriptor matching CUDA `struct GpuMirFunc`.
+#[repr(C)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct MirFuncHeader {
+    pub inst_offset: u32,
+    pub inst_count: u32,
+    pub param_count: u16,
+    pub reg_count: u16,
+    pub flags: u32,
+}
+
+/// Flat module ready for single-shot `cuMemcpyHtoD` upload to VRAM.
+#[derive(Debug, Clone, Default)]
+pub struct MirModule {
+    pub func_names: Vec<String>,
+    pub funcs: Vec<MirFuncHeader>,
+    pub insts: Vec<MirInst>,
+}
+
+/// Target calling convention for x86-64 codegen.
+#[repr(u32)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TargetAbi {
+    Win64 = 0,
+    SysV = 1,
+}
+
+impl TargetAbi {
+    pub const fn host_default() -> Self {
+        #[cfg(windows)]
+        { Self::Win64 }
+        #[cfg(not(windows))]
+        { Self::SysV }
+    }
+}
+
+/// 16-byte per-function codegen output metadata matching CUDA `struct GpuCodegenMeta`.
+#[repr(C)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct CodegenFuncMeta {
+    pub code_offset: u32,
+    pub code_len: u32,
+    pub status: u32, // 0 = OK, non-zero = error code
+    pub reserved: u32,
+}
+
+/// Compiled machine code for an entire `MirModule`.
+#[derive(Debug, Clone)]
+pub struct CodegenResult {
+    pub abi: TargetAbi,
+    pub func_names: Vec<String>,
+    pub metas: Vec<CodegenFuncMeta>,
+    pub code: Vec<u8>,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use core::mem::size_of;
+
+    #[test]
+    fn gpu_struct_layouts_are_exact() {
+        assert_eq!(size_of::<Token>(), 12);
+        assert_eq!(size_of::<MirInst>(), 16);
+        assert_eq!(size_of::<MirFuncHeader>(), 16);
+        assert_eq!(size_of::<CodegenFuncMeta>(), 16);
+    }
+}

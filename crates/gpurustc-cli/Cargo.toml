@@ -1,0 +1,15 @@
+[package]
+name = "gpurustc-cli"
+version.workspace = true
+edition.workspace = true
+
+[[bin]]
+name = "gpurustc"
+path = "src/main.rs"
+
+[dependencies]
+gpurustc-ir = { path = "../gpurustc-ir" }
+gpurustc-lexer = { path = "../gpurustc-lexer" }
+gpurustc-frontend = { path = "../gpurustc-frontend" }
+gpurustc-codegen = { path = "../gpurustc-codegen" }
+gpurustc-cuda = { path = "../gpurustc-cuda" }

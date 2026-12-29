@@ -1,0 +1,8 @@
+[package]
+name = "gpurustc-frontend"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+gpurustc-ir = { path = "../gpurustc-ir" }
+gpurustc-lexer = { path = "../gpurustc-lexer" }

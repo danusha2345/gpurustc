@@ -1,0 +1,7 @@
+[package]
+name = "gpurustc-codegen"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+gpurustc-ir = { path = "../gpurustc-ir" }
