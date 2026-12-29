@@ -85,6 +85,7 @@ pub struct GpuCompilerContext {
     k_dfa_apply_prefix: CuFunction,
     k_token_stats: CuFunction,
     k_mir_x86: CuFunction,
+    k_mir_x86_small: CuFunction,
     pub device_name: String,
 }
 
@@ -139,12 +140,16 @@ impl GpuCompilerContext {
                 if r != 0 { Err(format!("cuModuleGetFunction({name}) failed (rc={r})")) } else { Ok(f) }
             };
 
+            let k_mir_x86 = get_fn("k_mir_to_x86_64")?;
+            let k_mir_x86_small = get_fn("k_mir_to_x86_64_small").unwrap_or(k_mir_x86);
+
             Ok(Self {
                 k_dfa_block_scan: get_fn("k_dfa_block_scan")?,
                 k_dfa_scan_blocks: get_fn("k_dfa_scan_blocks")?,
                 k_dfa_apply_prefix: get_fn("k_dfa_apply_prefix")?,
                 k_token_stats: get_fn("k_token_stats_gpu")?,
-                k_mir_x86: get_fn("k_mir_to_x86_64")?,
+                k_mir_x86,
+                k_mir_x86_small,
                 api, ctx, module, device_name,
             })
         }
@@ -379,7 +384,9 @@ impl GpuCompilerContext {
             return Ok(CodegenResult { abi, func_names: Vec::new(), metas: Vec::new(), code: Vec::new() });
         }
         let max_insts = module.funcs.iter().map(|f| f.inst_count).max().unwrap_or(1) as usize;
+        let max_reg_count = module.funcs.iter().map(|f| f.reg_count).max().unwrap_or(0);
         let stride = ((max_insts * 36 + 128 + 15) & !15) as u32;
+        let use_small_kernel = max_reg_count <= 64 && stride <= u16::MAX as u32;
         let code_bytes = nf * stride as usize;
         let funcs_bytes = nf * core::mem::size_of::<MirFuncHeader>();
         let insts_bytes = module.insts.len().max(1) * core::mem::size_of::<MirInst>();
@@ -412,7 +419,9 @@ impl GpuCompilerContext {
                 let mut nf_u32 = nf as u32;
                 let mut abi_u32 = abi as u32;
                 let mut stride_u32 = stride;
-                let blocks = (nf_u32 + 127) / 128;
+                let block_dim = 64u32;
+                let blocks = (nf_u32 + block_dim - 1) / block_dim;
+                let kernel = if use_small_kernel { self.k_mir_x86_small } else { self.k_mir_x86 };
                 let mut params: [*mut c_void; 7] = [
                     &mut d_funcs as *mut _ as *mut c_void,
                     &mut d_insts as *mut _ as *mut c_void,
@@ -423,10 +432,13 @@ impl GpuCompilerContext {
                     &mut d_meta as *mut _ as *mut c_void,
                 ];
                 let rc = (self.api.cu_launch_kernel)(
-                    self.k_mir_x86, blocks, 1, 1, 128, 1, 1,
+                    kernel, blocks, 1, 1, block_dim, 1, 1,
                     0, core::ptr::null_mut(), params.as_mut_ptr(), core::ptr::null_mut(),
                 );
-                if rc != 0 { return Err(format!("k_mir_to_x86_64 failed rc={rc}")); }
+                if rc != 0 {
+                    let kname = if use_small_kernel { "k_mir_to_x86_64_small" } else { "k_mir_to_x86_64" };
+                    return Err(format!("{kname} failed rc={rc}"));
+                }
                 let rc = (self.api.cu_ctx_synchronize)();
                 if rc != 0 { return Err(format!("cuCtxSynchronize failed rc={rc}")); }
 

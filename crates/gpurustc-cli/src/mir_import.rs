@@ -25,6 +25,15 @@ const MAX_PARAMS: usize = 4;
 const MAX_LABELS: usize = 64;
 const MAX_FIXUPS: usize = 128;
 
+/// Summary report produced when importing a `rustc --emit=mir` file.
+#[allow(dead_code)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct MirImportReport {
+    pub total_fns: usize,
+    pub imported_fns: usize,
+    pub skipped_fns: usize,
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum ScalarTy {
     Bool,
@@ -37,6 +46,8 @@ enum ScalarTy {
     U32,
     U64,
     Unit,
+    /// Simple C-like enum parameter represented as a scalar discriminant tag.
+    EnumTag,
 }
 
 impl ScalarTy {
@@ -56,9 +67,162 @@ impl ScalarTy {
         }
     }
 
+    /// Parse a parameter type, allowing simple path-named C-like enums as `EnumTag`
+    /// (verified during lowering via `discriminant(_param)`).
+    fn parse_param(raw: &str) -> Option<Self> {
+        if let Some(ty) = Self::parse(raw) {
+            return if ty.is_param_supported() {
+                Some(ty)
+            } else {
+                None
+            };
+        }
+        let t = raw.trim();
+        if !t.is_empty()
+            && !t.contains('&')
+            && !t.contains('*')
+            && !t.contains('[')
+            && !t.contains('<')
+            && !t.contains('(')
+            && !t.contains('{')
+            && !t.contains(' ')
+            && t.bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b':')
+        {
+            Some(Self::EnumTag)
+        } else {
+            None
+        }
+    }
+
     fn is_param_supported(self) -> bool {
         !matches!(self, Self::Unit)
     }
+
+    fn is_unsigned_int(self) -> bool {
+        matches!(self, Self::U8 | Self::U16 | Self::U32 | Self::U64)
+    }
+
+    fn is_int(self) -> bool {
+        matches!(
+            self,
+            Self::I8
+                | Self::I16
+                | Self::I32
+                | Self::I64
+                | Self::U8
+                | Self::U16
+                | Self::U32
+                | Self::U64
+        )
+    }
+
+    fn bit_width(self) -> Option<u32> {
+        match self {
+            Self::I8 | Self::U8 => Some(8),
+            Self::I16 | Self::U16 => Some(16),
+            Self::I32 | Self::U32 => Some(32),
+            Self::I64 | Self::U64 => Some(64),
+            _ => None,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum BuiltinIntOp {
+    WrappingAdd,
+    WrappingSub,
+    WrappingMul,
+    WrappingNeg,
+    WrappingShl,
+    WrappingShr,
+    RotateLeft,
+    RotateRight,
+    SaturatingAdd,
+    SaturatingSub,
+    Min,
+    Max,
+}
+
+/// Recognize common Rust integer/Ord method calls emitted in `rustc --emit=mir`:
+/// - `core::num::<impl T>::wrapping_{add,sub,mul,neg,shl,shr}`
+/// - `core::num::<impl T>::rotate_{left,right}`
+/// - `core::num::<impl T>::saturating_{add,sub}`
+/// - `<T as Ord>::{min,max}`, `std::cmp::{min,max}::<T>`, `core::cmp::{min,max}::<T>`
+fn parse_builtin_int_callee(callee: &str, fallback_ty: Option<ScalarTy>) -> Option<(BuiltinIntOp, ScalarTy)> {
+    let c = callee.trim();
+
+    // Form 1: `core::num::<impl T>::method` or `std::num::<impl T>::method`
+    if let Some(impl_pos) = c.find("<impl ") {
+        let after_impl = &c[impl_pos + 6..];
+        if let Some(end_ty) = after_impl.find(">::") {
+            let ty_str = after_impl[..end_ty].trim();
+            let method = after_impl[end_ty + 3..].trim();
+            let ty = ScalarTy::parse(ty_str).filter(|t| t.is_int())?;
+            let op = match method {
+                "wrapping_add" => BuiltinIntOp::WrappingAdd,
+                "wrapping_sub" => BuiltinIntOp::WrappingSub,
+                "wrapping_mul" => BuiltinIntOp::WrappingMul,
+                "wrapping_neg" => BuiltinIntOp::WrappingNeg,
+                "wrapping_shl" => BuiltinIntOp::WrappingShl,
+                "wrapping_shr" => BuiltinIntOp::WrappingShr,
+                "rotate_left" => BuiltinIntOp::RotateLeft,
+                "rotate_right" => BuiltinIntOp::RotateRight,
+                "saturating_add" => BuiltinIntOp::SaturatingAdd,
+                "saturating_sub" => BuiltinIntOp::SaturatingSub,
+                _ => return None,
+            };
+            return Some((op, ty));
+        }
+    }
+
+    // Form 2: `<T as Ord>::min` / `<T as core::cmp::Ord>::max` / `<T as std::cmp::Ord>::min`
+    if let Some(rest) = c.strip_prefix('<') {
+        if let Some(as_pos) = rest.find(" as ") {
+            let ty_str = rest[..as_pos].trim();
+            let after_as = &rest[as_pos + 4..];
+            if let Some(close_pos) = after_as.find(">::") {
+                let trait_part = after_as[..close_pos].trim();
+                let method = after_as[close_pos + 3..].trim();
+                if trait_part == "Ord" || trait_part.ends_with("::Ord") {
+                    let ty = ScalarTy::parse(ty_str)
+                        .filter(|t| t.is_int() || *t == ScalarTy::Bool)?;
+                    let op = match method {
+                        "min" => BuiltinIntOp::Min,
+                        "max" => BuiltinIntOp::Max,
+                        _ => return None,
+                    };
+                    return Some((op, ty));
+                }
+            }
+        }
+    }
+
+    // Form 3: `std::cmp::min::<T>` / `core::cmp::max::<T>` / `core::cmp::Ord::min::<T>`
+    for (prefix, op) in [
+        ("std::cmp::min", BuiltinIntOp::Min),
+        ("core::cmp::min", BuiltinIntOp::Min),
+        ("std::cmp::Ord::min", BuiltinIntOp::Min),
+        ("core::cmp::Ord::min", BuiltinIntOp::Min),
+        ("std::cmp::max", BuiltinIntOp::Max),
+        ("core::cmp::max", BuiltinIntOp::Max),
+        ("std::cmp::Ord::max", BuiltinIntOp::Max),
+        ("core::cmp::Ord::max", BuiltinIntOp::Max),
+    ] {
+        if let Some(tail) = c.strip_prefix(prefix) {
+            if tail.is_empty() {
+                let ty = fallback_ty.filter(|t| t.is_int() || *t == ScalarTy::Bool)?;
+                return Some((op, ty));
+            }
+            if let Some(ty_str) = tail.strip_prefix("::<").and_then(|s| s.strip_suffix('>')) {
+                let ty = ScalarTy::parse(ty_str)
+                    .filter(|t| t.is_int() || *t == ScalarTy::Bool)?;
+                return Some((op, ty));
+            }
+        }
+    }
+
+    None
 }
 
 #[derive(Debug)]
@@ -166,12 +330,15 @@ fn strip_fn_prefix(trimmed: &str) -> Option<&str> {
 }
 
 /// Extract all top-level `fn <name>(...) ... { ... }` blocks from `rustc --emit=mir` text.
+/// Returns `(compatible_fns, total_top_level_fns)`.
 /// Functions with unsupported/non-scalar signatures are skipped cleanly without aborting.
-fn extract_functions(text: &str) -> Vec<ParsedFnRaw> {
+fn extract_functions(text: &str) -> (Vec<ParsedFnRaw>, usize) {
     let mut funcs = Vec::new();
+    let mut total_fns = 0usize;
     let bytes = text.as_bytes();
     let len = bytes.len();
     let mut pos = 0usize;
+    let mut prev_was_ctfe_marker = false;
 
     while pos < len {
         let line_start = pos;
@@ -183,7 +350,17 @@ fn extract_functions(text: &str) -> Vec<ParsedFnRaw> {
 
         // Top-level MIR items in rustc output are never indented.
         let is_top_level = !line.starts_with(' ') && !line.starts_with('\t');
+        let raw_trimmed = line.trim();
+        if raw_trimmed == "// MIR FOR CTFE" {
+            prev_was_ctfe_marker = true;
+            pos = if line_end < len { line_end + 1 } else { len };
+            continue;
+        }
         let trimmed = strip_line_comment(line).trim();
+        let is_ctfe = prev_was_ctfe_marker;
+        if !trimmed.is_empty() {
+            prev_was_ctfe_marker = false;
+        }
 
         if is_top_level {
             if let Some(after_fn) = strip_fn_prefix(trimmed) {
@@ -330,20 +507,23 @@ fn extract_functions(text: &str) -> Vec<ParsedFnRaw> {
                                 }
 
                                 if let Some(be) = brace_end {
-                                    let params_str = &text[lp + 1..rp];
-                                    let ret_part = &text[rp + 1..brace_start];
-                                    if !raw_name.is_empty() {
-                                        if let Ok((params, ret_ty)) =
-                                            parse_fn_signature(params_str, ret_part)
-                                        {
-                                            if params.len() <= MAX_PARAMS {
-                                                let body = text[brace_start + 1..be].to_string();
-                                                funcs.push(ParsedFnRaw {
-                                                    name: raw_name.to_string(),
-                                                    params,
-                                                    ret_ty,
-                                                    body,
-                                                });
+                                    if !is_ctfe {
+                                        total_fns += 1;
+                                        let params_str = &text[lp + 1..rp];
+                                        let ret_part = &text[rp + 1..brace_start];
+                                        if !raw_name.is_empty() {
+                                            if let Ok((params, ret_ty)) =
+                                                parse_fn_signature(params_str, ret_part)
+                                            {
+                                                if params.len() <= MAX_PARAMS {
+                                                    let body = text[brace_start + 1..be].to_string();
+                                                    funcs.push(ParsedFnRaw {
+                                                        name: raw_name.to_string(),
+                                                        params,
+                                                        ret_ty,
+                                                        body,
+                                                    });
+                                                }
                                             }
                                         }
                                     }
@@ -360,7 +540,7 @@ fn extract_functions(text: &str) -> Vec<ParsedFnRaw> {
         pos = if line_end < len { line_end + 1 } else { len };
     }
 
-    funcs
+    (funcs, total_fns)
 }
 
 /// Parse parameter locals + scalar types and return type from `(_1: i64, _2: u32)` and `-> i64`.
@@ -383,8 +563,7 @@ fn parse_fn_signature(
             let rhs_ty = p[colon + 1..].trim();
             let idx = parse_local_index(lhs)
                 .ok_or_else(|| format!("expected local `_N` in param '{p}'"))?;
-            let ty = ScalarTy::parse(rhs_ty)
-                .filter(|t| t.is_param_supported())
+            let ty = ScalarTy::parse_param(rhs_ty)
                 .ok_or_else(|| format!("unsupported param type '{rhs_ty}'"))?;
             params.push((idx, ty));
         }
@@ -630,13 +809,14 @@ fn extract_place_local(s: &str) -> Option<u32> {
 /// Fold a constant value through an integer cast `val as target_ty`.
 fn fold_const_cast(val: i64, target_ty: ScalarTy) -> i64 {
     match target_ty {
+        ScalarTy::Bool => if val != 0 { 1 } else { 0 },
         ScalarTy::U8 => val & 0xFF,
         ScalarTy::U16 => val & 0xFFFF,
         ScalarTy::U32 => val & 0xFFFF_FFFF,
         ScalarTy::I8 => (val as i8) as i64,
         ScalarTy::I16 => (val as i16) as i64,
         ScalarTy::I32 => (val as i32) as i64,
-        ScalarTy::I64 | ScalarTy::U64 | ScalarTy::Bool | ScalarTy::Unit => val,
+        ScalarTy::I64 | ScalarTy::U64 | ScalarTy::Unit | ScalarTy::EnumTag => val,
     }
 }
 
@@ -659,6 +839,7 @@ struct LoweredFn {
 struct FnLowerer {
     local_to_reg: HashMap<u32, u16>,
     local_types: HashMap<u32, ScalarTy>,
+    enum_discriminant_locals: HashSet<u32>,
     next_reg: u16,
     blocks: Vec<LoweredBlock>,
     cur_insts: Vec<MirInst>,
@@ -670,10 +851,482 @@ impl FnLowerer {
         Self {
             local_to_reg: HashMap::new(),
             local_types: HashMap::new(),
+            enum_discriminant_locals: HashSet::new(),
             next_reg: 0,
             blocks: Vec::new(),
             cur_insts: Vec::new(),
             cur_calls: Vec::new(),
+        }
+    }
+
+    fn emit_const(&mut self, val: i64) -> u16 {
+        let r = self.alloc_tmp();
+        self.cur_insts
+            .push(MirInst::new(MirOp::ConstI64, r, 0, 0, val));
+        r
+    }
+
+    /// Normalize a 64-bit register to the canonical representation of `ty`
+    /// (zero-extended for unsigned narrow ints, sign-extended for signed narrow ints,
+    /// `{0, 1}` for `Bool`).
+    fn emit_normalize(&mut self, dst: u16, src: u16, ty: ScalarTy) {
+        match ty {
+            ScalarTy::Bool => {
+                let zero = self.emit_const(0);
+                self.cur_insts
+                    .push(MirInst::new(MirOp::CmpNe, dst, src, zero, 0));
+            }
+            ScalarTy::U8 => {
+                let mask = self.emit_const(0xFF);
+                self.cur_insts
+                    .push(MirInst::new(MirOp::BitAnd, dst, src, mask, 0));
+            }
+            ScalarTy::U16 => {
+                let mask = self.emit_const(0xFFFF);
+                self.cur_insts
+                    .push(MirInst::new(MirOp::BitAnd, dst, src, mask, 0));
+            }
+            ScalarTy::U32 => {
+                let mask = self.emit_const(0xFFFF_FFFF);
+                self.cur_insts
+                    .push(MirInst::new(MirOp::BitAnd, dst, src, mask, 0));
+            }
+            ScalarTy::I8 => {
+                let sh = self.emit_const(56);
+                let tmp = self.alloc_tmp();
+                self.cur_insts
+                    .push(MirInst::new(MirOp::Shl, tmp, src, sh, 0));
+                self.cur_insts
+                    .push(MirInst::new(MirOp::Shr, dst, tmp, sh, 0));
+            }
+            ScalarTy::I16 => {
+                let sh = self.emit_const(48);
+                let tmp = self.alloc_tmp();
+                self.cur_insts
+                    .push(MirInst::new(MirOp::Shl, tmp, src, sh, 0));
+                self.cur_insts
+                    .push(MirInst::new(MirOp::Shr, dst, tmp, sh, 0));
+            }
+            ScalarTy::I32 => {
+                let sh = self.emit_const(32);
+                let tmp = self.alloc_tmp();
+                self.cur_insts
+                    .push(MirInst::new(MirOp::Shl, tmp, src, sh, 0));
+                self.cur_insts
+                    .push(MirInst::new(MirOp::Shr, dst, tmp, sh, 0));
+            }
+            ScalarTy::I64 | ScalarTy::U64 | ScalarTy::Unit | ScalarTy::EnumTag => {
+                if dst != src {
+                    self.cur_insts
+                        .push(MirInst::new(MirOp::Copy, dst, src, 0, 0));
+                }
+            }
+        }
+    }
+
+    /// Branchless select: `dst = if cond != 0 { if_true } else { if_false }`, where `cond` is `0` or `1`.
+    fn emit_select(&mut self, dst: u16, cond: u16, if_true: u16, if_false: u16) {
+        let mask = self.alloc_tmp();
+        let diff = self.alloc_tmp();
+        let masked = self.alloc_tmp();
+        self.cur_insts
+            .push(MirInst::new(MirOp::Neg, mask, cond, 0, 0));
+        self.cur_insts
+            .push(MirInst::new(MirOp::BitXor, diff, if_true, if_false, 0));
+        self.cur_insts
+            .push(MirInst::new(MirOp::BitAnd, masked, diff, mask, 0));
+        self.cur_insts
+            .push(MirInst::new(MirOp::BitXor, dst, if_false, masked, 0));
+    }
+
+    /// Unsigned 64-bit less-than: `(a ^ i64::MIN) <s (b ^ i64::MIN)`.
+    fn emit_ult64(&mut self, a: u16, b: u16) -> u16 {
+        let sign = self.emit_const(i64::MIN);
+        let ax = self.alloc_tmp();
+        let bx = self.alloc_tmp();
+        let res = self.alloc_tmp();
+        self.cur_insts
+            .push(MirInst::new(MirOp::BitXor, ax, a, sign, 0));
+        self.cur_insts
+            .push(MirInst::new(MirOp::BitXor, bx, b, sign, 0));
+        self.cur_insts
+            .push(MirInst::new(MirOp::CmpLt, res, ax, bx, 0));
+        res
+    }
+
+    /// Exact branchless 64-bit logical right shift `val >>> (shift & 63)` using arithmetic `MirOp::Shr`.
+    fn emit_lshr64(&mut self, dst: u16, val: u16, shift: u16) {
+        let mask63 = self.emit_const(63);
+        let s = self.alloc_tmp();
+        self.cur_insts
+            .push(MirInst::new(MirOp::BitAnd, s, shift, mask63, 0));
+        let zero = self.emit_const(0);
+        let is_zero = self.alloc_tmp();
+        self.cur_insts
+            .push(MirInst::new(MirOp::CmpEq, is_zero, s, zero, 0));
+        let one = self.emit_const(1);
+        let s_m1 = self.alloc_tmp();
+        self.cur_insts
+            .push(MirInst::new(MirOp::Sub, s_m1, s, one, 0));
+        let half = self.alloc_tmp();
+        self.cur_insts
+            .push(MirInst::new(MirOp::Shr, half, val, one, 0));
+        let clear_msb = self.emit_const(i64::MAX);
+        let cleared = self.alloc_tmp();
+        self.cur_insts
+            .push(MirInst::new(MirOp::BitAnd, cleared, half, clear_msb, 0));
+        let shifted = self.alloc_tmp();
+        self.cur_insts
+            .push(MirInst::new(MirOp::Shr, shifted, cleared, s_m1, 0));
+        self.emit_select(dst, is_zero, val, shifted);
+    }
+
+    /// Logical right shift for unsigned integer types (`U8`/`U16`/`U32`/`U64`).
+    fn emit_lshr(
+        &mut self,
+        dst: u16,
+        val: u16,
+        shift: u16,
+        ty: ScalarTy,
+        const_shift: Option<i64>,
+    ) {
+        match ty {
+            ScalarTy::U8 | ScalarTy::U16 | ScalarTy::U32 => {
+                // Zero-extend to guarantee bit 63 is 0, then arithmetic `Shr` shifts in 0s.
+                let clean = self.alloc_tmp();
+                self.emit_normalize(clean, val, ty);
+                self.cur_insts
+                    .push(MirInst::new(MirOp::Shr, dst, clean, shift, 0));
+            }
+            ScalarTy::U64 => {
+                if let Some(c) = const_shift {
+                    let s = (c as u64) & 63;
+                    if s == 0 {
+                        self.cur_insts
+                            .push(MirInst::new(MirOp::Copy, dst, val, 0, 0));
+                    } else {
+                        let tmp = self.alloc_tmp();
+                        self.cur_insts
+                            .push(MirInst::new(MirOp::Shr, tmp, val, shift, 0));
+                        let mask = self.emit_const((u64::MAX >> s) as i64);
+                        self.cur_insts
+                            .push(MirInst::new(MirOp::BitAnd, dst, tmp, mask, 0));
+                    }
+                } else {
+                    self.emit_lshr64(dst, val, shift);
+                }
+            }
+            _ => {
+                self.cur_insts
+                    .push(MirInst::new(MirOp::Shr, dst, val, shift, 0));
+            }
+        }
+    }
+
+    /// Lower a recognized Rust integer/Ord method call into a flat branchless `MirOp` sequence.
+    fn emit_builtin_int_op(
+        &mut self,
+        dst: u16,
+        op: BuiltinIntOp,
+        ty: ScalarTy,
+        args: &[u16],
+    ) -> Result<(), String> {
+        match op {
+            BuiltinIntOp::WrappingNeg => {
+                if args.len() != 1 {
+                    return Err(format!("wrapping_neg expects 1 arg, got {}", args.len()));
+                }
+                let tmp = self.alloc_tmp();
+                self.cur_insts
+                    .push(MirInst::new(MirOp::Neg, tmp, args[0], 0, 0));
+                self.emit_normalize(dst, tmp, ty);
+                Ok(())
+            }
+            BuiltinIntOp::WrappingAdd => {
+                if args.len() != 2 {
+                    return Err(format!("wrapping_add expects 2 args, got {}", args.len()));
+                }
+                let tmp = self.alloc_tmp();
+                self.cur_insts
+                    .push(MirInst::new(MirOp::Add, tmp, args[0], args[1], 0));
+                self.emit_normalize(dst, tmp, ty);
+                Ok(())
+            }
+            BuiltinIntOp::WrappingSub => {
+                if args.len() != 2 {
+                    return Err(format!("wrapping_sub expects 2 args, got {}", args.len()));
+                }
+                let tmp = self.alloc_tmp();
+                self.cur_insts
+                    .push(MirInst::new(MirOp::Sub, tmp, args[0], args[1], 0));
+                self.emit_normalize(dst, tmp, ty);
+                Ok(())
+            }
+            BuiltinIntOp::WrappingMul => {
+                if args.len() != 2 {
+                    return Err(format!("wrapping_mul expects 2 args, got {}", args.len()));
+                }
+                let tmp = self.alloc_tmp();
+                self.cur_insts
+                    .push(MirInst::new(MirOp::Mul, tmp, args[0], args[1], 0));
+                self.emit_normalize(dst, tmp, ty);
+                Ok(())
+            }
+            BuiltinIntOp::WrappingShl => {
+                if args.len() != 2 {
+                    return Err(format!("wrapping_shl expects 2 args, got {}", args.len()));
+                }
+                let w = ty.bit_width().unwrap_or(64) as i64;
+                let mask = self.emit_const(w - 1);
+                let s = self.alloc_tmp();
+                self.cur_insts
+                    .push(MirInst::new(MirOp::BitAnd, s, args[1], mask, 0));
+                let tmp = self.alloc_tmp();
+                self.cur_insts
+                    .push(MirInst::new(MirOp::Shl, tmp, args[0], s, 0));
+                self.emit_normalize(dst, tmp, ty);
+                Ok(())
+            }
+            BuiltinIntOp::WrappingShr => {
+                if args.len() != 2 {
+                    return Err(format!("wrapping_shr expects 2 args, got {}", args.len()));
+                }
+                let w = ty.bit_width().unwrap_or(64) as i64;
+                let mask = self.emit_const(w - 1);
+                let s = self.alloc_tmp();
+                self.cur_insts
+                    .push(MirInst::new(MirOp::BitAnd, s, args[1], mask, 0));
+                if ty.is_unsigned_int() {
+                    self.emit_lshr(dst, args[0], s, ty, None);
+                } else {
+                    let clean = self.alloc_tmp();
+                    self.emit_normalize(clean, args[0], ty);
+                    self.cur_insts
+                        .push(MirInst::new(MirOp::Shr, dst, clean, s, 0));
+                }
+                Ok(())
+            }
+            BuiltinIntOp::RotateLeft | BuiltinIntOp::RotateRight => {
+                if args.len() != 2 {
+                    return Err(format!("rotate expects 2 args, got {}", args.len()));
+                }
+                let w = ty.bit_width().unwrap_or(64) as i64;
+                let mask = self.emit_const(w - 1);
+                let s = self.alloc_tmp();
+                self.cur_insts
+                    .push(MirInst::new(MirOp::BitAnd, s, args[1], mask, 0));
+                let wc = self.emit_const(w);
+                let diff = self.alloc_tmp();
+                self.cur_insts
+                    .push(MirInst::new(MirOp::Sub, diff, wc, s, 0));
+                let other = self.alloc_tmp();
+                self.cur_insts
+                    .push(MirInst::new(MirOp::BitAnd, other, diff, mask, 0));
+
+                let (l_sh, r_sh) = if op == BuiltinIntOp::RotateLeft {
+                    (s, other)
+                } else {
+                    (other, s)
+                };
+
+                if w < 64 {
+                    let u_mask = self.emit_const((1i64 << w) - 1);
+                    let xu = self.alloc_tmp();
+                    self.cur_insts
+                        .push(MirInst::new(MirOp::BitAnd, xu, args[0], u_mask, 0));
+                    let lo = self.alloc_tmp();
+                    let hi = self.alloc_tmp();
+                    let comb = self.alloc_tmp();
+                    self.cur_insts
+                        .push(MirInst::new(MirOp::Shl, lo, xu, l_sh, 0));
+                    self.cur_insts
+                        .push(MirInst::new(MirOp::Shr, hi, xu, r_sh, 0));
+                    self.cur_insts
+                        .push(MirInst::new(MirOp::BitOr, comb, lo, hi, 0));
+                    self.emit_normalize(dst, comb, ty);
+                } else {
+                    let lo = self.alloc_tmp();
+                    let hi = self.alloc_tmp();
+                    self.cur_insts
+                        .push(MirInst::new(MirOp::Shl, lo, args[0], l_sh, 0));
+                    self.emit_lshr64(hi, args[0], r_sh);
+                    self.cur_insts
+                        .push(MirInst::new(MirOp::BitOr, dst, lo, hi, 0));
+                }
+                Ok(())
+            }
+            BuiltinIntOp::Min | BuiltinIntOp::Max => {
+                if args.len() != 2 {
+                    return Err(format!("min/max expects 2 args, got {}", args.len()));
+                }
+                let lt = if ty == ScalarTy::U64 {
+                    self.emit_ult64(args[0], args[1])
+                } else {
+                    let c = self.alloc_tmp();
+                    self.cur_insts
+                        .push(MirInst::new(MirOp::CmpLt, c, args[0], args[1], 0));
+                    c
+                };
+                if op == BuiltinIntOp::Min {
+                    self.emit_select(dst, lt, args[0], args[1]);
+                } else {
+                    self.emit_select(dst, lt, args[1], args[0]);
+                }
+                Ok(())
+            }
+            BuiltinIntOp::SaturatingAdd => {
+                if args.len() != 2 {
+                    return Err(format!("saturating_add expects 2 args, got {}", args.len()));
+                }
+                match ty {
+                    ScalarTy::U8 | ScalarTy::U16 | ScalarTy::U32 => {
+                        let max_v = match ty {
+                            ScalarTy::U8 => u8::MAX as i64,
+                            ScalarTy::U16 => u16::MAX as i64,
+                            _ => u32::MAX as i64,
+                        };
+                        let sum = self.alloc_tmp();
+                        self.cur_insts
+                            .push(MirInst::new(MirOp::Add, sum, args[0], args[1], 0));
+                        let max_r = self.emit_const(max_v);
+                        let over = self.alloc_tmp();
+                        self.cur_insts
+                            .push(MirInst::new(MirOp::CmpGt, over, sum, max_r, 0));
+                        self.emit_select(dst, over, max_r, sum);
+                    }
+                    ScalarTy::U64 => {
+                        let sum = self.alloc_tmp();
+                        self.cur_insts
+                            .push(MirInst::new(MirOp::Add, sum, args[0], args[1], 0));
+                        let ovf = self.emit_ult64(sum, args[0]);
+                        let max_r = self.emit_const(-1);
+                        self.emit_select(dst, ovf, max_r, sum);
+                    }
+                    ScalarTy::I8 | ScalarTy::I16 | ScalarTy::I32 => {
+                        let (min_v, max_v) = match ty {
+                            ScalarTy::I8 => (i8::MIN as i64, i8::MAX as i64),
+                            ScalarTy::I16 => (i16::MIN as i64, i16::MAX as i64),
+                            _ => (i32::MIN as i64, i32::MAX as i64),
+                        };
+                        let sum = self.alloc_tmp();
+                        self.cur_insts
+                            .push(MirInst::new(MirOp::Add, sum, args[0], args[1], 0));
+                        let min_r = self.emit_const(min_v);
+                        let max_r = self.emit_const(max_v);
+                        let under = self.alloc_tmp();
+                        self.cur_insts
+                            .push(MirInst::new(MirOp::CmpLt, under, sum, min_r, 0));
+                        let clamped_lo = self.alloc_tmp();
+                        self.emit_select(clamped_lo, under, min_r, sum);
+                        let over = self.alloc_tmp();
+                        self.cur_insts
+                            .push(MirInst::new(MirOp::CmpGt, over, clamped_lo, max_r, 0));
+                        self.emit_select(dst, over, max_r, clamped_lo);
+                    }
+                    ScalarTy::I64 => {
+                        let sum = self.alloc_tmp();
+                        self.cur_insts
+                            .push(MirInst::new(MirOp::Add, sum, args[0], args[1], 0));
+                        let x1 = self.alloc_tmp();
+                        let x2 = self.alloc_tmp();
+                        let ovf_bits = self.alloc_tmp();
+                        self.cur_insts
+                            .push(MirInst::new(MirOp::BitXor, x1, args[0], sum, 0));
+                        self.cur_insts
+                            .push(MirInst::new(MirOp::BitXor, x2, args[1], sum, 0));
+                        self.cur_insts
+                            .push(MirInst::new(MirOp::BitAnd, ovf_bits, x1, x2, 0));
+                        let zero = self.emit_const(0);
+                        let ovf = self.alloc_tmp();
+                        self.cur_insts
+                            .push(MirInst::new(MirOp::CmpLt, ovf, ovf_bits, zero, 0));
+                        let a_neg = self.alloc_tmp();
+                        self.cur_insts
+                            .push(MirInst::new(MirOp::CmpLt, a_neg, args[0], zero, 0));
+                        let min_r = self.emit_const(i64::MIN);
+                        let max_r = self.emit_const(i64::MAX);
+                        let sat = self.alloc_tmp();
+                        self.emit_select(sat, a_neg, min_r, max_r);
+                        self.emit_select(dst, ovf, sat, sum);
+                    }
+                    _ => return Err("unsupported type for saturating_add".into()),
+                }
+                Ok(())
+            }
+            BuiltinIntOp::SaturatingSub => {
+                if args.len() != 2 {
+                    return Err(format!("saturating_sub expects 2 args, got {}", args.len()));
+                }
+                match ty {
+                    ScalarTy::U8 | ScalarTy::U16 | ScalarTy::U32 => {
+                        let diff = self.alloc_tmp();
+                        self.cur_insts
+                            .push(MirInst::new(MirOp::Sub, diff, args[0], args[1], 0));
+                        let zero = self.emit_const(0);
+                        let under = self.alloc_tmp();
+                        self.cur_insts
+                            .push(MirInst::new(MirOp::CmpLt, under, diff, zero, 0));
+                        self.emit_select(dst, under, zero, diff);
+                    }
+                    ScalarTy::U64 => {
+                        let diff = self.alloc_tmp();
+                        self.cur_insts
+                            .push(MirInst::new(MirOp::Sub, diff, args[0], args[1], 0));
+                        let under = self.emit_ult64(args[0], args[1]);
+                        let zero = self.emit_const(0);
+                        self.emit_select(dst, under, zero, diff);
+                    }
+                    ScalarTy::I8 | ScalarTy::I16 | ScalarTy::I32 => {
+                        let (min_v, max_v) = match ty {
+                            ScalarTy::I8 => (i8::MIN as i64, i8::MAX as i64),
+                            ScalarTy::I16 => (i16::MIN as i64, i16::MAX as i64),
+                            _ => (i32::MIN as i64, i32::MAX as i64),
+                        };
+                        let diff = self.alloc_tmp();
+                        self.cur_insts
+                            .push(MirInst::new(MirOp::Sub, diff, args[0], args[1], 0));
+                        let min_r = self.emit_const(min_v);
+                        let max_r = self.emit_const(max_v);
+                        let under = self.alloc_tmp();
+                        self.cur_insts
+                            .push(MirInst::new(MirOp::CmpLt, under, diff, min_r, 0));
+                        let clamped_lo = self.alloc_tmp();
+                        self.emit_select(clamped_lo, under, min_r, diff);
+                        let over = self.alloc_tmp();
+                        self.cur_insts
+                            .push(MirInst::new(MirOp::CmpGt, over, clamped_lo, max_r, 0));
+                        self.emit_select(dst, over, max_r, clamped_lo);
+                    }
+                    ScalarTy::I64 => {
+                        let diff = self.alloc_tmp();
+                        self.cur_insts
+                            .push(MirInst::new(MirOp::Sub, diff, args[0], args[1], 0));
+                        let x1 = self.alloc_tmp();
+                        let x2 = self.alloc_tmp();
+                        let ovf_bits = self.alloc_tmp();
+                        self.cur_insts
+                            .push(MirInst::new(MirOp::BitXor, x1, args[0], args[1], 0));
+                        self.cur_insts
+                            .push(MirInst::new(MirOp::BitXor, x2, args[0], diff, 0));
+                        self.cur_insts
+                            .push(MirInst::new(MirOp::BitAnd, ovf_bits, x1, x2, 0));
+                        let zero = self.emit_const(0);
+                        let ovf = self.alloc_tmp();
+                        self.cur_insts
+                            .push(MirInst::new(MirOp::CmpLt, ovf, ovf_bits, zero, 0));
+                        let a_neg = self.alloc_tmp();
+                        self.cur_insts
+                            .push(MirInst::new(MirOp::CmpLt, a_neg, args[0], zero, 0));
+                        let min_r = self.emit_const(i64::MIN);
+                        let max_r = self.emit_const(i64::MAX);
+                        let sat = self.alloc_tmp();
+                        self.emit_select(sat, a_neg, min_r, max_r);
+                        self.emit_select(dst, ovf, sat, diff);
+                    }
+                    _ => return Err("unsupported type for saturating_sub".into()),
+                }
+                Ok(())
+            }
         }
     }
 
@@ -736,6 +1389,7 @@ impl FnLowerer {
             || s.starts_with("PlaceMention(")
             || s.starts_with("Retag(")
             || s.starts_with("Coverage(")
+            || s == "ConstEvalCounter"
             || s == "nop"
         {
             return Ok(());
@@ -904,14 +1558,23 @@ impl FnLowerer {
                         .into_iter()
                         .map(|a| self.lower_operand(a))
                         .collect::<Result<Vec<_>, _>>()?;
-                    for (idx, reg) in arg_regs.into_iter().enumerate() {
+
+                    // Lower recognized Rust integer/Ord methods inline to flat MirOp sequences.
+                    if let Some((builtin_op, builtin_ty)) = parse_builtin_int_callee(
+                        callee,
+                        self.local_types.get(&dst_local).copied(),
+                    ) {
+                        self.emit_builtin_int_op(dst_reg, builtin_op, builtin_ty, &arg_regs)?;
+                    } else {
+                        for (idx, reg) in arg_regs.into_iter().enumerate() {
+                            self.cur_insts
+                                .push(MirInst::new(MirOp::Arg, 0, reg, 0, idx as i64));
+                        }
+                        let call_inst_idx = self.cur_insts.len();
                         self.cur_insts
-                            .push(MirInst::new(MirOp::Arg, 0, reg, 0, idx as i64));
+                            .push(MirInst::new(MirOp::Call, dst_reg, 0, 0, 0));
+                        self.cur_calls.push((call_inst_idx, callee.to_string()));
                     }
-                    let call_inst_idx = self.cur_insts.len();
-                    self.cur_insts
-                        .push(MirInst::new(MirOp::Call, dst_reg, 0, 0, 0));
-                    self.cur_calls.push((call_inst_idx, callee.to_string()));
 
                     if let Some(bb) = Self::extract_named_bb(cont_part, "return:") {
                         self.cur_insts
@@ -940,7 +1603,7 @@ impl FnLowerer {
             };
 
             if let Some(kind) = kind_part {
-                if kind != "IntToInt" {
+                if kind != "IntToInt" && kind != "Transmute" {
                     return Err(format!("unsupported MIR cast kind '({kind})' in '{s}'"));
                 }
             }
@@ -957,63 +1620,7 @@ impl FnLowerer {
             }
 
             let src_reg = self.lower_operand(inner_op)?;
-            match target_ty {
-                ScalarTy::U8 => {
-                    let mask = self.alloc_tmp();
-                    self.cur_insts
-                        .push(MirInst::new(MirOp::ConstI64, mask, 0, 0, 0xFF));
-                    self.cur_insts
-                        .push(MirInst::new(MirOp::BitAnd, dst_reg, src_reg, mask, 0));
-                }
-                ScalarTy::U16 => {
-                    let mask = self.alloc_tmp();
-                    self.cur_insts
-                        .push(MirInst::new(MirOp::ConstI64, mask, 0, 0, 0xFFFF));
-                    self.cur_insts
-                        .push(MirInst::new(MirOp::BitAnd, dst_reg, src_reg, mask, 0));
-                }
-                ScalarTy::U32 => {
-                    let mask = self.alloc_tmp();
-                    self.cur_insts
-                        .push(MirInst::new(MirOp::ConstI64, mask, 0, 0, 0xFFFF_FFFF));
-                    self.cur_insts
-                        .push(MirInst::new(MirOp::BitAnd, dst_reg, src_reg, mask, 0));
-                }
-                ScalarTy::I8 => {
-                    let sh = self.alloc_tmp();
-                    let tmp = self.alloc_tmp();
-                    self.cur_insts
-                        .push(MirInst::new(MirOp::ConstI64, sh, 0, 0, 56));
-                    self.cur_insts
-                        .push(MirInst::new(MirOp::Shl, tmp, src_reg, sh, 0));
-                    self.cur_insts
-                        .push(MirInst::new(MirOp::Shr, dst_reg, tmp, sh, 0));
-                }
-                ScalarTy::I16 => {
-                    let sh = self.alloc_tmp();
-                    let tmp = self.alloc_tmp();
-                    self.cur_insts
-                        .push(MirInst::new(MirOp::ConstI64, sh, 0, 0, 48));
-                    self.cur_insts
-                        .push(MirInst::new(MirOp::Shl, tmp, src_reg, sh, 0));
-                    self.cur_insts
-                        .push(MirInst::new(MirOp::Shr, dst_reg, tmp, sh, 0));
-                }
-                ScalarTy::I32 => {
-                    let sh = self.alloc_tmp();
-                    let tmp = self.alloc_tmp();
-                    self.cur_insts
-                        .push(MirInst::new(MirOp::ConstI64, sh, 0, 0, 32));
-                    self.cur_insts
-                        .push(MirInst::new(MirOp::Shl, tmp, src_reg, sh, 0));
-                    self.cur_insts
-                        .push(MirInst::new(MirOp::Shr, dst_reg, tmp, sh, 0));
-                }
-                ScalarTy::I64 | ScalarTy::U64 | ScalarTy::Bool | ScalarTy::Unit => {
-                    self.cur_insts
-                        .push(MirInst::new(MirOp::Copy, dst_reg, src_reg, 0, 0));
-                }
-            }
+            self.emit_normalize(dst_reg, src_reg, target_ty);
             return Ok(());
         }
 
@@ -1033,6 +1640,20 @@ impl FnLowerer {
                 let args = split_top_level_commas(args_inner);
 
                 match op_name {
+                    "discriminant" if args.len() == 1 => {
+                        let src_loc = extract_place_local(args[0]).ok_or_else(|| {
+                            format!("unsupported discriminant place '{}'", args[0])
+                        })?;
+                        self.enum_discriminant_locals.insert(src_loc);
+                        let src_reg = self.reg_for_local(src_loc);
+                        let dst_ty = self
+                            .local_types
+                            .get(&dst_local)
+                            .copied()
+                            .unwrap_or(ScalarTy::I64);
+                        self.emit_normalize(dst_reg, src_reg, dst_ty);
+                        return Ok(());
+                    }
                     "Neg" if args.len() == 1 => {
                         let a = self.lower_operand(args[0])?;
                         self.cur_insts
@@ -1114,8 +1735,61 @@ impl FnLowerer {
                             }
                             let a = self.lower_operand(args[0])?;
                             let b = self.lower_operand(args[1])?;
-                            self.cur_insts
-                                .push(MirInst::new(mir_op, dst_reg, a, b, 0));
+                            let lhs_ty = extract_place_local(args[0])
+                                .and_then(|l| self.local_types.get(&l).copied());
+                            let rhs_ty = extract_place_local(args[1])
+                                .and_then(|l| self.local_types.get(&l).copied());
+                            let op_ty = self
+                                .local_types
+                                .get(&dst_local)
+                                .copied()
+                                .or(lhs_ty)
+                                .or(rhs_ty);
+
+                            if mir_op == MirOp::Shr
+                                && op_ty.map(|t| t.is_unsigned_int()).unwrap_or(false)
+                            {
+                                let const_shift = if args[1].trim().starts_with("const ") {
+                                    parse_mir_const(args[1]).ok()
+                                } else {
+                                    None
+                                };
+                                self.emit_lshr(dst_reg, a, b, op_ty.unwrap(), const_shift);
+                            } else if mir_op == MirOp::Shl
+                                && matches!(
+                                    op_ty,
+                                    Some(
+                                        ScalarTy::U8
+                                            | ScalarTy::U16
+                                            | ScalarTy::U32
+                                            | ScalarTy::I8
+                                            | ScalarTy::I16
+                                            | ScalarTy::I32
+                                    )
+                                )
+                            {
+                                let tmp = self.alloc_tmp();
+                                self.cur_insts
+                                    .push(MirInst::new(MirOp::Shl, tmp, a, b, 0));
+                                self.emit_normalize(dst_reg, tmp, op_ty.unwrap());
+                            } else if matches!(
+                                mir_op,
+                                MirOp::CmpLt | MirOp::CmpLe | MirOp::CmpGt | MirOp::CmpGe
+                            ) && (lhs_ty == Some(ScalarTy::U64) || rhs_ty == Some(ScalarTy::U64))
+                            {
+                                let sign = self.emit_const(i64::MIN);
+                                let ax = self.alloc_tmp();
+                                let bx = self.alloc_tmp();
+                                self.cur_insts
+                                    .push(MirInst::new(MirOp::BitXor, ax, a, sign, 0));
+                                self.cur_insts
+                                    .push(MirInst::new(MirOp::BitXor, bx, b, sign, 0));
+                                self.cur_insts
+                                    .push(MirInst::new(mir_op, dst_reg, ax, bx, 0));
+                            } else {
+                                self.cur_insts
+                                    .push(MirInst::new(mir_op, dst_reg, a, b, 0));
+                            }
                             return Ok(());
                         }
                     }
@@ -1323,17 +1997,24 @@ fn lower_function(raw: &ParsedFnRaw) -> Result<LoweredFn, String> {
         }
     }
 
+    // Ensure every `EnumTag` parameter was genuinely used as a scalar enum discriminant.
+    for &(loc, ty) in &raw.params {
+        if ty == ScalarTy::EnumTag && !lowerer.enum_discriminant_locals.contains(&loc) {
+            return Err(format!(
+                "non-scalar param _{loc} in '{}' not verified via discriminant()",
+                raw.name
+            ));
+        }
+    }
+
     lowerer.finish(raw)
 }
 
-/// Parse real `rustc --emit=mir` text into a `gpurustc_ir::MirModule`.
-///
-/// Unsupported functions (such as `core::panicking::...`, trait/reference methods,
-/// closures, or functions exceeding codegen limits) are cleanly skipped rather
-/// than failing the entire `.mir` file. Returns `Err` only if zero functions
-/// could be imported.
-pub fn parse_rustc_mir(text: &str) -> Result<MirModule, String> {
-    let raw_fns = extract_functions(text);
+/// Parse real `rustc --emit=mir` text into a `gpurustc_ir::MirModule` along with a
+/// `MirImportReport` summarizing total, imported, and skipped functions.
+#[allow(dead_code)]
+pub fn parse_rustc_mir_with_report(text: &str) -> Result<(MirModule, MirImportReport), String> {
+    let (raw_fns, total_fns) = extract_functions(text);
     if raw_fns.is_empty() {
         return Err("no supported scalar `fn` definitions found in MIR text".into());
     }
@@ -1404,7 +2085,23 @@ pub fn parse_rustc_mir(text: &str) -> Result<MirModule, String> {
         });
     }
 
-    Ok(module)
+    let imported_fns = module.funcs.len();
+    let report = MirImportReport {
+        total_fns,
+        imported_fns,
+        skipped_fns: total_fns.saturating_sub(imported_fns),
+    };
+    Ok((module, report))
+}
+
+/// Parse real `rustc --emit=mir` text into a `gpurustc_ir::MirModule`.
+///
+/// Unsupported functions (such as `core::panicking::...`, trait/reference methods,
+/// closures, or functions exceeding codegen limits) are cleanly skipped rather
+/// than failing the entire `.mir` file. Returns `Err` only if zero functions
+/// could be imported.
+pub fn parse_rustc_mir(text: &str) -> Result<MirModule, String> {
+    parse_rustc_mir_with_report(text).map(|(module, _)| module)
 }
 
 #[cfg(test)]
@@ -1805,6 +2502,420 @@ fn mask_and_invert(_1: i64) -> i64 {
             assert_eq!(
                 gpurustc_codegen::jit_exec_i64(&res, "is_space", &[b'z' as i64]).unwrap(),
                 0
+            );
+        }
+    }
+
+    #[test]
+    fn lowers_and_executes_wrapping_and_saturating_rustc_mir() {
+        let mir = r#"
+fn test_wrapping(_1: i64, _2: i64) -> i64 {
+    let mut _0: i64;
+    let _3: i64;
+    let _4: i64;
+    let _5: i64;
+
+    bb0: {
+        _3 = core::num::<impl i64>::wrapping_add(copy _1, copy _2) -> [return: bb1, unwind continue];
+    }
+    bb1: {
+        _4 = core::num::<impl i64>::wrapping_sub(copy _3, copy _2) -> [return: bb2, unwind continue];
+    }
+    bb2: {
+        _5 = core::num::<impl i64>::wrapping_mul(copy _4, const 3_i64) -> [return: bb3, unwind continue];
+    }
+    bb3: {
+        _0 = core::num::<impl i64>::wrapping_neg(copy _5) -> [return: bb4, unwind continue];
+    }
+    bb4: {
+        return;
+    }
+}
+
+fn test_saturating(_1: i64, _2: i64, _3: u32, _4: u32) -> i64 {
+    let mut _0: i64;
+    let _5: i64;
+    let _6: i64;
+    let _7: u32;
+    let _8: u32;
+    let mut _9: i64;
+
+    bb0: {
+        _5 = core::num::<impl i64>::saturating_add(copy _1, copy _2) -> [return: bb1, unwind continue];
+    }
+    bb1: {
+        _6 = core::num::<impl i64>::saturating_sub(copy _5, copy _2) -> [return: bb2, unwind continue];
+    }
+    bb2: {
+        _7 = core::num::<impl u32>::saturating_add(copy _3, copy _4) -> [return: bb3, unwind continue];
+    }
+    bb3: {
+        _8 = core::num::<impl u32>::saturating_sub(copy _7, const 10_u32) -> [return: bb4, unwind continue];
+    }
+    bb4: {
+        _9 = copy _8 as i64 (IntToInt);
+        _0 = core::num::<impl i64>::wrapping_add(copy _6, move _9) -> [return: bb5, unwind continue];
+    }
+    bb5: {
+        return;
+    }
+}
+"#;
+        let (module, report) =
+            parse_rustc_mir_with_report(mir).expect("parse wrapping/saturating MIR");
+        assert_eq!(
+            report,
+            MirImportReport {
+                total_fns: 2,
+                imported_fns: 2,
+                skipped_fns: 0,
+            }
+        );
+        let res = codegen_module_cpu(&module, TargetAbi::host_default())
+            .expect("codegen wrapping/saturating MIR");
+        assert!(res.metas.iter().all(|m| m.status == 0));
+
+        #[cfg(windows)]
+        {
+            // (i64::MAX.wrapping_add(5).wrapping_sub(5).wrapping_mul(3)).wrapping_neg()
+            let expected = i64::MAX
+                .wrapping_add(5)
+                .wrapping_sub(5)
+                .wrapping_mul(3)
+                .wrapping_neg();
+            assert_eq!(
+                gpurustc_codegen::jit_exec_i64(&res, "test_wrapping", &[i64::MAX, 5]).unwrap(),
+                expected
+            );
+            assert_eq!(
+                gpurustc_codegen::jit_exec_i64(&res, "test_wrapping", &[-17, 42]).unwrap(),
+                51
+            );
+
+            // saturating: i64::MAX + 100 -> i64::MAX; i64::MAX - 100 -> i64::MAX - 100;
+            // u32::MAX + 50 -> u32::MAX; u32::MAX - 10 -> u32::MAX - 10
+            let s_expected = (i64::MAX - 100).wrapping_add((u32::MAX - 10) as i64);
+            assert_eq!(
+                gpurustc_codegen::jit_exec_i64(
+                    &res,
+                    "test_saturating",
+                    &[i64::MAX, 100, u32::MAX as i64, 50]
+                )
+                .unwrap(),
+                s_expected
+            );
+            // u32 underflow clamps to 0: (3 + 4).saturating_sub(10) == 0
+            assert_eq!(
+                gpurustc_codegen::jit_exec_i64(&res, "test_saturating", &[10, 5, 3, 4]).unwrap(),
+                10
+            );
+        }
+    }
+
+    #[test]
+    fn lowers_and_executes_rotate_left_and_rotate_right_rustc_mir() {
+        let mir = r#"
+fn test_rotate_u32(_1: u32, _2: u32) -> u32 {
+    let mut _0: u32;
+    let mut _3: u32;
+
+    bb0: {
+        _3 = core::num::<impl u32>::rotate_left(copy _1, copy _2) -> [return: bb1, unwind continue];
+    }
+    bb1: {
+        _0 = core::num::<impl u32>::rotate_right(move _3, const 5_u32) -> [return: bb2, unwind continue];
+    }
+    bb2: {
+        return;
+    }
+}
+
+fn test_rotate_u64(_1: u64, _2: u32) -> u64 {
+    let mut _0: u64;
+    let mut _3: u64;
+
+    bb0: {
+        _3 = core::num::<impl u64>::rotate_left(copy _1, copy _2) -> [return: bb1, unwind continue];
+    }
+    bb1: {
+        _0 = core::num::<impl u64>::rotate_right(move _3, const 7_u32) -> [return: bb2, unwind continue];
+    }
+    bb2: {
+        return;
+    }
+}
+"#;
+        let module = parse_rustc_mir(mir).expect("parse rotate MIR");
+        assert_eq!(module.func_names, vec!["test_rotate_u32", "test_rotate_u64"]);
+        let res = codegen_module_cpu(&module, TargetAbi::host_default())
+            .expect("codegen rotate MIR");
+        assert!(res.metas.iter().all(|m| m.status == 0));
+
+        #[cfg(windows)]
+        {
+            for &(x, n) in &[
+                (0x1234_5678u32, 0u32),
+                (0x1234_5678u32, 5u32),
+                (0xDEAD_BEEFu32, 13u32),
+                (0x8000_0001u32, 33u32),
+            ] {
+                let expected = x.rotate_left(n).rotate_right(5) as i64;
+                let got = gpurustc_codegen::jit_exec_i64(
+                    &res,
+                    "test_rotate_u32",
+                    &[x as i64, n as i64],
+                )
+                .unwrap();
+                assert_eq!(got, expected, "u32 rotate failed for x={x:#x}, n={n}");
+            }
+
+            for &(x, n) in &[
+                (0x0123_4567_89AB_CDEFu64, 0u32),
+                (0x0123_4567_89AB_CDEFu64, 7u32),
+                (0x8000_0000_0000_0001u64, 1u32),
+                (0xFEDC_BA98_7654_3210u64, 41u32),
+            ] {
+                let expected = x.rotate_left(n).rotate_right(7) as i64;
+                let got = gpurustc_codegen::jit_exec_i64(
+                    &res,
+                    "test_rotate_u64",
+                    &[x as i64, n as i64],
+                )
+                .unwrap();
+                assert_eq!(got, expected, "u64 rotate failed for x={x:#x}, n={n}");
+            }
+        }
+    }
+
+    #[test]
+    fn lowers_and_executes_min_max_discriminant_lshr_bool_casts() {
+        let mir = r#"
+fn test_minmax(_1: i64, _2: i64, _3: u32, _4: u32) -> i64 {
+    let mut _0: i64;
+    let _5: i64;
+    let mut _6: i64;
+    let mut _7: u32;
+
+    bb0: {
+        _5 = <i64 as Ord>::min(copy _1, copy _2) -> [return: bb1, unwind continue];
+    }
+    bb1: {
+        _7 = <u32 as Ord>::max(copy _3, copy _4) -> [return: bb2, unwind continue];
+    }
+    bb2: {
+        _6 = move _7 as i64 (IntToInt);
+        _0 = std::cmp::max::<i64>(copy _5, move _6) -> [return: bb3, unwind continue];
+    }
+    bb3: {
+        return;
+    }
+}
+
+fn test_enum_disc(_1: Color) -> i64 {
+    let mut _0: i64;
+    let mut _2: u8;
+
+    bb0: {
+        _2 = discriminant(_1);
+        switchInt(move _2) -> [0: bb4, 1: bb3, 2: bb2, otherwise: bb1];
+    }
+    bb1: {
+        unreachable;
+    }
+    bb2: {
+        _0 = const 30_i64;
+        goto -> bb5;
+    }
+    bb3: {
+        _0 = const 20_i64;
+        goto -> bb5;
+    }
+    bb4: {
+        _0 = const 10_i64;
+        goto -> bb5;
+    }
+    bb5: {
+        return;
+    }
+}
+
+fn test_lshr_bool_casts(_1: u32, _2: u64, _3: bool, _4: bool) -> i64 {
+    let mut _0: i64;
+    let _5: u32;
+    let _6: u64;
+    let _7: bool;
+    let _8: bool;
+    let _9: bool;
+    let _10: bool;
+    let _11: i64;
+    let _12: i64;
+    let _13: i64;
+    let _14: i64;
+
+    bb0: {
+        _5 = Shr(copy _1, const 4_i32);
+        _6 = Shr(copy _2, const 8_i32);
+        _7 = BitAnd(copy _3, copy _4);
+        _8 = BitXor(copy _3, copy _4);
+        _9 = BitOr(move _7, move _8);
+        _10 = copy _5 as bool (Transmute);
+        _11 = copy _9 as i64 (IntToInt);
+        _12 = copy _10 as i64 (IntToInt);
+        _13 = Add(copy _5, copy _6);
+        _14 = Add(move _13, move _11);
+        _0 = Add(move _14, move _12);
+        return;
+    }
+}
+"#;
+        let (module, report) =
+            parse_rustc_mir_with_report(mir).expect("parse min/max/disc/lshr MIR");
+        assert_eq!(report.total_fns, 3);
+        assert_eq!(report.imported_fns, 3);
+        assert_eq!(report.skipped_fns, 0);
+
+        let res = codegen_module_cpu(&module, TargetAbi::host_default())
+            .expect("codegen min/max/disc/lshr MIR");
+        assert!(res.metas.iter().all(|m| m.status == 0));
+
+        #[cfg(windows)]
+        {
+            // min(-10, 50) = -10; max(100u32, 25u32) = 100; max(-10, 100) = 100
+            assert_eq!(
+                gpurustc_codegen::jit_exec_i64(&res, "test_minmax", &[-10, 50, 100, 25]).unwrap(),
+                100
+            );
+            // min(500, 300) = 300; max(10u32, 20u32) = 20; max(300, 20) = 300
+            assert_eq!(
+                gpurustc_codegen::jit_exec_i64(&res, "test_minmax", &[500, 300, 10, 20]).unwrap(),
+                300
+            );
+
+            // C-like enum discriminant dispatch
+            assert_eq!(
+                gpurustc_codegen::jit_exec_i64(&res, "test_enum_disc", &[0]).unwrap(),
+                10
+            );
+            assert_eq!(
+                gpurustc_codegen::jit_exec_i64(&res, "test_enum_disc", &[1]).unwrap(),
+                20
+            );
+            assert_eq!(
+                gpurustc_codegen::jit_exec_i64(&res, "test_enum_disc", &[2]).unwrap(),
+                30
+            );
+
+            // Logical Shr on u32 (0x8000_0000 >> 4 == 0x0800_0000, NOT sign-extended!)
+            // Logical Shr on u64 (0x8000_0000_0000_0000 >> 8 == 0x0080_0000_0000_0000, NOT negative!)
+            // bool: (1 & 0) | (1 ^ 0) = 1; (0x0800_0000 as bool) = 1
+            let u32_in = 0x8000_0000u32 as i64;
+            let u64_in = 0x8000_0000_0000_0000u64 as i64;
+            let expected = (0x0800_0000i64) + (0x0080_0000_0000_0000i64) + 1 + 1;
+            assert_eq!(
+                gpurustc_codegen::jit_exec_i64(
+                    &res,
+                    "test_lshr_bool_casts",
+                    &[u32_in, u64_in, 1, 0]
+                )
+                .unwrap(),
+                expected
+            );
+        }
+    }
+
+    #[test]
+    fn parses_and_executes_real_tokio_bit_util_mir() {
+        // Real `rustc --emit=mir` excerpt from `tokio/src/util/bit.rs` (including CTFE duplicate)
+        let mir = r#"
+fn mask_for(_1: u32) -> usize {
+    debug n => _1;
+    let mut _0: usize;
+    let _2: usize;
+    let mut _3: u32;
+    let mut _4: (u32, bool);
+    let mut _5: usize;
+    let mut _6: (usize, bool);
+
+    bb0: {
+        _4 = SubWithOverflow(copy _1, const 1_u32);
+        assert(!move (_4.1: bool), "attempt to compute `{} - {}`, which would overflow", copy _1, const 1_u32) -> [success: bb1, unwind continue];
+    }
+    bb1: {
+        _3 = move (_4.0: u32);
+        _2 = core::num::<impl usize>::wrapping_shl(const 1_usize, move _3) -> [return: bb2, unwind continue];
+    }
+    bb2: {
+        _6 = SubWithOverflow(copy _2, const 1_usize);
+        assert(!move (_6.1: bool), "attempt to compute `{} - {}`, which would overflow", copy _2, const 1_usize) -> [success: bb3, unwind continue];
+    }
+    bb3: {
+        _5 = move (_6.0: usize);
+        _0 = BitOr(copy _2, move _5);
+        return;
+    }
+}
+
+// MIR FOR CTFE
+fn mask_for(_1: u32) -> usize {
+    let mut _0: usize;
+    bb0: {
+        ConstEvalCounter;
+        _0 = const 0_usize;
+        return;
+    }
+}
+
+fn unpack(_1: usize, _2: usize, _3: u32) -> usize {
+    debug src => _1;
+    debug mask => _2;
+    debug shift => _3;
+    let mut _0: usize;
+    let mut _4: usize;
+    let mut _5: bool;
+
+    bb0: {
+        _4 = BitAnd(copy _1, copy _2);
+        _5 = Lt(copy _3, const 64_u32);
+        assert(move _5, "attempt to shift right by `{}`, which would overflow", copy _3) -> [success: bb1, unwind continue];
+    }
+    bb1: {
+        _0 = Shr(move _4, copy _3);
+        return;
+    }
+}
+"#;
+        let (module, report) =
+            parse_rustc_mir_with_report(mir).expect("parse real tokio bit.rs MIR");
+        assert_eq!(module.func_names, vec!["mask_for", "unpack"]);
+        assert_eq!(
+            report,
+            MirImportReport {
+                total_fns: 2,
+                imported_fns: 2,
+                skipped_fns: 0,
+            }
+        );
+
+        let res = codegen_module_cpu(&module, TargetAbi::host_default())
+            .expect("codegen tokio bit.rs MIR");
+        assert!(res.metas.iter().all(|m| m.status == 0));
+
+        #[cfg(windows)]
+        {
+            assert_eq!(
+                gpurustc_codegen::jit_exec_i64(&res, "mask_for", &[8]).unwrap(),
+                0xFF
+            );
+            assert_eq!(
+                gpurustc_codegen::jit_exec_i64(&res, "mask_for", &[64]).unwrap(),
+                -1
+            );
+            // Unpack top 8 bits of 0xAB00_0000_0000_0000 (tests logical 64-bit Shr!)
+            let src = 0xAB00_0000_0000_0000u64 as i64;
+            let mask = 0xFF00_0000_0000_0000u64 as i64;
+            assert_eq!(
+                gpurustc_codegen::jit_exec_i64(&res, "unpack", &[src, mask, 56]).unwrap(),
+                0xAB
             );
         }
     }

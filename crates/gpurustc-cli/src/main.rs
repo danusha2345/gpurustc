@@ -1,4 +1,5 @@
 mod mir_import;
+mod wrapper;
 
 use std::path::{Path, PathBuf};
 use std::time::Instant;
@@ -9,15 +10,32 @@ use gpurustc_ir::{CodegenResult, MirModule, TargetAbi, TokenKind};
 use gpurustc_lexer::{dfa_monoid_scan_states, tokens_from_states};
 
 fn find_kernel_binary() -> PathBuf {
-    let candidates = [
-        PathBuf::from("cuda/gpurustc_kernels.fatbin"),
-        PathBuf::from("gpurustc_kernels.fatbin"),
-        PathBuf::from("cuda/gpurustc_kernels.ptx"),
-        PathBuf::from("gpurustc_kernels.ptx"),
+    if let Ok(env_path) = std::env::var("GPURUSTC_KERNEL_PATH") {
+        let p = PathBuf::from(env_path);
+        if p.exists() {
+            return p;
+        }
+    }
+    let rel_candidates = [
+        "cuda/gpurustc_kernels.fatbin",
+        "gpurustc_kernels.fatbin",
+        "cuda/gpurustc_kernels.ptx",
+        "gpurustc_kernels.ptx",
     ];
-    for c in candidates {
-        if c.exists() {
-            return c;
+    for rel in &rel_candidates {
+        let p = PathBuf::from(rel);
+        if p.exists() {
+            return p;
+        }
+    }
+    if let Ok(exe) = std::env::current_exe() {
+        for anc in exe.ancestors().skip(1).take(4) {
+            for rel in &rel_candidates {
+                let p = anc.join(rel);
+                if p.exists() {
+                    return p;
+                }
+            }
         }
     }
     PathBuf::from("cuda/gpurustc_kernels.ptx")
@@ -186,7 +204,7 @@ fn init_gpu_for_backend(backend: &str) -> Result<Option<GpuCompilerContext>, Str
     }
 }
 
-fn codegen_mir_module(
+pub(crate) fn codegen_mir_module(
     module: &MirModule,
     backend: &str,
     abi: TargetAbi,
@@ -248,6 +266,7 @@ fn print_usage() {
     eprintln!("  gpurustc bench [--funcs 10000] [--backend auto|gpu|cpu|verify] [--dump-src <path.rs>] [--no-opt]");
     eprintln!("  gpurustc corpus <dir> [--backend auto|gpu|cpu|verify]");
     eprintln!("  gpurustc mir-compile <file.mir> [--fn <name> --arg <i64> ...] [-o <out.obj>] [--emit coff|elf] [--backend auto|gpu|cpu|verify] [--no-opt]");
+    eprintln!("  gpurustc wrap <rustc> <rustc-args...>   (or set RUSTC_WRAPPER=gpurustc)");
 }
 
 fn main() {
@@ -255,6 +274,19 @@ fn main() {
     if args.len() < 2 {
         print_usage();
         std::process::exit(1);
+    }
+
+    // Auto-detect Cargo RUSTC_WRAPPER invocation: `gpurustc <path-to-rustc> <args...>`
+    if wrapper::is_rustc_binary(&args[1]) {
+        std::process::exit(wrapper::run_wrapper(&args[1], &args[2..]));
+    }
+    if args[1] == "wrap" {
+        if args.len() < 3 {
+            eprintln!("ERROR: missing <rustc> path for `wrap`");
+            print_usage();
+            std::process::exit(1);
+        }
+        std::process::exit(wrapper::run_wrapper(&args[2], &args[3..]));
     }
 
     let mut backend = "auto".to_string();
@@ -508,53 +540,118 @@ fn main() {
                 std::process::exit(1);
             });
 
-            let t_lex = Instant::now();
-            let states = if let Some(ref g) = gpu {
-                g.dfa_lex_gpu(&buf).unwrap_or_else(|e| {
-                    eprintln!("ERROR: GPU DFA lex failed: {e}");
-                    std::process::exit(1);
-                })
-            } else {
-                dfa_monoid_scan_states(&buf)
-            };
-            let lex_ms = t_lex.elapsed().as_secs_f64() * 1000.0;
+            let (total_tokens, fn_count, struct_count, impl_count, lex_ms, tok_ms, label) =
+                if let Some(ref g) = gpu {
+                    if backend == "verify" {
+                        let t_lex = Instant::now();
+                        let (states, gpu_stats) =
+                            g.corpus_lex_and_count_gpu(&buf).unwrap_or_else(|e| {
+                                eprintln!("ERROR: GPU DFA lex+stats failed: {e}");
+                                std::process::exit(1);
+                            });
+                        let lex_ms = t_lex.elapsed().as_secs_f64() * 1000.0;
 
-            let mut verified = false;
-            if backend == "verify" {
-                let cpu_states = dfa_monoid_scan_states(&buf);
-                if states != cpu_states {
-                    let mismatch_pos = states
-                        .iter()
-                        .zip(cpu_states.iter())
-                        .position(|(a, b)| a != b)
-                        .unwrap_or(states.len().min(cpu_states.len()));
-                    eprintln!(
-                        "ERROR: GPU DFA states != CPU oracle at byte {mismatch_pos} (gpu={:?}, cpu={:?})",
-                        states.get(mismatch_pos),
-                        cpu_states.get(mismatch_pos)
-                    );
-                    std::process::exit(1);
-                }
-                verified = true;
-            }
+                        let cpu_states = dfa_monoid_scan_states(&buf);
+                        if states != cpu_states {
+                            let mismatch_pos = states
+                                .iter()
+                                .zip(cpu_states.iter())
+                                .position(|(a, b)| a != b)
+                                .unwrap_or(states.len().min(cpu_states.len()));
+                            eprintln!(
+                                "ERROR: GPU DFA states != CPU oracle at byte {mismatch_pos} (gpu={:?}, cpu={:?})",
+                                states.get(mismatch_pos),
+                                cpu_states.get(mismatch_pos)
+                            );
+                            std::process::exit(1);
+                        }
 
-            let t_tok = Instant::now();
-            let toks = tokens_from_states(&buf, &states);
-            let tok_ms = t_tok.elapsed().as_secs_f64() * 1000.0;
+                        let t_tok = Instant::now();
+                        let toks = tokens_from_states(&buf, &states);
+                        let tok_ms = t_tok.elapsed().as_secs_f64() * 1000.0;
 
-            let mut fn_count = 0usize;
-            let mut struct_count = 0usize;
-            let mut impl_count = 0usize;
-            for tok in &toks {
-                if tok.kind == TokenKind::KwFn as u16 {
-                    fn_count += 1;
-                } else if tok.kind == TokenKind::KwStruct as u16 {
-                    struct_count += 1;
-                } else if tok.kind == TokenKind::KwImpl as u16 {
-                    impl_count += 1;
-                }
-            }
-            let total_tokens = toks.len().saturating_sub(1); // exclude trailing Eof
+                        let mut cpu_fn = 0u64;
+                        let mut cpu_struct = 0u64;
+                        let mut cpu_impl = 0u64;
+                        for tok in &toks {
+                            if tok.kind == TokenKind::KwFn as u16 {
+                                cpu_fn += 1;
+                            } else if tok.kind == TokenKind::KwStruct as u16 {
+                                cpu_struct += 1;
+                            } else if tok.kind == TokenKind::KwImpl as u16 {
+                                cpu_impl += 1;
+                            }
+                        }
+                        let cpu_total = toks.len().saturating_sub(1) as u64;
+                        let cpu_stats = [cpu_total, cpu_fn, cpu_struct, cpu_impl];
+                        if gpu_stats != cpu_stats {
+                            eprintln!(
+                                "ERROR: GPU token stats {:?} != CPU oracle {:?}",
+                                gpu_stats, cpu_stats
+                            );
+                            std::process::exit(1);
+                        }
+
+                        (
+                            gpu_stats[0] as usize,
+                            gpu_stats[1] as usize,
+                            gpu_stats[2] as usize,
+                            gpu_stats[3] as usize,
+                            lex_ms,
+                            tok_ms,
+                            format!("GPU ({}) [VERIFIED byte-for-byte + stats vs CPU]", g.device_name),
+                        )
+                    } else {
+                        // Fast path: 3-pass DFA + k_token_stats_gpu entirely in VRAM
+                        // (zero per-byte states D2H, zero CPU token scan).
+                        let t_gpu = Instant::now();
+                        let stats = g.corpus_stats_only_gpu(&buf).unwrap_or_else(|e| {
+                            eprintln!("ERROR: GPU corpus stats failed: {e}");
+                            std::process::exit(1);
+                        });
+                        let gpu_ms = t_gpu.elapsed().as_secs_f64() * 1000.0;
+                        (
+                            stats[0] as usize,
+                            stats[1] as usize,
+                            stats[2] as usize,
+                            stats[3] as usize,
+                            gpu_ms,
+                            0.0,
+                            format!("GPU ({}) [VRAM stats, zero states D2H]", g.device_name),
+                        )
+                    }
+                } else {
+                    let t_lex = Instant::now();
+                    let states = dfa_monoid_scan_states(&buf);
+                    let lex_ms = t_lex.elapsed().as_secs_f64() * 1000.0;
+
+                    let t_tok = Instant::now();
+                    let toks = tokens_from_states(&buf, &states);
+                    let tok_ms = t_tok.elapsed().as_secs_f64() * 1000.0;
+
+                    let mut fn_count = 0usize;
+                    let mut struct_count = 0usize;
+                    let mut impl_count = 0usize;
+                    for tok in &toks {
+                        if tok.kind == TokenKind::KwFn as u16 {
+                            fn_count += 1;
+                        } else if tok.kind == TokenKind::KwStruct as u16 {
+                            struct_count += 1;
+                        } else if tok.kind == TokenKind::KwImpl as u16 {
+                            impl_count += 1;
+                        }
+                    }
+                    let total_tokens = toks.len().saturating_sub(1);
+                    (
+                        total_tokens,
+                        fn_count,
+                        struct_count,
+                        impl_count,
+                        lex_ms,
+                        tok_ms,
+                        "CPU-oracle".to_string(),
+                    )
+                };
 
             let total_bytes = buf.len();
             let mb = total_bytes as f64 / (1024.0 * 1024.0);
@@ -565,17 +662,6 @@ fn main() {
             let lex_mb_s = mb / lex_s;
             let total_mloc_s = (total_lines as f64 / 1_000_000.0) / total_s;
             let total_mb_s = mb / total_s;
-
-            let label = match gpu {
-                Some(ref g) => {
-                    if verified {
-                        format!("GPU ({}) [VERIFIED byte-for-byte vs CPU]", g.device_name)
-                    } else {
-                        format!("GPU ({})", g.device_name)
-                    }
-                }
-                None => "CPU-oracle".to_string(),
-            };
 
             println!("[gpurustc CORPUS] {label} | dir={}", dir.display());
             println!(

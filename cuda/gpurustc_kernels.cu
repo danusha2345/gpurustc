@@ -330,7 +330,12 @@ struct GpuCodegenMeta {
     uint32_t reserved;
 };
 
-#define MAX_TRACKED_REGS 256
+} // extern "C"
+
+template <bool Small>
+struct VregLocType { using type = int16_t; };
+template <>
+struct VregLocType<true> { using type = uint8_t; };
 
 static __device__ __forceinline__ void emit_u8(uint8_t *buf, uint32_t &pos, uint32_t cap, uint8_t v, uint32_t &err) {
     if (pos < cap) buf[pos++] = v; else err = 2;
@@ -506,18 +511,102 @@ static __device__ __forceinline__ void emit_mov_imm64_reg(uint8_t *buf, uint32_t
     }
 }
 
+template <int MAX_REGS>
+struct GpuRegAlloc {
+    static constexpr bool SMALL_LOC = (MAX_REGS <= 64);
+    using LocT = typename VregLocType<SMALL_LOC>::type;
+
+    // 2-bit saturating use counter per vreg (0, 1, 2, 3+): exact for ==0, >0, ==2 checks.
+    uint32_t reg_uses_bits[MAX_REGS / 16];
+    // Combined phys/spill location:
+    //   SMALL_LOC: 0..15 = phys reg, 16..79 = spill slot (v - 16), 0xFF = unassigned
+    //   LARGE_LOC: 0..15 = phys reg, -1 = unassigned, <= -2 = spill slot (-v - 2)
+    LocT vreg_loc[MAX_REGS];
+    uint8_t saved_regs[8];
+    uint32_t n_saved;
+    int32_t n_spills_tracked;
+    int32_t sub_rsp;
+
+    __device__ __forceinline__ void init() {
+        #pragma unroll
+        for (int i = 0; i < MAX_REGS / 16; ++i) {
+            reg_uses_bits[i] = 0u;
+        }
+        const LocT none = SMALL_LOC ? (LocT)0xFFu : (LocT)-1;
+        for (int r = 0; r < MAX_REGS; ++r) {
+            vreg_loc[r] = none;
+        }
+        n_saved = 0;
+        n_spills_tracked = 0;
+        sub_rsp = 0;
+    }
+
+    __device__ __forceinline__ uint32_t uses(uint16_t r) const {
+        return (reg_uses_bits[r >> 4] >> ((r & 15u) * 2u)) & 3u;
+    }
+
+    __device__ __forceinline__ void inc_use(uint16_t r) {
+        uint32_t word = r >> 4;
+        uint32_t shift = (r & 15u) * 2u;
+        uint32_t v = (reg_uses_bits[word] >> shift) & 3u;
+        if (v < 3u) {
+            reg_uses_bits[word] = (reg_uses_bits[word] & ~(3u << shift)) | ((v + 1u) << shift);
+        }
+    }
+
+    __device__ __forceinline__ bool is_unassigned(int r) const {
+        return SMALL_LOC ? (vreg_loc[r] == (LocT)0xFFu) : (vreg_loc[r] == (LocT)-1);
+    }
+
+    __device__ __forceinline__ void set_phys(int r, uint8_t p) {
+        vreg_loc[r] = (LocT)p;
+    }
+
+    __device__ __forceinline__ void set_spill(int r, int32_t slot) {
+        vreg_loc[r] = SMALL_LOC ? (LocT)(16 + slot) : (LocT)(-2 - slot);
+    }
+
+    __device__ __forceinline__ int8_t phys(uint16_t reg) const {
+        if (reg >= MAX_REGS) return (int8_t)-1;
+        if (SMALL_LOC) {
+            uint8_t v = (uint8_t)vreg_loc[reg];
+            return (v < 16u) ? (int8_t)v : (int8_t)-1;
+        } else {
+            int16_t v = (int16_t)vreg_loc[reg];
+            return (v >= 0) ? (int8_t)v : (int8_t)-1;
+        }
+    }
+
+    __device__ __forceinline__ int32_t spill_disp(uint16_t reg) const {
+        int32_t slot;
+        if (reg < MAX_REGS) {
+            if (SMALL_LOC) {
+                uint8_t v = (uint8_t)vreg_loc[reg];
+                slot = (v >= 16u && v != 0xFFu) ? ((int32_t)v - 16) : -1;
+            } else {
+                int16_t v = (int16_t)vreg_loc[reg];
+                slot = (v <= -2) ? (-(int32_t)v - 2) : -1;
+            }
+        } else {
+            slot = n_spills_tracked + ((int32_t)reg - MAX_REGS);
+        }
+        return -(((int32_t)n_saved + slot + 1) * 8);
+    }
+};
+
+template <int MAX_REGS>
 static __device__ __forceinline__ bool is_foldable_const(
     const GpuMirInst *insts,
     uint32_t inst_offset,
     uint32_t inst_count,
     uint32_t k,
-    const uint16_t *reg_uses
+    const GpuRegAlloc<MAX_REGS> &ra
 ) {
     if (k + 1 >= inst_count) return false;
     GpuMirInst cur = insts[inst_offset + k];
     if (cur.op != 1) return false;
     uint16_t c = cur.dst;
-    if (c >= MAX_TRACKED_REGS || reg_uses[c] != 2) return false;
+    if (c >= MAX_REGS || ra.uses(c) != 2u) return false;
     GpuMirInst nxt = insts[inst_offset + k + 1];
     if (nxt.rhs != c || nxt.lhs == c) return false;
     switch (nxt.op) {
@@ -531,17 +620,18 @@ static __device__ __forceinline__ bool is_foldable_const(
     }
 }
 
+template <int MAX_REGS>
 static __device__ __forceinline__ bool can_elide_spill_store(
     const GpuMirInst *insts,
     uint32_t inst_offset,
     uint32_t inst_count,
     uint32_t k,
     uint16_t dst,
-    const uint16_t *reg_uses
+    const GpuRegAlloc<MAX_REGS> &ra
 ) {
-    if (dst >= MAX_TRACKED_REGS || reg_uses[dst] != 2) return false;
+    if (dst >= MAX_REGS || ra.uses(dst) != 2u) return false;
     uint32_t nk = k + 1;
-    if (nk < inst_count && is_foldable_const(insts, inst_offset, inst_count, nk, reg_uses)) {
+    if (nk < inst_count && is_foldable_const(insts, inst_offset, inst_count, nk, ra)) {
         nk += 1;
     }
     if (nk >= inst_count) return false;
@@ -554,57 +644,39 @@ static __device__ __forceinline__ bool can_elide_spill_store(
     return false;
 }
 
-struct GpuRegAlloc {
-    uint16_t reg_uses[MAX_TRACKED_REGS];
-    int8_t  vreg_phys[MAX_TRACKED_REGS];
-    int16_t vreg_spill[MAX_TRACKED_REGS];
-    uint8_t saved_regs[8];
-    uint32_t n_saved;
-    int32_t n_spills_tracked;
-    int32_t sub_rsp;
-};
-
-static __device__ __forceinline__ int8_t ra_phys(const GpuRegAlloc &ra, uint16_t reg) {
-    return (reg < MAX_TRACKED_REGS) ? ra.vreg_phys[reg] : (int8_t)-1;
-}
-
-static __device__ __forceinline__ int32_t ra_spill_disp(const GpuRegAlloc &ra, uint16_t reg) {
-    int32_t slot = (reg < MAX_TRACKED_REGS)
-        ? (int32_t)ra.vreg_spill[reg]
-        : (ra.n_spills_tracked + ((int32_t)reg - MAX_TRACKED_REGS));
-    return -(((int32_t)ra.n_saved + slot + 1) * 8);
-}
-
-static __device__ __forceinline__ void ra_emit_load(const GpuRegAlloc &ra, uint8_t *buf, uint32_t &pos, uint32_t cap, uint8_t dst_phys, uint16_t vreg, int32_t &rax_vreg, uint32_t &err) {
+template <int MAX_REGS>
+static __device__ __forceinline__ void ra_emit_load(const GpuRegAlloc<MAX_REGS> &ra, uint8_t *buf, uint32_t &pos, uint32_t cap, uint8_t dst_phys, uint16_t vreg, int32_t &rax_vreg, uint32_t &err) {
     if (dst_phys == 0 && rax_vreg == (int32_t)vreg) {
         return;
     }
-    int8_t p = ra_phys(ra, vreg);
+    int8_t p = ra.phys(vreg);
     if (p >= 0) {
         if ((uint8_t)p != dst_phys) {
             emit_mov_rr(buf, pos, cap, dst_phys, (uint8_t)p, err);
         }
     } else {
-        emit_rbp_mem(buf, pos, cap, 0x8B, dst_phys, ra_spill_disp(ra, vreg), err);
+        emit_rbp_mem(buf, pos, cap, 0x8B, dst_phys, ra.spill_disp(vreg), err);
     }
     if (dst_phys == 0) {
         rax_vreg = (int32_t)vreg;
     }
 }
 
-static __device__ __forceinline__ void ra_emit_store(const GpuRegAlloc &ra, uint8_t *buf, uint32_t &pos, uint32_t cap, uint16_t vreg, uint8_t src_phys, uint32_t &err) {
-    int8_t p = ra_phys(ra, vreg);
+template <int MAX_REGS>
+static __device__ __forceinline__ void ra_emit_store(const GpuRegAlloc<MAX_REGS> &ra, uint8_t *buf, uint32_t &pos, uint32_t cap, uint16_t vreg, uint8_t src_phys, uint32_t &err) {
+    int8_t p = ra.phys(vreg);
     if (p >= 0) {
         if ((uint8_t)p != src_phys) {
             emit_mov_rr(buf, pos, cap, (uint8_t)p, src_phys, err);
         }
     } else {
-        emit_rbp_mem(buf, pos, cap, 0x89, src_phys, ra_spill_disp(ra, vreg), err);
+        emit_rbp_mem(buf, pos, cap, 0x89, src_phys, ra.spill_disp(vreg), err);
     }
 }
 
+template <int MAX_REGS>
 static __device__ __forceinline__ void ra_emit_store_rax_or_elide(
-    const GpuRegAlloc &ra,
+    const GpuRegAlloc<MAX_REGS> &ra,
     uint8_t *buf,
     uint32_t &pos,
     uint32_t cap,
@@ -616,24 +688,26 @@ static __device__ __forceinline__ void ra_emit_store_rax_or_elide(
     int32_t &rax_vreg,
     uint32_t &err
 ) {
-    int8_t pd = ra_phys(ra, dst);
+    int8_t pd = ra.phys(dst);
     if (pd >= 0) {
         emit_mov_rr(buf, pos, cap, (uint8_t)pd, 0, err);
-    } else if (!can_elide_spill_store(insts, inst_offset, inst_count, k, dst, ra.reg_uses)) {
-        emit_rbp_mem(buf, pos, cap, 0x89, 0, ra_spill_disp(ra, dst), err);
+    } else if (!can_elide_spill_store(insts, inst_offset, inst_count, k, dst, ra)) {
+        emit_rbp_mem(buf, pos, cap, 0x89, 0, ra.spill_disp(dst), err);
     }
     rax_vreg = (int32_t)dst;
 }
 
-static __device__ __forceinline__ void bump_use(uint16_t *uses, uint32_t *scores, uint16_t r, uint32_t w) {
-    if (r < MAX_TRACKED_REGS) {
-        if (uses[r] < 65535u) uses[r]++;
+template <int MAX_REGS>
+static __device__ __forceinline__ void bump_use(GpuRegAlloc<MAX_REGS> &ra, uint32_t *scores, uint16_t r, uint32_t w) {
+    if (r < MAX_REGS) {
+        ra.inc_use(r);
         uint32_t ns = scores[r] + w;
         scores[r] = (ns < scores[r]) ? 0xFFFFFFFFu : ns;
     }
 }
 
-__global__ void k_mir_to_x86_64(
+template <int MAX_REGS, typename OffsetT>
+static __device__ __forceinline__ void mir_to_x86_64_impl(
     const GpuMirFunc *funcs,
     const GpuMirInst *insts,
     uint32_t num_funcs,
@@ -651,72 +725,84 @@ __global__ void k_mir_to_x86_64(
     uint32_t pos = 0;
     uint32_t err = 0;
 
-    // 1-pass loop-weighted frequency physical register allocation (matches CPU oracle byte-for-byte)
-    GpuRegAlloc ra;
-    uint32_t reg_score[MAX_TRACKED_REGS];
-    for (int r = 0; r < MAX_TRACKED_REGS; ++r) {
-        ra.reg_uses[r] = 0;
-        reg_score[r] = 0;
-        ra.vreg_phys[r] = -1;
-        ra.vreg_spill[r] = -1;
-    }
+    // 1-pass loop-weighted frequency physical register allocation (matches CPU oracle byte-for-byte).
+    // Phase-A (regalloc) and Phase-B (codegen label/fixup) scratch arrays share a single union
+    // to minimize per-thread local memory stack frame.
+    GpuRegAlloc<MAX_REGS> ra;
+    ra.init();
 
-    uint32_t label_idx[64];
-    for (int l = 0; l < 64; ++l) label_idx[l] = 0xFFFFFFFFu;
-    uint32_t loop_start[16];
-    uint32_t loop_end[16];
+    union Scratch {
+        struct {
+            union {
+                OffsetT label_idx[64];
+                uint32_t reg_score[MAX_REGS];
+            } u;
+            OffsetT loop_start[16];
+            OffsetT loop_end[16];
+        } ra;
+        struct {
+            OffsetT label_pos[64];
+            OffsetT fix_patch[128];
+            uint8_t fix_lbl[128];
+        } cg;
+    } sc;
+
+    const OffsetT NO_LBL = (OffsetT)(~0u);
+    for (int l = 0; l < 64; ++l) sc.ra.u.label_idx[l] = NO_LBL;
     uint32_t n_loops = 0;
     for (uint32_t k = 0; k < fn.inst_count; ++k) {
         GpuMirInst in = insts[fn.inst_offset + k];
         if (in.op == 20) {
-            if (in.imm >= 0 && in.imm < 64) label_idx[in.imm] = k;
+            if (in.imm >= 0 && in.imm < 64) sc.ra.u.label_idx[in.imm] = (OffsetT)k;
         } else if (in.op == 21) {
-            if (in.imm >= 0 && in.imm < 64 && label_idx[in.imm] != 0xFFFFFFFFu && label_idx[in.imm] < k && n_loops < 16) {
-                loop_start[n_loops] = label_idx[in.imm];
-                loop_end[n_loops] = k;
+            if (in.imm >= 0 && in.imm < 64 && sc.ra.u.label_idx[in.imm] != NO_LBL && (uint32_t)sc.ra.u.label_idx[in.imm] < k && n_loops < 16) {
+                sc.ra.loop_start[n_loops] = sc.ra.u.label_idx[in.imm];
+                sc.ra.loop_end[n_loops] = (OffsetT)k;
                 n_loops++;
             }
         }
     }
+
+    for (int r = 0; r < MAX_REGS; ++r) sc.ra.u.reg_score[r] = 0u;
 
     bool has_call = false;
     int64_t max_param = -1;
     for (uint32_t k = 0; k < fn.inst_count; ++k) {
         uint32_t w = 1;
         for (uint32_t l = 0; l < n_loops; ++l) {
-            if (k >= loop_start[l] && k <= loop_end[l] && w < 64) {
+            if (k >= (uint32_t)sc.ra.loop_start[l] && k <= (uint32_t)sc.ra.loop_end[l] && w < 64) {
                 w *= 8;
             }
         }
         GpuMirInst in = insts[fn.inst_offset + k];
         switch (in.op) {
         case 0: case 20: case 21: break;
-        case 1: bump_use(ra.reg_uses, reg_score, in.dst, w); break;
+        case 1: bump_use(ra, sc.ra.u.reg_score, in.dst, w); break;
         case 2: case 13:
-            bump_use(ra.reg_uses, reg_score, in.dst, w);
-            bump_use(ra.reg_uses, reg_score, in.lhs, w);
+            bump_use(ra, sc.ra.u.reg_score, in.dst, w);
+            bump_use(ra, sc.ra.u.reg_score, in.lhs, w);
             break;
         case 3: case 4: case 5: case 6: case 7: case 8: case 9: case 10: case 11: case 12:
         case 14: case 15: case 16: case 17: case 18: case 19:
         case 27: case 28:
-            bump_use(ra.reg_uses, reg_score, in.dst, w);
-            bump_use(ra.reg_uses, reg_score, in.lhs, w);
-            bump_use(ra.reg_uses, reg_score, in.rhs, w);
+            bump_use(ra, sc.ra.u.reg_score, in.dst, w);
+            bump_use(ra, sc.ra.u.reg_score, in.lhs, w);
+            bump_use(ra, sc.ra.u.reg_score, in.rhs, w);
             break;
         case 22: case 23:
-            bump_use(ra.reg_uses, reg_score, in.lhs, w);
+            bump_use(ra, sc.ra.u.reg_score, in.lhs, w);
             break;
         case 24:
             if (in.imm > max_param) max_param = in.imm;
-            bump_use(ra.reg_uses, reg_score, in.dst, w);
+            bump_use(ra, sc.ra.u.reg_score, in.dst, w);
             break;
         case 25:
             has_call = true;
-            bump_use(ra.reg_uses, reg_score, in.lhs, w);
+            bump_use(ra, sc.ra.u.reg_score, in.lhs, w);
             break;
         case 26:
             has_call = true;
-            bump_use(ra.reg_uses, reg_score, in.dst, w);
+            bump_use(ra, sc.ra.u.reg_score, in.dst, w);
             break;
         default: break;
         }
@@ -745,31 +831,31 @@ __global__ void k_mir_to_x86_64(
     ra.n_saved = 0;
     for (uint32_t s = 0; s < pool_len; ++s) {
         uint8_t phys = pool[s];
-        int best_r = MAX_TRACKED_REGS;
+        int best_r = MAX_REGS;
         uint32_t best_s = 0;
-        for (int r = 0; r < MAX_TRACKED_REGS; ++r) {
-            if (ra.vreg_phys[r] == -1 && reg_score[r] > best_s) {
-                best_s = reg_score[r];
+        for (int r = 0; r < MAX_REGS; ++r) {
+            if (ra.is_unassigned(r) && sc.ra.u.reg_score[r] > best_s) {
+                best_s = sc.ra.u.reg_score[r];
                 best_r = r;
             }
         }
-        if (best_r == MAX_TRACKED_REGS) break;
-        ra.vreg_phys[best_r] = (int8_t)phys;
+        if (best_r == MAX_REGS) break;
+        ra.set_phys(best_r, phys);
         if (phys == 3 || phys == 6 || phys == 7 || phys >= 12) {
             ra.saved_regs[ra.n_saved++] = phys;
         }
     }
 
     int32_t n_spills_tracked = 0;
-    for (int r = 0; r < MAX_TRACKED_REGS; ++r) {
-        if (ra.vreg_phys[r] == -1 && ra.reg_uses[r] > 0) {
-            ra.vreg_spill[r] = (int16_t)n_spills_tracked;
+    for (int r = 0; r < MAX_REGS; ++r) {
+        if (ra.is_unassigned(r) && ra.uses((uint16_t)r) > 0u) {
+            ra.set_spill(r, n_spills_tracked);
             n_spills_tracked++;
         }
     }
     ra.n_spills_tracked = n_spills_tracked;
 
-    int32_t extra_spills = (fn.reg_count > MAX_TRACKED_REGS) ? ((int32_t)fn.reg_count - MAX_TRACKED_REGS) : 0;
+    int32_t extra_spills = (fn.reg_count > MAX_REGS) ? ((int32_t)fn.reg_count - MAX_REGS) : 0;
     int32_t n_spills = n_spills_tracked + extra_spills;
     int32_t total_needed = ((int32_t)ra.n_saved + n_spills) * 8;
     int32_t total_aligned = (total_needed + 15) & ~15;
@@ -797,9 +883,6 @@ __global__ void k_mir_to_x86_64(
         }
     }
 
-    uint32_t label_pos[64];
-    uint32_t fix_patch[128];
-    uint16_t fix_lbl[128];
     uint32_t n_fix = 0;
     int32_t rax_vreg = -1;
     bool has_folded_imm = false;
@@ -808,7 +891,7 @@ __global__ void k_mir_to_x86_64(
     uint32_t k = 0;
     while (k < fn.inst_count && !err) {
         GpuMirInst in = insts[fn.inst_offset + k];
-        if (!has_folded_imm && is_foldable_const(insts, fn.inst_offset, fn.inst_count, k, ra.reg_uses)) {
+        if (!has_folded_imm && is_foldable_const(insts, fn.inst_offset, fn.inst_count, k, ra)) {
             has_folded_imm = true;
             folded_imm = in.imm;
             k += 1;
@@ -840,12 +923,12 @@ __global__ void k_mir_to_x86_64(
             break;
         }
         case 1: { // ConstI64
-            int8_t pd = ra_phys(ra, in.dst);
+            int8_t pd = ra.phys(in.dst);
             if (pd >= 0) {
                 emit_mov_imm64_reg(buf, pos, stride_bytes, (uint8_t)pd, in.imm, err);
                 if (rax_vreg == (int32_t)in.dst) rax_vreg = -1;
             } else if (in.imm >= -2147483648LL && in.imm <= 2147483647LL) {
-                emit_rbp_mem(buf, pos, stride_bytes, 0xC7, 0, ra_spill_disp(ra, in.dst), err);
+                emit_rbp_mem(buf, pos, stride_bytes, 0xC7, 0, ra.spill_disp(in.dst), err);
                 emit_i32(buf, pos, stride_bytes, (int32_t)in.imm, err);
                 if (rax_vreg == (int32_t)in.dst) rax_vreg = -1;
             } else {
@@ -856,18 +939,18 @@ __global__ void k_mir_to_x86_64(
         }
         case 2: { // Copy
             if (in.dst != in.lhs) {
-                int8_t pd = ra_phys(ra, in.dst);
-                int8_t pl = ra_phys(ra, in.lhs);
+                int8_t pd = ra.phys(in.dst);
+                int8_t pl = ra.phys(in.lhs);
                 if (rax_vreg == (int32_t)in.lhs) {
                     ra_emit_store_rax_or_elide(ra, buf, pos, stride_bytes, insts, fn.inst_offset, fn.inst_count, k, in.dst, rax_vreg, err);
                 } else if (pd >= 0 && pl >= 0) {
                     emit_mov_rr(buf, pos, stride_bytes, (uint8_t)pd, (uint8_t)pl, err);
                     if (rax_vreg == (int32_t)in.dst) rax_vreg = -1;
                 } else if (pd >= 0) {
-                    emit_rbp_mem(buf, pos, stride_bytes, 0x8B, (uint8_t)pd, ra_spill_disp(ra, in.lhs), err);
+                    emit_rbp_mem(buf, pos, stride_bytes, 0x8B, (uint8_t)pd, ra.spill_disp(in.lhs), err);
                     if (rax_vreg == (int32_t)in.dst) rax_vreg = -1;
                 } else if (pl >= 0) {
-                    emit_rbp_mem(buf, pos, stride_bytes, 0x89, (uint8_t)pl, ra_spill_disp(ra, in.dst), err);
+                    emit_rbp_mem(buf, pos, stride_bytes, 0x89, (uint8_t)pl, ra.spill_disp(in.dst), err);
                     if (rax_vreg == (int32_t)in.dst) rax_vreg = -1;
                 } else {
                     ra_emit_load(ra, buf, pos, stride_bytes, 0, in.lhs, rax_vreg, err);
@@ -881,7 +964,7 @@ __global__ void k_mir_to_x86_64(
             uint8_t op_rm   = (in.op == 3) ? 0x03 : (in.op == 4) ? 0x2B : (in.op == 8) ? 0x23 : (in.op == 9) ? 0x0B : 0x33;
             uint8_t imm_ext = (in.op == 3) ? 0    : (in.op == 4) ? 5    : (in.op == 8) ? 4    : (in.op == 9) ? 1    : 6;
             bool is_comm = (in.op != 4);
-            int8_t pd = ra_phys(ra, in.dst);
+            int8_t pd = ra.phys(in.dst);
             if (use_imm) {
                 if (in.dst == in.lhs && pd >= 0) {
                     emit_alu_imm(buf, pos, stride_bytes, (uint8_t)pd, imm_ext, (int32_t)imm_val, err);
@@ -895,13 +978,13 @@ __global__ void k_mir_to_x86_64(
                 uint16_t lhs = in.lhs;
                 uint16_t rhs = in.rhs;
                 if (in.dst == lhs && pd >= 0) {
-                    int8_t pr = ra_phys(ra, rhs);
+                    int8_t pr = ra.phys(rhs);
                     if (pr >= 0) {
                         emit_alu_rr(buf, pos, stride_bytes, op_mr, (uint8_t)pd, (uint8_t)pr, err);
                     } else if (rax_vreg == (int32_t)rhs) {
                         emit_alu_rr(buf, pos, stride_bytes, op_mr, (uint8_t)pd, 0, err);
                     } else {
-                        emit_rbp_mem(buf, pos, stride_bytes, op_rm, (uint8_t)pd, ra_spill_disp(ra, rhs), err);
+                        emit_rbp_mem(buf, pos, stride_bytes, op_rm, (uint8_t)pd, ra.spill_disp(rhs), err);
                     }
                     if (rax_vreg == (int32_t)in.dst) rax_vreg = -1;
                 } else {
@@ -909,11 +992,11 @@ __global__ void k_mir_to_x86_64(
                         uint16_t tmp = lhs; lhs = rhs; rhs = tmp;
                     }
                     ra_emit_load(ra, buf, pos, stride_bytes, 0, lhs, rax_vreg, err);
-                    int8_t pr = ra_phys(ra, rhs);
+                    int8_t pr = ra.phys(rhs);
                     if (pr >= 0) {
                         emit_alu_rr(buf, pos, stride_bytes, op_mr, 0, (uint8_t)pr, err);
                     } else {
-                        emit_rbp_mem(buf, pos, stride_bytes, op_rm, 0, ra_spill_disp(ra, rhs), err);
+                        emit_rbp_mem(buf, pos, stride_bytes, op_rm, 0, ra.spill_disp(rhs), err);
                     }
                     ra_emit_store_rax_or_elide(ra, buf, pos, stride_bytes, insts, fn.inst_offset, fn.inst_count, k, in.dst, rax_vreg, err);
                 }
@@ -921,13 +1004,13 @@ __global__ void k_mir_to_x86_64(
             break;
         }
         case 5: { // Mul
-            int8_t pd = ra_phys(ra, in.dst);
+            int8_t pd = ra.phys(in.dst);
             if (use_imm) {
                 if (in.dst == in.lhs && pd >= 0) {
                     emit_imul_imm(buf, pos, stride_bytes, (uint8_t)pd, (uint8_t)pd, (int32_t)imm_val, err);
                     if (rax_vreg == (int32_t)in.dst) rax_vreg = -1;
                 } else {
-                    int8_t pl = ra_phys(ra, in.lhs);
+                    int8_t pl = ra.phys(in.lhs);
                     if (pd >= 0 && pl >= 0) {
                         emit_imul_imm(buf, pos, stride_bytes, (uint8_t)pd, (uint8_t)pl, (int32_t)imm_val, err);
                         if (rax_vreg == (int32_t)in.dst) rax_vreg = -1;
@@ -941,13 +1024,13 @@ __global__ void k_mir_to_x86_64(
                 uint16_t lhs = in.lhs;
                 uint16_t rhs = in.rhs;
                 if (in.dst == lhs && pd >= 0) {
-                    int8_t pr = ra_phys(ra, rhs);
+                    int8_t pr = ra.phys(rhs);
                     if (pr >= 0) {
                         emit_imul_rr(buf, pos, stride_bytes, (uint8_t)pd, (uint8_t)pr, err);
                     } else if (rax_vreg == (int32_t)rhs) {
                         emit_imul_rr(buf, pos, stride_bytes, (uint8_t)pd, 0, err);
                     } else {
-                        emit_imul_rm_rbp(buf, pos, stride_bytes, (uint8_t)pd, ra_spill_disp(ra, rhs), err);
+                        emit_imul_rm_rbp(buf, pos, stride_bytes, (uint8_t)pd, ra.spill_disp(rhs), err);
                     }
                     if (rax_vreg == (int32_t)in.dst) rax_vreg = -1;
                 } else {
@@ -955,11 +1038,11 @@ __global__ void k_mir_to_x86_64(
                         uint16_t tmp = lhs; lhs = rhs; rhs = tmp;
                     }
                     ra_emit_load(ra, buf, pos, stride_bytes, 0, lhs, rax_vreg, err);
-                    int8_t pr = ra_phys(ra, rhs);
+                    int8_t pr = ra.phys(rhs);
                     if (pr >= 0) {
                         emit_imul_rr(buf, pos, stride_bytes, 0, (uint8_t)pr, err);
                     } else {
-                        emit_imul_rm_rbp(buf, pos, stride_bytes, 0, ra_spill_disp(ra, rhs), err);
+                        emit_imul_rm_rbp(buf, pos, stride_bytes, 0, ra.spill_disp(rhs), err);
                     }
                     ra_emit_store_rax_or_elide(ra, buf, pos, stride_bytes, insts, fn.inst_offset, fn.inst_count, k, in.dst, rax_vreg, err);
                 }
@@ -983,7 +1066,7 @@ __global__ void k_mir_to_x86_64(
             break;
         case 11: case 12: { // Shl, Shr
             uint8_t ext = (in.op == 11) ? 0xE0 : 0xF8;
-            int8_t pd = ra_phys(ra, in.dst);
+            int8_t pd = ra.phys(in.dst);
             if (use_imm) {
                 if (in.dst == in.lhs && pd >= 0) {
                     emit_shift_imm(buf, pos, stride_bytes, (uint8_t)pd, ext, (uint8_t)imm_val, err);
@@ -1012,7 +1095,7 @@ __global__ void k_mir_to_x86_64(
             break;
         }
         case 13: { // Neg
-            int8_t pd = ra_phys(ra, in.dst);
+            int8_t pd = ra.phys(in.dst);
             if (in.dst == in.lhs && pd >= 0) {
                 uint8_t p = (uint8_t)pd;
                 uint8_t rex = (uint8_t)(0x48 | ((p >> 3) & 1));
@@ -1030,7 +1113,7 @@ __global__ void k_mir_to_x86_64(
         case 14: case 15: case 16: case 17: case 18: case 19: {
             uint8_t setcc = (in.op == 14) ? 0x94 : (in.op == 15) ? 0x95 : (in.op == 16) ? 0x9C :
                             (in.op == 17) ? 0x9E : (in.op == 18) ? 0x9F : 0x9D;
-            int8_t pl = ra_phys(ra, in.lhs);
+            int8_t pl = ra.phys(in.lhs);
             if (use_imm) {
                 if (pl >= 0) {
                     emit_alu_imm(buf, pos, stride_bytes, (uint8_t)pl, 7, (int32_t)imm_val, err);
@@ -1039,31 +1122,31 @@ __global__ void k_mir_to_x86_64(
                     emit_alu_imm(buf, pos, stride_bytes, 0, 7, (int32_t)imm_val, err);
                 }
             } else {
-                int8_t pr = ra_phys(ra, in.rhs);
+                int8_t pr = ra.phys(in.rhs);
                 if (pl >= 0) {
                     if (pr >= 0) {
                         emit_alu_rr(buf, pos, stride_bytes, 0x39, (uint8_t)pl, (uint8_t)pr, err);
                     } else if (rax_vreg == (int32_t)in.rhs) {
                         emit_alu_rr(buf, pos, stride_bytes, 0x39, (uint8_t)pl, 0, err);
                     } else {
-                        emit_rbp_mem(buf, pos, stride_bytes, 0x3B, (uint8_t)pl, ra_spill_disp(ra, in.rhs), err);
+                        emit_rbp_mem(buf, pos, stride_bytes, 0x3B, (uint8_t)pl, ra.spill_disp(in.rhs), err);
                     }
                 } else {
                     ra_emit_load(ra, buf, pos, stride_bytes, 0, in.lhs, rax_vreg, err);
                     if (pr >= 0) {
                         emit_alu_rr(buf, pos, stride_bytes, 0x39, 0, (uint8_t)pr, err);
                     } else {
-                        emit_rbp_mem(buf, pos, stride_bytes, 0x3B, 0, ra_spill_disp(ra, in.rhs), err);
+                        emit_rbp_mem(buf, pos, stride_bytes, 0x3B, 0, ra.spill_disp(in.rhs), err);
                     }
                 }
             }
             if (k + 1 < fn.inst_count) {
                 GpuMirInst nxt = insts[fn.inst_offset + k + 1];
-                if (nxt.op == 22 && nxt.lhs == in.dst && in.dst < MAX_TRACKED_REGS && ra.reg_uses[in.dst] == 2) {
+                if (nxt.op == 22 && nxt.lhs == in.dst && in.dst < MAX_REGS && ra.uses(in.dst) == 2u) {
                     uint8_t inv_jcc = (uint8_t)((setcc - 0x10) ^ 1);
                     emit_u8(buf, pos, stride_bytes, 0x0F, err);
                     emit_u8(buf, pos, stride_bytes, inv_jcc, err);
-                    if (n_fix < 128) { fix_patch[n_fix] = pos; fix_lbl[n_fix] = (uint16_t)nxt.imm; n_fix++; } else err = 5;
+                    if (n_fix < 128) { sc.cg.fix_patch[n_fix] = (OffsetT)pos; sc.cg.fix_lbl[n_fix] = (uint8_t)nxt.imm; n_fix++; } else err = 5;
                     emit_i32(buf, pos, stride_bytes, 0, err);
                     k += 2;
                     continue;
@@ -1075,17 +1158,17 @@ __global__ void k_mir_to_x86_64(
             break;
         }
         case 20: // Label
-            if (in.imm >= 0 && in.imm < 64) label_pos[in.imm] = pos; else err = 4;
+            if (in.imm >= 0 && in.imm < 64) sc.cg.label_pos[in.imm] = (OffsetT)pos; else err = 4;
             rax_vreg = -1;
             break;
         case 21: // Jmp
             emit_u8(buf, pos, stride_bytes, 0xE9, err);
-            if (n_fix < 128) { fix_patch[n_fix] = pos; fix_lbl[n_fix] = (uint16_t)in.imm; n_fix++; } else err = 5;
+            if (n_fix < 128) { sc.cg.fix_patch[n_fix] = (OffsetT)pos; sc.cg.fix_lbl[n_fix] = (uint8_t)in.imm; n_fix++; } else err = 5;
             emit_i32(buf, pos, stride_bytes, 0, err);
             rax_vreg = -1;
             break;
         case 22: { // BrIfZero
-            int8_t pl = ra_phys(ra, in.lhs);
+            int8_t pl = ra.phys(in.lhs);
             if (pl >= 0) {
                 emit_alu_rr(buf, pos, stride_bytes, 0x85, (uint8_t)pl, (uint8_t)pl, err);
             } else {
@@ -1093,7 +1176,7 @@ __global__ void k_mir_to_x86_64(
                 emit_u8(buf, pos, stride_bytes, 0x48, err); emit_u8(buf, pos, stride_bytes, 0x85, err); emit_u8(buf, pos, stride_bytes, 0xC0, err);
             }
             emit_u8(buf, pos, stride_bytes, 0x0F, err); emit_u8(buf, pos, stride_bytes, 0x84, err);
-            if (n_fix < 128) { fix_patch[n_fix] = pos; fix_lbl[n_fix] = (uint16_t)in.imm; n_fix++; } else err = 5;
+            if (n_fix < 128) { sc.cg.fix_patch[n_fix] = (OffsetT)pos; sc.cg.fix_lbl[n_fix] = (uint8_t)in.imm; n_fix++; } else err = 5;
             emit_i32(buf, pos, stride_bytes, 0, err);
             break;
         }
@@ -1173,8 +1256,8 @@ __global__ void k_mir_to_x86_64(
 
     if (!err) {
         for (uint32_t f = 0; f < n_fix; ++f) {
-            uint32_t p = fix_patch[f];
-            int32_t rel = (int32_t)label_pos[fix_lbl[f]] - (int32_t)(p + 4);
+            uint32_t p = (uint32_t)sc.cg.fix_patch[f];
+            int32_t rel = (int32_t)(uint32_t)sc.cg.label_pos[sc.cg.fix_lbl[f]] - (int32_t)(p + 4);
             uint32_t u = (uint32_t)rel;
             buf[p + 0] = (uint8_t)(u & 0xFF);
             buf[p + 1] = (uint8_t)((u >> 8) & 0xFF);
@@ -1187,6 +1270,35 @@ __global__ void k_mir_to_x86_64(
     meta_out[fid].code_len = pos;
     meta_out[fid].status = err;
     meta_out[fid].reserved = 0;
+}
+
+extern "C" {
+
+// Fast-path specialized kernel for functions with <= 64 vregs and stride <= 65535 bytes
+// (~6x smaller per-thread local memory stack frame).
+__global__ __launch_bounds__(64, 8) void k_mir_to_x86_64_small(
+    const GpuMirFunc *funcs,
+    const GpuMirInst *insts,
+    uint32_t num_funcs,
+    uint32_t abi,
+    uint32_t stride_bytes,
+    uint8_t *code_out,
+    GpuCodegenMeta *meta_out
+) {
+    mir_to_x86_64_impl<64, uint16_t>(funcs, insts, num_funcs, abi, stride_bytes, code_out, meta_out);
+}
+
+// Full-range kernel supporting up to 256 tracked vregs and >64 KiB per-function stride.
+__global__ __launch_bounds__(64, 8) void k_mir_to_x86_64(
+    const GpuMirFunc *funcs,
+    const GpuMirInst *insts,
+    uint32_t num_funcs,
+    uint32_t abi,
+    uint32_t stride_bytes,
+    uint8_t *code_out,
+    GpuCodegenMeta *meta_out
+) {
+    mir_to_x86_64_impl<256, uint32_t>(funcs, insts, num_funcs, abi, stride_bytes, code_out, meta_out);
 }
 
 } // extern "C"
