@@ -50,6 +50,17 @@ fn compile_bytes(
 ) -> Result<(CodegenResult, String, f64, f64, f64), String> {
     let gpu = init_gpu_for_backend(backend)?;
 
+    // Fast path: 100% VRAM-resident GPU E2E pipeline (DFA + brace spans + k_parse_fns_gpu + k_mir_to_x86_64_small)
+    // with zero MIR host roundtrip. Automatically falls back if any function uses unsupported syntax.
+    if backend != "verify" {
+        if let Some(ref g) = gpu {
+            if let Ok(Some((res, lex_ms, parse_ms, cg_ms))) = g.compile_source_gpu_e2e(src, abi) {
+                let label = format!("GPU ({}) [100% VRAM E2E]", g.device_name);
+                return Ok((res, label, lex_ms, parse_ms, cg_ms));
+            }
+        }
+    }
+
     let (mut module, lex_ms, parse_ms) = if let Some(ref g) = gpu {
         if backend != "verify" {
             // Fast GPU path: 3-pass DFA + 3-pass brace-depth fn-span finder in VRAM (zero states D2H)
@@ -307,7 +318,7 @@ fn collect_rs_files(dir: &Path, out: &mut Vec<PathBuf>) -> Result<(), String> {
 }
 
 fn print_usage() {
-    eprintln!("gpurustc v0.6.0 — GPU-Accelerated Rust Compiler");
+    eprintln!("gpurustc v0.7.0 — GPU-Accelerated Rust Compiler");
     eprintln!("Usage:");
     eprintln!("  gpurustc compile <file.rs> -o <out.obj> [--emit coff|elf] [--backend auto|gpu|cpu|verify] [--no-opt]");
     eprintln!("  gpurustc run <file.rs> --fn <name> [--arg <i64> ...] [--backend auto|gpu|cpu|verify] [--no-opt]");

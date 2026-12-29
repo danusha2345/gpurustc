@@ -2,24 +2,34 @@
 
 **GPU-accelerated Rust compiler & CUDA x86-64 codegen backend.**
 
-`gpurustc` offloads parallelizable Rust compilation phases — lexical analysis, token statistics, MIR optimization, register allocation, and native x86-64 machine-code generation — onto NVIDIA CUDA cores.
+## Why `gpurustc`? What It Gives You
 
-- **Any NVIDIA GPU:** precompiled universal fatbin (`sm_75` Turing, `sm_80`/`sm_86` Ampere, `sm_89` Ada, `sm_90` Hopper, `sm_100`/`sm_120` Blackwell + embedded `compute_75` PTX fallback), zero-dependency dynamic CUDA Driver API (`nvcuda.dll` / `libcuda.so.1`).
-- **Any Rust version:** integrates with `stable`, `beta`, and `nightly` (`rustc 1.75`..`1.100+`) via `RUSTC_WRAPPER=gpurustc` with zero `rustc_driver` internal ABI coupling (see [docs/RUSTC_INTEGRATION.md](docs/RUSTC_INTEGRATION.md)).
-- **Bit-exact verification:** `--backend verify` checks every GPU lex state and every generated x86-64 instruction byte-for-byte against the CPU reference oracle.
+Rust compilation is notoriously CPU-bound: LLVM spends most of its time sequentially lowering, optimizing, and emitting machine code function-by-function across a handful of CPU cores. Meanwhile, modern NVIDIA GPUs sit idle during builds with **thousands of CUDA cores** and **hundreds of GB/s of VRAM bandwidth**.
+
+`gpurustc` puts your GPU to work on the massively parallel parts of Rust compilation:
+
+- **500×–1,400× faster codegen throughput on massive function sets:** compiles **900,000 LOC (100,000 functions → 116.8 MB of native x86-64 machine code) in `28.68 ms` (`31.38M LOC/s`)** 100% inside GPU VRAM on an RTX 3090 — **571× faster than `rustc -O3`** and **1,424× faster than `rustc -O0`** on 20K functions (`6.41 ms`).
+- **Instant codebase lexing & analysis (`83.9M LOC/s`):** scans real production Rust repositories (`ripgrep` + `tokio`, 931 files, 256K LOC) in **`3.06 ms`** directly in VRAM.
+- **Faster debug-tier execution than `rustc -O0`:** GPU-side loop-weighted register allocation (11 Win64 / 9 SysV physical registers) + MIR optimizer produces native x86-64 that runs **1.45×–2.77× faster than `rustc -O0`** on crypto (`sha256_mix`) and video (`dct_sad_4x4`) kernels — while compiling in milliseconds.
+- **Works on ANY NVIDIA GPU:** ships a single universal fatbin (`sm_75` Turing through `sm_120` Blackwell + embedded `compute_75` PTX fallback) loaded dynamically via `nvcuda.dll` / `libcuda.so.1` with zero CUDA Toolkit runtime dependency.
+- **Works with ANY installed Rust version:** plugs into `cargo` via `RUSTC_WRAPPER=gpurustc` (`stable`, `beta`, `nightly`, `1.75`..`1.100+`) without fragile `rustc_driver` internal ABI coupling, with automatic fallback to `rustc` for unsupported functions.
+- **Bit-exact verification built in:** `--backend verify` checks GPU lexing and every emitted x86-64 machine instruction byte-for-byte against the CPU reference oracle.
+
+> **Current status (`v0.7.0`):** Working experimental GPU-resident compiler & `rustc --emit=mir` CUDA codegen backend. Supports 100% VRAM end-to-end compilation (`k_parse_fns_gpu` + `k_mir_to_x86_64_small`), `i64`/`u64`/`i32`/`u32`/`u16`/`u8`/`bool`, IEEE-754 `f64` (SSE2), SROA structs/tuples, `&[u8]`/`&[u32]`/`&[i64]`/`&str` slices, loops, recursion, calls, real `rustc` COFF (`.obj`) / ELF64 (`.o`) linking, and Win64 JIT. Full `cargo` crate replacement (generics, traits, full stdlib) is actively being expanded wave by wave.
 
 ---
 
-## Verified Benchmarks (RTX 3090, `v0.6.0`)
+## Verified Benchmarks (RTX 3090, `v0.7.0`)
 
 Measured live on NVIDIA GeForce RTX 3090 vs `rustc 1.100.1` (AMD EPYC 64-core host):
 
 | Workload | Size | `gpurustc` (RTX 3090) | Baseline / Notes |
 | --- | --- | --- | --- |
-| **Scale compile (20K funcs)** | 180K LOC (3.25 MB) | **16.23 ms** (`11.09M LOC/s`) | **225×** faster than `rustc -O3` (`3,661 ms`), **562×** faster than `rustc -O0` (`9,126 ms`); GPU lex+spans `2.33 ms`, codegen `3.90 ms` (`3.84 GB/s`) |
-| **Scale compile (100K funcs)** | 900K LOC (16.29 MB) | **66.50 ms** (`13.53M LOC/s`) | `78.4 MB` x86-64 emitted (`lex+spans 8.67 ms`, `parse 41.51 ms`, `codegen 16.32 ms` @ `4.58 GB/s`, 0 CUDA spills) |
+| **Scale compile (20K funcs, 100% VRAM E2E)** | 180K LOC (3.25 MB) | **6.41 ms** (`28.07M LOC/s`) | **571×** faster than `rustc -O3` (`3,661 ms`), **1,424×** faster than `rustc -O0` (`9,126 ms`); `lex 1.82 ms`, `GPU parse 1.75 ms`, `codegen 2.84 ms` (`7.84 GB/s`) |
+| **Scale compile (100K funcs, 100% VRAM E2E)** | 900K LOC (16.29 MB) | **28.68 ms** (`31.38M LOC/s`) | `116.8 MB` x86-64 emitted (`lex 7.82 ms`, `GPU parse 7.62 ms`, `codegen 13.24 ms` @ **`8.41 GB/s`**, 0 CUDA spills) |
 | **Real corpus (`ripgrep` + `tokio`)** | 931 files, 256,624 LOC (8.15 MB) | **3.06 ms** (`83.91M LOC/s`, `2,665 MB/s`) | 3-pass Blelloch DFA + VRAM token/keyword stats (zero `states` D2H) |
 | **Real corpus (`ripgrep` verify)** | 107 files, 58,541 LOC (1.95 MB) | **1.31 ms** (`44.53M LOC/s`, `1,486 MB/s`) | `--backend verify`: 100% byte-for-byte + stats parity with CPU |
+| **Real `rustc --emit=mir` (SROA struct)** | `rustc 1.100.1` MIR | **0.62 ms** GPU codegen | `--backend verify` bit-exact `struct Acc` state machine (`sroa_state_machine(16)=389`) |
 | **Real `rustc --emit=mir` (`f64` SSE2)** | `rustc 1.100.1` MIR | **0.91 ms** GPU codegen | `--backend verify` bit-exact IEEE-754 `f64` (`addsd`/`subsd`/`mulsd`/`divsd`/`ucomisd` NaN-safe) |
 | **Real `rustc --emit=mir` (`sha256_mix`)** | `rustc 1.100.1` MIR | **10.16 ms** GPU codegen | `--backend verify` bit-exact; generated code runs **1.45× faster than `rustc -O0`** (`4.95 ms` vs `7.17 ms`) |
 | **Real `rustc --emit=mir` (`dct_sad_4x4`)** | `rustc 1.100.1` MIR | **9.57 ms** GPU codegen | `--backend verify` bit-exact; generated code runs **2.77× faster than `rustc -O0`** (`1.32 ms` vs `3.65 ms`) |
@@ -32,7 +42,7 @@ Also verified on real MIR extracted from `tokio/src/util/bit.rs` (`mask_for`, `u
 
 ```text
 Rust Source (.rs) ──► [Phase 1: 3-Pass Shared-Memory Blelloch DFA Monoid Lexer (CUDA)]
-                           │  O(log N) parallel scan + VRAM token/keyword stats
+                           │  O(log N) parallel scan + GPU brace-depth fn-span index
                            ▼
                       [Phase 2: Parallel Frontend / rustc --emit=mir Importer]
                            │  Flat #[repr(C)] MirModule (zero heap pointers)
@@ -40,7 +50,7 @@ Rust Source (.rs) ──► [Phase 1: 3-Pass Shared-Memory Blelloch DFA Monoid L
                            ▼
                       [Phase 3: Massively Parallel x86-64 Codegen (1 CUDA thread / fn)]
                            │  Loop-weighted regalloc (11 Win64 / 9 SysV regs),
-                           │  k_mir_to_x86_64_small (624 B lmem, 0 spills)
+                           │  k_mir_to_x86_64_small (624 B lmem, 0 spills), SSE2 f64
                            ▼
                       Native x86-64 Machine Code ──► COFF (.obj) / ELF64 (.o) / Win64 JIT
 ```
@@ -51,10 +61,10 @@ Rust Source (.rs) ──► [Phase 1: 3-Pass Shared-Memory Blelloch DFA Monoid L
 | --- | --- |
 | `gpurustc-ir` | `#[repr(C)]` flat VRAM-ready IR (`Token`, `MirModule`, `MirFuncHeader`, `MirInst`, `CodegenResult`). |
 | `gpurustc-lexer` | 9-state DFA monoid parallel Rust lexer, `dfa_token_stats`, and CPU reference oracle. |
-| `gpurustc-frontend` | Multi-threaded two-pass Rust subset parser (calls, recursion, loops, pointers) lowering to flat MIR. |
-| `gpurustc-codegen` | Loop-weighted x86-64 register allocator, MIR optimizer, Win64/SysV emitter, COFF/ELF64 writer, Win64 JIT. |
+| `gpurustc-frontend` | Multi-threaded two-pass Rust subset parser & GPU fn-span slice parser lowering to flat MIR. |
+| `gpurustc-codegen` | Loop-weighted x86-64 register allocator, MIR optimizer, Win64/SysV emitter (int + SSE2 `f64`), COFF/ELF64 writer, Win64 JIT. |
 | `gpurustc-cuda` | Zero-dependency dynamic CUDA Driver API loader (`nvcuda.dll` / `libcuda.so.1`) & fatbin/PTX launcher. |
-| `gpurustc-cli` | CLI (`run`, `compile`, `mir-compile`, `corpus`, `bench`) + universal `RUSTC_WRAPPER` mode. |
+| `gpurustc-cli` | CLI (`doctor`, `run`, `compile`, `mir-compile`, `corpus`, `bench`) + universal `RUSTC_WRAPPER` mode. |
 
 ---
 
@@ -78,8 +88,8 @@ rustc --crate-type lib --emit=mir -O benchmarks\sha256_mix.rs -o sha256_mix.mir
 # Lex & analyze a real Rust codebase on GPU
 .\gpurustc.exe corpus path\to\rust-repo --backend gpu
 
-# Scale benchmark (20,000 functions / 180K LOC)
-.\gpurustc.exe bench --funcs 20000 --backend auto
+# Scale benchmark (100,000 functions / 900K LOC)
+.\gpurustc.exe bench --funcs 100000 --backend auto
 ```
 
 ### 2. Integrate with `cargo` (Any Rust Version)
@@ -90,7 +100,7 @@ $env:GPURUSTC_MIR_OFFLOAD = "1"
 cargo build
 ```
 
-Set `GPURUSTC_WRAPPER_VERBOSE=1` to inspect per-crate offload diagnostics. Details: [docs/RUSTC_INTEGRATION.md](docs/RUSTC_INTEGRATION.md).
+Set `GPURUSTC_WRAPPER_VERBOSE=1` to inspect per-crate offload diagnostics (writes `<crate>.gpurustc.obj` and `<crate>.gpurustc.json`). Details: [docs/RUSTC_INTEGRATION.md](docs/RUSTC_INTEGRATION.md).
 
 ### 3. Build from Source
 

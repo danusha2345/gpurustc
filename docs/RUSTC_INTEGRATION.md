@@ -50,6 +50,52 @@ Each offloaded crate produces a standard linkable object file (`COFF` on Windows
 }
 ```
 
+### Real Linker Integration (`-C link-arg=<crate>.gpurustc.obj` & `GPURUSTC_LINK_OBJ`)
+
+`gpurustc` emits standard Win64 COFF (`.gpurustc.obj`) and SysV ELF64 (`.gpurustc.o`) object files whose external symbol names match Rust's `#[unsafe(no_mangle)] pub extern "C" fn` ABI directly. You can link them into any native Rust binary with `rustc` in two ways:
+
+1. **Direct `-C link-arg` with `rustc`**:
+   ```powershell
+   # 1. Emit MIR from a kernel library crate
+   rustc --edition=2024 --crate-type lib --emit=mir -C opt-level=0 math_kernel.rs -o math_kernel.mir
+
+   # 2. Compile MIR to a native Win64 COFF .obj (or use RUSTC_WRAPPER + GPURUSTC_MIR_OFFLOAD=1)
+   #    -> produces math_kernel.gpurustc.obj exporting `gpu_fib` and `gpu_dot_step`
+
+   # 3. Link math_kernel.gpurustc.obj directly into a Rust binary declaring `unsafe extern "C"`
+   rustc --edition=2024 main.rs -C link-arg=math_kernel.gpurustc.obj -o main.exe
+   .\main.exe
+   ```
+
+2. **Opt-in automatic link injection via `GPURUSTC_LINK_OBJ` in `RUSTC_WRAPPER`**:
+   - `GPURUSTC_LINK_OBJ=1` (or `true`/`yes`): When `gpurustc` wraps a linking `rustc` invocation (`bin`, `cdylib`, `dylib`, or `--test` with `link` emitted — skipping `--version`, `--print`, `cargo check` metadata-only builds, `rlib`/`lib` archives, and `build_script_*`), it scans `GPURUSTC_OFFLOAD_DIR` (or `--out-dir`) for sidecar `*.gpurustc.obj` / `*.gpurustc.o` files (excluding the current crate's own object file) and injects `-C link-arg=<path>` automatically.
+   - `GPURUSTC_LINK_OBJ=<path>[;<path>...]`: Explicitly injects the listed `.obj`/`.o` path(s) via `-C link-arg=<path>` on linking invocations.
+
+   ```powershell
+   $env:RUSTC_WRAPPER = "G:\gpurustc\target\release\gpurustc.exe"
+   $env:GPURUSTC_OFFLOAD_DIR = "G:\out\gpurustc"
+   $env:GPURUSTC_LINK_OBJ = "1"
+   rustc --edition=2024 main.rs -o main.exe
+   ```
+
+### Multi-Crate Workspace Profiling (`GPURUSTC_SUMMARY_LOG`)
+
+Set `GPURUSTC_SUMMARY_LOG=<path>` during a multi-crate `cargo build` or `cargo check` to append one compact NDJSON record per compiled crate (including crates with 0 offloaded functions) for workspace-wide profiling:
+
+```powershell
+$env:RUSTC_WRAPPER = "G:\gpurustc\target\release\gpurustc.exe"
+$env:GPURUSTC_MIR_OFFLOAD = "1"
+$env:GPURUSTC_SUMMARY_LOG = "G:\gpurustc\target\gpurustc_summary.ndjson"
+$env:GPURUSTC_WRAPPER_VERBOSE = "1"   # optional: also print NDJSON summaries & link-obj logs to stderr
+cargo check --workspace
+```
+
+Each line in `gpurustc_summary.ndjson` contains the crate name, `rustc` version, backend, offloaded function count, `.text` size, `.obj` size, and parse/codegen timings:
+
+```json
+{"crate":"math_kernel","rustc":"1.86.0","backend":"GPU (NVIDIA GeForce RTX ...)","offloaded_funcs":2,"text_bytes":164,"obj_bytes":412,"mir_parse_ms":0.250,"codegen_ms":0.125,"compile_ms":0.375,"obj_path":"target\\debug\\deps\\math_kernel.gpurustc.obj"}
+```
+
 ### Self-Diagnostics (`gpurustc doctor`)
 
 Run `gpurustc doctor` before enabling `RUSTC_WRAPPER` to verify your toolchain, CUDA GPU / kernel binary, and live compiler parity:
@@ -91,7 +137,10 @@ gpurustc wrap rustc --crate-type lib src/lib.rs
 |---|---|---|
 | `RUSTC_WRAPPER` | Path to `gpurustc.exe` | Enables Cargo wrapper mode automatically. |
 | `GPURUSTC_MIR_OFFLOAD` | `1` / `true` / `yes` | Enables shadow `--emit=mir` + GPU/CPU x86-64 offload and `.gpurustc.obj`/`.json` emission. |
-| `GPURUSTC_OFFLOAD_DIR` | Directory path | Overrides `--out-dir` as the destination for `<crate_name>.gpurustc.{obj,o}` and `<crate_name>.gpurustc.json`. |
+| `GPURUSTC_LINK_OBJ` | `1` / `true` / `yes` or `<path>[;<path>...]` | Opt-in link-time `.obj`/`.o` injection via `-C link-arg=<path>` on linking invocations (`bin`, `cdylib`, `dylib`, `--test`). |
+| `GPURUSTC_OFFLOAD_DIR` | Directory path | Overrides `--out-dir` as the destination for `<crate_name>.gpurustc.{obj,o}` and `<crate_name>.gpurustc.json` (and search dir for `GPURUSTC_LINK_OBJ=1`). |
+| `GPURUSTC_SUMMARY_LOG` | File path (`.ndjson`) | Appends one NDJSON summary line per compiled crate (`offloaded_funcs`, `text_bytes`, `obj_bytes`, `mir_parse_ms`, `codegen_ms`, `compile_ms`, `obj_path`). |
+| `GPURUSTC_WRAPPER_VERBOSE` | `1` / `true` / `yes` | Prints concise NDJSON summaries and injected `link-obj` object paths to stderr. |
 | `GPURUSTC_BACKEND` | `auto` (default), `gpu`, `cpu`, `verify` | Selects codegen backend during MIR offload. |
 | `GPURUSTC_KERNEL_PATH` | Path to `.fatbin` or `.ptx` | Overrides kernel binary discovery when running outside the repo root. |
 

@@ -1551,3 +1551,790 @@ __global__ __launch_bounds__(64, 8) void k_mir_to_x86_64(
 }
 
 } // extern "C"
+
+// ============================================================================
+// Phase 2b: 100% VRAM-Resident Per-Function Rust-to-MIR Parser (1 thread / fn)
+// Parses &src[fn_starts[fid] ..= fn_ends[fid]] directly into GpuMirFunc +
+// GpuMirInst[] with zero recursion and <= 128 B local state, feeding
+// k_mir_to_x86_64_small back-to-back in VRAM with zero MIR host roundtrip.
+// On any unsupported construct or syntax error, sets atomicOr(fail_flag, 1u)
+// so the host falls back seamlessly to the full CPU parallel parser.
+// ============================================================================
+
+enum GpuTokKind : uint8_t {
+    GT_EOF = 0,
+    GT_IDENT,
+    GT_INT,
+    GT_KW_FN,
+    GT_KW_PUB,
+    GT_KW_LET,
+    GT_KW_MUT,
+    GT_KW_IF,
+    GT_KW_ELSE,
+    GT_KW_WHILE,
+    GT_KW_RETURN,
+    GT_KW_TRUE,
+    GT_KW_FALSE,
+    GT_LPAREN,
+    GT_RPAREN,
+    GT_LBRACE,
+    GT_RBRACE,
+    GT_COMMA,
+    GT_COLON,
+    GT_SEMI,
+    GT_ARROW,
+    GT_PLUS,
+    GT_MINUS,
+    GT_STAR,
+    GT_SLASH,
+    GT_PERCENT,
+    GT_AMP,
+    GT_PIPE,
+    GT_CARET,
+    GT_SHL,
+    GT_SHR,
+    GT_EQ,
+    GT_EQEQ,
+    GT_NE,
+    GT_LT,
+    GT_LE,
+    GT_GT,
+    GT_GE,
+    GT_PLUSEQ,
+    GT_MINUSEQ,
+    GT_UNKNOWN
+};
+
+struct GpuTok {
+    uint32_t start;
+    uint16_t len;
+    uint8_t  kind;
+};
+
+static __device__ __forceinline__ bool gp_is_alpha(uint8_t b) {
+    return (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || b == '_';
+}
+
+static __device__ __forceinline__ bool gp_is_digit(uint8_t b) {
+    return b >= '0' && b <= '9';
+}
+
+static __device__ __forceinline__ void gp_skip_ws(const uint8_t *src, uint32_t &pos, uint32_t end) {
+    while (pos < end) {
+        uint8_t b = src[pos];
+        if (b == ' ' || b == '\t' || b == '\n' || b == '\r' || b == 0x0C) {
+            pos++;
+        } else if (b == '/' && pos + 1u < end && src[pos + 1u] == '/') {
+            pos += 2u;
+            while (pos < end && src[pos] != '\n') pos++;
+        } else if (b == '/' && pos + 1u < end && src[pos + 1u] == '*') {
+            pos += 2u;
+            while (pos + 1u < end && !(src[pos] == '*' && src[pos + 1u] == '/')) pos++;
+            pos = (pos + 2u <= end) ? (pos + 2u) : end;
+        } else {
+            break;
+        }
+    }
+}
+
+static __device__ __forceinline__ GpuTok gp_next_tok(const uint8_t *src, uint32_t &pos, uint32_t end) {
+    gp_skip_ws(src, pos, end);
+    GpuTok t;
+    t.start = pos;
+    t.len = 0;
+    t.kind = GT_EOF;
+    if (pos >= end) return t;
+
+    uint8_t b = src[pos];
+    if (gp_is_alpha(b)) {
+        uint32_t s = pos;
+        pos++;
+        while (pos < end && (gp_is_alpha(src[pos]) || gp_is_digit(src[pos]))) pos++;
+        uint32_t len = pos - s;
+        if (len > 255u) {
+            t.kind = GT_UNKNOWN;
+            return t;
+        }
+        t.len = (uint16_t)len;
+        uint8_t kind = GT_IDENT;
+        if (len == 2u) {
+            if (b == 'f' && src[s + 1u] == 'n') kind = GT_KW_FN;
+            else if (b == 'i' && src[s + 1u] == 'f') kind = GT_KW_IF;
+        } else if (len == 3u) {
+            if (b == 'l' && src[s + 1u] == 'e' && src[s + 2u] == 't') kind = GT_KW_LET;
+            else if (b == 'm' && src[s + 1u] == 'u' && src[s + 2u] == 't') kind = GT_KW_MUT;
+            else if (b == 'p' && src[s + 1u] == 'u' && src[s + 2u] == 'b') kind = GT_KW_PUB;
+            else if (b == 'f' && src[s + 1u] == 'o' && src[s + 2u] == 'r') kind = GT_UNKNOWN;
+        } else if (len == 4u) {
+            if (b == 'e' && src[s + 1u] == 'l' && src[s + 2u] == 's' && src[s + 3u] == 'e') kind = GT_KW_ELSE;
+            else if (b == 't' && src[s + 1u] == 'r' && src[s + 2u] == 'u' && src[s + 3u] == 'e') kind = GT_KW_TRUE;
+            else if (b == 'l' && src[s + 1u] == 'o' && src[s + 2u] == 'o' && src[s + 3u] == 'p') kind = GT_UNKNOWN;
+        } else if (len == 5u) {
+            if (b == 'w' && src[s + 1u] == 'h' && src[s + 2u] == 'i' && src[s + 3u] == 'l' && src[s + 4u] == 'e') kind = GT_KW_WHILE;
+            else if (b == 'f' && src[s + 1u] == 'a' && src[s + 2u] == 'l' && src[s + 3u] == 's' && src[s + 4u] == 'e') kind = GT_KW_FALSE;
+            else if (b == 'b' && src[s + 1u] == 'r' && src[s + 2u] == 'e' && src[s + 3u] == 'a' && src[s + 4u] == 'k') kind = GT_UNKNOWN;
+        } else if (len == 6u) {
+            if (b == 'r' && src[s + 1u] == 'e' && src[s + 2u] == 't' && src[s + 3u] == 'u' && src[s + 4u] == 'r' && src[s + 5u] == 'n') kind = GT_KW_RETURN;
+        } else if (len == 8u) {
+            if (b == 'c' && src[s + 1u] == 'o' && src[s + 2u] == 'n' && src[s + 3u] == 't' && src[s + 4u] == 'i' && src[s + 5u] == 'n' && src[s + 6u] == 'u' && src[s + 7u] == 'e') kind = GT_UNKNOWN;
+        }
+        t.kind = kind;
+        return t;
+    }
+
+    if (gp_is_digit(b)) {
+        uint32_t s = pos;
+        pos++;
+        while (pos < end && (gp_is_digit(src[pos]) || gp_is_alpha(src[pos]))) pos++;
+        uint32_t len = pos - s;
+        if (len > 255u) {
+            t.kind = GT_UNKNOWN;
+            return t;
+        }
+        t.len = (uint16_t)len;
+        t.kind = GT_INT;
+        return t;
+    }
+
+    uint8_t b1 = (pos + 1u < end) ? src[pos + 1u] : 0u;
+    pos++;
+    t.len = 1;
+    switch (b) {
+    case '(': t.kind = GT_LPAREN; break;
+    case ')': t.kind = GT_RPAREN; break;
+    case '{': t.kind = GT_LBRACE; break;
+    case '}': t.kind = GT_RBRACE; break;
+    case ',': t.kind = GT_COMMA; break;
+    case ':': t.kind = GT_COLON; break;
+    case ';': t.kind = GT_SEMI; break;
+    case '*': t.kind = GT_STAR; break;
+    case '/': t.kind = GT_SLASH; break;
+    case '%': t.kind = GT_PERCENT; break;
+    case '^': t.kind = GT_CARET; break;
+    case '&':
+        if (b1 == '&') { pos++; t.len = 2; t.kind = GT_UNKNOWN; }
+        else t.kind = GT_AMP;
+        break;
+    case '|':
+        if (b1 == '|') { pos++; t.len = 2; t.kind = GT_UNKNOWN; }
+        else t.kind = GT_PIPE;
+        break;
+    case '+':
+        if (b1 == '=') { pos++; t.len = 2; t.kind = GT_PLUSEQ; }
+        else t.kind = GT_PLUS;
+        break;
+    case '-':
+        if (b1 == '>') { pos++; t.len = 2; t.kind = GT_ARROW; }
+        else if (b1 == '=') { pos++; t.len = 2; t.kind = GT_MINUSEQ; }
+        else t.kind = GT_MINUS;
+        break;
+    case '=':
+        if (b1 == '=') { pos++; t.len = 2; t.kind = GT_EQEQ; }
+        else t.kind = GT_EQ;
+        break;
+    case '!':
+        if (b1 == '=') { pos++; t.len = 2; t.kind = GT_NE; }
+        else t.kind = GT_UNKNOWN;
+        break;
+    case '<':
+        if (b1 == '=') { pos++; t.len = 2; t.kind = GT_LE; }
+        else if (b1 == '<') { pos++; t.len = 2; t.kind = GT_SHL; }
+        else t.kind = GT_LT;
+        break;
+    case '>':
+        if (b1 == '=') { pos++; t.len = 2; t.kind = GT_GE; }
+        else if (b1 == '>') { pos++; t.len = 2; t.kind = GT_SHR; }
+        else t.kind = GT_GT;
+        break;
+    default:
+        t.kind = GT_UNKNOWN;
+        break;
+    }
+    return t;
+}
+
+static __device__ __forceinline__ bool gp_parse_int(const uint8_t *src, uint32_t start, uint16_t len, int64_t &out) {
+    uint32_t end = start + (uint32_t)len;
+    // Strip optional integer type suffixes (i64, u64, i32, u32, usize, isize)
+    if (len >= 5u && src[end - 4u] == 's' && src[end - 3u] == 'i' && src[end - 2u] == 'z' && src[end - 1u] == 'e'
+        && (src[end - 5u] == 'u' || src[end - 5u] == 'i')) {
+        end -= 5u;
+    } else if (len >= 3u && (src[end - 3u] == 'i' || src[end - 3u] == 'u')
+        && ((src[end - 2u] == '6' && src[end - 1u] == '4') || (src[end - 2u] == '3' && src[end - 1u] == '2'))) {
+        end -= 3u;
+    }
+    uint32_t p = start;
+    if (p >= end) return false;
+
+    uint64_t acc = 0;
+    bool any_digit = false;
+    if (p + 2u <= end && src[p] == '0' && (src[p + 1u] == 'x' || src[p + 1u] == 'X')) {
+        p += 2u;
+        while (p < end) {
+            uint8_t c = src[p++];
+            if (c == '_') continue;
+            uint64_t d;
+            if (c >= '0' && c <= '9') d = (uint64_t)(c - '0');
+            else if (c >= 'a' && c <= 'f') d = (uint64_t)(c - 'a' + 10);
+            else if (c >= 'A' && c <= 'F') d = (uint64_t)(c - 'A' + 10);
+            else return false;
+            acc = (acc << 4) | d;
+            any_digit = true;
+        }
+    } else {
+        while (p < end) {
+            uint8_t c = src[p++];
+            if (c == '_') continue;
+            if (c < '0' || c > '9') return false;
+            acc = acc * 10ull + (uint64_t)(c - '0');
+            any_digit = true;
+        }
+    }
+    if (!any_digit) return false;
+    out = (int64_t)acc;
+    return true;
+}
+
+struct GpuParseState {
+    const uint8_t *src;
+    uint32_t fn_start;
+    uint32_t pos;
+    uint32_t end;
+    GpuTok cur;
+    GpuMirInst *insts;
+    uint32_t inst_stride;
+    uint32_t n_insts;
+    uint16_t next_reg;
+    uint8_t  next_label;
+    uint8_t  n_vars;
+    uint16_t var_off[16];
+    uint8_t  var_len[16];
+    uint8_t  var_reg[16];
+
+    __device__ __forceinline__ void advance() {
+        cur = gp_next_tok(src, pos, end);
+    }
+
+    __device__ __forceinline__ int alloc_reg() {
+        if (next_reg >= 64u) return -1;
+        return (int)(next_reg++);
+    }
+
+    __device__ __forceinline__ int alloc_label() {
+        if (next_label >= 64u) return -1;
+        return (int)(next_label++);
+    }
+
+    __device__ __forceinline__ bool emit(uint16_t op, uint16_t dst, uint16_t lhs, uint16_t rhs, int64_t imm) {
+        if (n_insts >= inst_stride) return false;
+        GpuMirInst in;
+        in.op = op;
+        in.dst = dst;
+        in.lhs = lhs;
+        in.rhs = rhs;
+        in.imm = imm;
+        insts[n_insts++] = in;
+        return true;
+    }
+
+    __device__ __forceinline__ int get_var(uint32_t start, uint16_t len) const {
+        for (int i = (int)n_vars - 1; i >= 0; --i) {
+            if ((uint16_t)var_len[i] == len) {
+                uint32_t vstart = fn_start + (uint32_t)var_off[i];
+                bool eq = true;
+                for (uint16_t j = 0; j < len; ++j) {
+                    if (src[vstart + j] != src[start + j]) { eq = false; break; }
+                }
+                if (eq) return (int)var_reg[i];
+            }
+        }
+        return -1;
+    }
+
+    __device__ __forceinline__ bool set_var(uint32_t start, uint16_t len, uint8_t reg) {
+        if (len > 255u) return false;
+        uint32_t rel = start - fn_start;
+        if (rel > 65535u) return false;
+        for (int i = (int)n_vars - 1; i >= 0; --i) {
+            if ((uint16_t)var_len[i] == len) {
+                uint32_t vstart = fn_start + (uint32_t)var_off[i];
+                bool eq = true;
+                for (uint16_t j = 0; j < len; ++j) {
+                    if (src[vstart + j] != src[start + j]) { eq = false; break; }
+                }
+                if (eq) {
+                    var_reg[i] = reg;
+                    return true;
+                }
+            }
+        }
+        if (n_vars >= 16u) return false;
+        var_off[n_vars] = (uint16_t)rel;
+        var_len[n_vars] = (uint8_t)len;
+        var_reg[n_vars] = reg;
+        n_vars++;
+        return true;
+    }
+};
+
+static __device__ __forceinline__ uint8_t gp_tok_to_binop(uint8_t k) {
+    switch (k) {
+    case GT_PIPE:    return 9;  // BitOr
+    case GT_CARET:   return 10; // BitXor
+    case GT_AMP:     return 8;  // BitAnd
+    case GT_EQEQ:    return 14; // CmpEq
+    case GT_NE:      return 15; // CmpNe
+    case GT_LT:      return 16; // CmpLt
+    case GT_LE:      return 17; // CmpLe
+    case GT_GT:      return 18; // CmpGt
+    case GT_GE:      return 19; // CmpGe
+    case GT_SHL:     return 11; // Shl
+    case GT_SHR:     return 12; // Shr
+    case GT_PLUS:    return 3;  // Add
+    case GT_MINUS:   return 4;  // Sub
+    case GT_STAR:    return 5;  // Mul
+    case GT_SLASH:   return 6;  // Div
+    case GT_PERCENT: return 7;  // Rem
+    default:         return 0;
+    }
+}
+
+static __device__ __forceinline__ uint8_t gp_binop_prec(uint8_t op) {
+    if (op == 9) return 1;
+    if (op == 10) return 2;
+    if (op == 8) return 3;
+    if (op >= 14 && op <= 19) return 4;
+    if (op == 11 || op == 12) return 5;
+    if (op == 3 || op == 4) return 6;
+    if (op >= 5 && op <= 7) return 7;
+    return 0;
+}
+
+static __device__ __forceinline__ int gp_parse_expr(GpuParseState &st) {
+    uint8_t val_stk[16];
+    uint8_t op_stk[16];
+    uint8_t vtop = 0;
+    uint8_t otop = 0;
+    uint8_t paren_depth = 0;
+    bool want_operand = true;
+
+    for (;;) {
+        if (want_operand) {
+            if (st.cur.kind == GT_MINUS) {
+                if (otop >= 16u) return -1;
+                op_stk[otop++] = 0xFFu; // unary neg
+                st.advance();
+                continue;
+            }
+            if (st.cur.kind == GT_LPAREN) {
+                if (otop >= 16u) return -1;
+                op_stk[otop++] = 0xFEu; // lparen
+                paren_depth++;
+                st.advance();
+                continue;
+            }
+            int reg = -1;
+            if (st.cur.kind == GT_INT) {
+                int64_t val = 0;
+                if (!gp_parse_int(st.src, st.cur.start, st.cur.len, val)) return -1;
+                reg = st.alloc_reg();
+                if (reg < 0 || !st.emit(1 /*ConstI64*/, (uint16_t)reg, 0, 0, val)) return -1;
+                st.advance();
+            } else if (st.cur.kind == GT_KW_TRUE || st.cur.kind == GT_KW_FALSE) {
+                int64_t val = (st.cur.kind == GT_KW_TRUE) ? 1 : 0;
+                reg = st.alloc_reg();
+                if (reg < 0 || !st.emit(1 /*ConstI64*/, (uint16_t)reg, 0, 0, val)) return -1;
+                st.advance();
+            } else if (st.cur.kind == GT_IDENT) {
+                uint32_t s = st.cur.start;
+                uint16_t l = st.cur.len;
+                st.advance();
+                // Function calls / pointer intrinsics -> CPU fallback
+                if (st.cur.kind == GT_LPAREN) return -1;
+                reg = st.get_var(s, l);
+                if (reg < 0) return -1;
+            } else {
+                return -1;
+            }
+            if (vtop >= 16u) return -1;
+            val_stk[vtop++] = (uint8_t)reg;
+            while (otop > 0u && op_stk[otop - 1u] == 0xFFu) {
+                otop--;
+                int dst = st.alloc_reg();
+                if (dst < 0 || !st.emit(13 /*Neg*/, (uint16_t)dst, val_stk[vtop - 1u], 0, 0)) return -1;
+                val_stk[vtop - 1u] = (uint8_t)dst;
+            }
+            want_operand = false;
+        } else {
+            if (st.cur.kind == GT_RPAREN && paren_depth > 0u) {
+                st.advance();
+                paren_depth--;
+                while (otop > 0u && op_stk[otop - 1u] != 0xFEu) {
+                    uint8_t op = op_stk[--otop];
+                    if (vtop < 2u) return -1;
+                    uint8_t rhs = val_stk[--vtop];
+                    uint8_t lhs = val_stk[--vtop];
+                    int dst = st.alloc_reg();
+                    if (dst < 0 || !st.emit(op, (uint16_t)dst, lhs, rhs, 0)) return -1;
+                    val_stk[vtop++] = (uint8_t)dst;
+                }
+                if (otop == 0u || op_stk[otop - 1u] != 0xFEu) return -1;
+                otop--;
+                while (otop > 0u && op_stk[otop - 1u] == 0xFFu) {
+                    otop--;
+                    int dst = st.alloc_reg();
+                    if (dst < 0 || !st.emit(13 /*Neg*/, (uint16_t)dst, val_stk[vtop - 1u], 0, 0)) return -1;
+                    val_stk[vtop - 1u] = (uint8_t)dst;
+                }
+                continue;
+            }
+            uint8_t bop = gp_tok_to_binop(st.cur.kind);
+            if (bop != 0u) {
+                uint8_t prec = gp_binop_prec(bop);
+                while (otop > 0u && op_stk[otop - 1u] != 0xFEu && gp_binop_prec(op_stk[otop - 1u]) >= prec) {
+                    uint8_t op = op_stk[--otop];
+                    if (vtop < 2u) return -1;
+                    uint8_t rhs = val_stk[--vtop];
+                    uint8_t lhs = val_stk[--vtop];
+                    int dst = st.alloc_reg();
+                    if (dst < 0 || !st.emit(op, (uint16_t)dst, lhs, rhs, 0)) return -1;
+                    val_stk[vtop++] = (uint8_t)dst;
+                }
+                if (otop >= 16u) return -1;
+                op_stk[otop++] = bop;
+                st.advance();
+                want_operand = true;
+            } else {
+                break;
+            }
+        }
+    }
+
+    if (paren_depth != 0u) return -1;
+    while (otop > 0u) {
+        uint8_t op = op_stk[--otop];
+        if (op == 0xFEu || op == 0xFFu || vtop < 2u) return -1;
+        uint8_t rhs = val_stk[--vtop];
+        uint8_t lhs = val_stk[--vtop];
+        int dst = st.alloc_reg();
+        if (dst < 0 || !st.emit(op, (uint16_t)dst, lhs, rhs, 0)) return -1;
+        val_stk[vtop++] = (uint8_t)dst;
+    }
+    if (vtop != 1u) return -1;
+    return (int)val_stk[0];
+}
+
+struct GpuCfFrame {
+    uint8_t kind;  // 0=fn body, 1=if-then, 2=if-else, 3=while
+    uint8_t lbl_a; // if-then: lbl_else; while: lbl_head
+    uint8_t lbl_b; // if-then/if-else: lbl_end; while: lbl_exit
+    uint8_t flags; // bit 0: has_outer_end (from else-if chain)
+};
+
+extern "C" {
+
+__global__ __launch_bounds__(64, 8) void k_parse_fns_gpu(
+    const uint8_t *src,
+    const uint32_t *fn_starts,
+    const uint32_t *fn_ends,
+    uint32_t num_funcs,
+    uint32_t inst_stride,
+    GpuMirFunc *funcs_out,
+    GpuMirInst *insts_out,
+    uint32_t *fail_flag
+) {
+    uint32_t fid = blockIdx.x * blockDim.x + threadIdx.x;
+    if (fid >= num_funcs) return;
+
+    uint32_t fn_start = fn_starts[fid];
+    uint32_t fn_end = fn_ends[fid];
+    if (fn_end < fn_start || (fn_end - fn_start) >= 65535u) {
+        atomicOr(fail_flag, 1u);
+        return;
+    }
+
+    GpuParseState st;
+    st.src = src;
+    st.fn_start = fn_start;
+    st.pos = fn_start;
+    st.end = fn_end + 1u;
+    st.insts = insts_out + (uint64_t)fid * (uint64_t)inst_stride;
+    st.inst_stride = inst_stride;
+    st.n_insts = 0;
+    st.next_reg = 0;
+    st.next_label = 0;
+    st.n_vars = 0;
+    st.advance();
+
+    // Optional `pub`, required `fn <ident> (`
+    if (st.cur.kind == GT_KW_PUB) st.advance();
+    if (st.cur.kind != GT_KW_FN) { atomicOr(fail_flag, 1u); return; }
+    st.advance();
+    if (st.cur.kind != GT_IDENT) { atomicOr(fail_flag, 1u); return; }
+    st.advance();
+    if (st.cur.kind != GT_LPAREN) { atomicOr(fail_flag, 1u); return; }
+    st.advance();
+
+    uint16_t param_count = 0;
+    while (st.cur.kind != GT_RPAREN && st.cur.kind != GT_EOF) {
+        if (st.cur.kind == GT_KW_MUT) st.advance();
+        if (st.cur.kind != GT_IDENT) { atomicOr(fail_flag, 1u); return; }
+        uint32_t pstart = st.cur.start;
+        uint16_t plen = st.cur.len;
+        st.advance();
+        if (st.cur.kind == GT_COLON) {
+            st.advance();
+            if (st.cur.kind != GT_IDENT) { atomicOr(fail_flag, 1u); return; }
+            st.advance();
+        }
+        int reg = st.alloc_reg();
+        if (reg < 0 || !st.set_var(pstart, plen, (uint8_t)reg)
+            || !st.emit(24 /*Param*/, (uint16_t)reg, 0, 0, (int64_t)param_count)) {
+            atomicOr(fail_flag, 1u);
+            return;
+        }
+        param_count++;
+        if (st.cur.kind == GT_COMMA) st.advance();
+        else break;
+    }
+    if (st.cur.kind != GT_RPAREN) { atomicOr(fail_flag, 1u); return; }
+    st.advance();
+
+    if (st.cur.kind == GT_ARROW) {
+        st.advance();
+        if (st.cur.kind != GT_IDENT) { atomicOr(fail_flag, 1u); return; }
+        st.advance();
+    }
+    if (st.cur.kind != GT_LBRACE) { atomicOr(fail_flag, 1u); return; }
+    st.advance();
+
+    GpuCfFrame cf_stk[8];
+    uint8_t cf_top = 0;
+    cf_stk[cf_top++] = { 0, 0, 0, 0 };
+
+    while (cf_top > 0u) {
+        uint8_t k = st.cur.kind;
+        if (k == GT_RBRACE) {
+            st.advance();
+            GpuCfFrame f = cf_stk[--cf_top];
+            if (f.kind == 0u) {
+                break;
+            } else if (f.kind == 3u) { // while
+                if (!st.emit(21 /*Jmp*/, 0, 0, 0, (int64_t)f.lbl_a)
+                    || !st.emit(20 /*Label*/, 0, 0, 0, (int64_t)f.lbl_b)) {
+                    atomicOr(fail_flag, 1u);
+                    return;
+                }
+            } else if (f.kind == 2u) { // if-else
+                if (!st.emit(20 /*Label*/, 0, 0, 0, (int64_t)f.lbl_b)) {
+                    atomicOr(fail_flag, 1u);
+                    return;
+                }
+            } else if (f.kind == 1u) { // if-then
+                if (st.cur.kind == GT_KW_ELSE) {
+                    st.advance();
+                    if (!st.emit(21 /*Jmp*/, 0, 0, 0, (int64_t)f.lbl_b)
+                        || !st.emit(20 /*Label*/, 0, 0, 0, (int64_t)f.lbl_a)) {
+                        atomicOr(fail_flag, 1u);
+                        return;
+                    }
+                    if (st.cur.kind == GT_KW_IF) {
+                        st.advance();
+                        int cond = gp_parse_expr(st);
+                        int lbl_else2 = st.alloc_label();
+                        if (cond < 0 || lbl_else2 < 0
+                            || !st.emit(22 /*BrIfZero*/, 0, (uint16_t)cond, 0, (int64_t)lbl_else2)
+                            || st.cur.kind != GT_LBRACE || cf_top >= 8u) {
+                            atomicOr(fail_flag, 1u);
+                            return;
+                        }
+                        st.advance();
+                        cf_stk[cf_top++] = { 1, (uint8_t)lbl_else2, f.lbl_b, 1 };
+                    } else if (st.cur.kind == GT_LBRACE && cf_top < 8u) {
+                        st.advance();
+                        cf_stk[cf_top++] = { 2, 0, f.lbl_b, 0 };
+                    } else {
+                        atomicOr(fail_flag, 1u);
+                        return;
+                    }
+                } else {
+                    if (!st.emit(20 /*Label*/, 0, 0, 0, (int64_t)f.lbl_a)) {
+                        atomicOr(fail_flag, 1u);
+                        return;
+                    }
+                    if ((f.flags & 1u) && !st.emit(20 /*Label*/, 0, 0, 0, (int64_t)f.lbl_b)) {
+                        atomicOr(fail_flag, 1u);
+                        return;
+                    }
+                }
+            }
+            continue;
+        }
+
+        if (k == GT_KW_LET) {
+            st.advance();
+            if (st.cur.kind == GT_KW_MUT) st.advance();
+            if (st.cur.kind != GT_IDENT) { atomicOr(fail_flag, 1u); return; }
+            uint32_t vstart = st.cur.start;
+            uint16_t vlen = st.cur.len;
+            st.advance();
+            if (st.cur.kind == GT_COLON) {
+                st.advance();
+                if (st.cur.kind != GT_IDENT) { atomicOr(fail_flag, 1u); return; }
+                st.advance();
+            }
+            if (st.cur.kind != GT_EQ) { atomicOr(fail_flag, 1u); return; }
+            st.advance();
+            int val = gp_parse_expr(st);
+            if (val < 0 || st.cur.kind != GT_SEMI) { atomicOr(fail_flag, 1u); return; }
+            st.advance();
+            int dst = st.alloc_reg();
+            if (dst < 0 || !st.emit(2 /*Copy*/, (uint16_t)dst, (uint16_t)val, 0, 0)
+                || !st.set_var(vstart, vlen, (uint8_t)dst)) {
+                atomicOr(fail_flag, 1u);
+                return;
+            }
+            continue;
+        }
+
+        if (k == GT_KW_RETURN) {
+            st.advance();
+            int val = gp_parse_expr(st);
+            if (val < 0) { atomicOr(fail_flag, 1u); return; }
+            if (st.cur.kind == GT_SEMI) st.advance();
+            if (!st.emit(23 /*Ret*/, 0, (uint16_t)val, 0, 0)) {
+                atomicOr(fail_flag, 1u);
+                return;
+            }
+            continue;
+        }
+
+        if (k == GT_KW_IF) {
+            st.advance();
+            int cond = gp_parse_expr(st);
+            int lbl_else = st.alloc_label();
+            int lbl_end = st.alloc_label();
+            if (cond < 0 || lbl_else < 0 || lbl_end < 0
+                || !st.emit(22 /*BrIfZero*/, 0, (uint16_t)cond, 0, (int64_t)lbl_else)
+                || st.cur.kind != GT_LBRACE || cf_top >= 8u) {
+                atomicOr(fail_flag, 1u);
+                return;
+            }
+            st.advance();
+            cf_stk[cf_top++] = { 1, (uint8_t)lbl_else, (uint8_t)lbl_end, 0 };
+            continue;
+        }
+
+        if (k == GT_KW_WHILE) {
+            st.advance();
+            int lbl_head = st.alloc_label();
+            int lbl_exit = st.alloc_label();
+            if (lbl_head < 0 || lbl_exit < 0
+                || !st.emit(20 /*Label*/, 0, 0, 0, (int64_t)lbl_head)) {
+                atomicOr(fail_flag, 1u);
+                return;
+            }
+            int cond = gp_parse_expr(st);
+            if (cond < 0
+                || !st.emit(22 /*BrIfZero*/, 0, (uint16_t)cond, 0, (int64_t)lbl_exit)
+                || st.cur.kind != GT_LBRACE || cf_top >= 8u) {
+                atomicOr(fail_flag, 1u);
+                return;
+            }
+            st.advance();
+            cf_stk[cf_top++] = { 3, (uint8_t)lbl_head, (uint8_t)lbl_exit, 0 };
+            continue;
+        }
+
+        // Assignment: ident (= | += | -= | <op>=) expr ;
+        if (k == GT_IDENT) {
+            uint32_t saved_pos = st.pos;
+            GpuTok saved_cur = st.cur;
+            st.advance();
+            uint8_t nk = st.cur.kind;
+            uint16_t assign_op = 0;
+            if (nk == GT_EQ) {
+                assign_op = 2; // Copy
+                st.advance();
+            } else if (nk == GT_PLUSEQ) {
+                assign_op = 3; // Add
+                st.advance();
+            } else if (nk == GT_MINUSEQ) {
+                assign_op = 4; // Sub
+                st.advance();
+            } else {
+                uint8_t bop = gp_tok_to_binop(nk);
+                if (bop != 0u && bop != 14u && bop != 15u && bop != 16u && bop != 17u && bop != 18u && bop != 19u) {
+                    uint32_t saved_pos2 = st.pos;
+                    GpuTok saved_cur2 = st.cur;
+                    st.advance();
+                    if (st.cur.kind == GT_EQ) {
+                        assign_op = bop;
+                        st.advance();
+                    } else {
+                        st.pos = saved_pos2;
+                        st.cur = saved_cur2;
+                    }
+                }
+            }
+
+            if (assign_op != 0u) {
+                int dst = st.get_var(saved_cur.start, saved_cur.len);
+                int rhs = gp_parse_expr(st);
+                if (dst < 0 || rhs < 0 || st.cur.kind != GT_SEMI) {
+                    atomicOr(fail_flag, 1u);
+                    return;
+                }
+                st.advance();
+                bool ok = (assign_op == 2u)
+                    ? st.emit(2 /*Copy*/, (uint16_t)dst, (uint16_t)rhs, 0, 0)
+                    : st.emit(assign_op, (uint16_t)dst, (uint16_t)dst, (uint16_t)rhs, 0);
+                if (!ok) { atomicOr(fail_flag, 1u); return; }
+                continue;
+            }
+            // Restore and fall through to expression statement
+            st.pos = saved_pos;
+            st.cur = saved_cur;
+        }
+
+        // Expression statement or implicit return before `}`
+        int val = gp_parse_expr(st);
+        if (val < 0) { atomicOr(fail_flag, 1u); return; }
+        if (st.cur.kind == GT_SEMI) {
+            st.advance();
+        } else if (st.cur.kind == GT_RBRACE) {
+            if (!st.emit(23 /*Ret*/, 0, (uint16_t)val, 0, 0)) {
+                atomicOr(fail_flag, 1u);
+                return;
+            }
+        } else {
+            atomicOr(fail_flag, 1u);
+            return;
+        }
+    }
+
+    if (st.cur.kind != GT_EOF) {
+        atomicOr(fail_flag, 1u);
+        return;
+    }
+
+    // Ensure function ends with a Ret (matches gpurustc-frontend)
+    if (st.n_insts == 0u || st.insts[st.n_insts - 1u].op != 23u) {
+        int z = st.alloc_reg();
+        if (z < 0 || !st.emit(1 /*ConstI64*/, (uint16_t)z, 0, 0, 0)
+            || !st.emit(23 /*Ret*/, 0, (uint16_t)z, 0, 0)) {
+            atomicOr(fail_flag, 1u);
+            return;
+        }
+    }
+
+    GpuMirFunc hdr;
+    hdr.inst_offset = fid * inst_stride;
+    hdr.inst_count = st.n_insts;
+    hdr.param_count = param_count;
+    hdr.reg_count = st.next_reg;
+    hdr.flags = 0u;
+    funcs_out[fid] = hdr;
+}
+
+} // extern "C"
