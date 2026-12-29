@@ -5,7 +5,9 @@
 use std::path::PathBuf;
 use std::process::{Command, Stdio};
 
-use gpurustc_codegen::{codegen_module_cpu, optimize_mir_module};
+use gpurustc_codegen::{
+    codegen_module_cpu, optimize_mir_module, write_coff_x64, write_elf64_x86_64,
+};
 use gpurustc_cuda::GpuCompilerContext;
 use gpurustc_frontend::Parser;
 use gpurustc_ir::TargetAbi;
@@ -114,22 +116,31 @@ pub fn run_doctor() -> i32 {
         }
     }
 
+    let driver_lib = if cfg!(windows) {
+        "nvcuda.dll"
+    } else {
+        "libcuda.so.1"
+    };
+
     let gpu_ctx = match &kernel_path {
         Some(path) => match GpuCompilerContext::try_new(path) {
             Ok(ctx) => {
-                println!("CUDA / GPU:    [OK] {} (CUDA Driver API ready)", ctx.device_name);
+                println!(
+                    "CUDA / GPU:    [OK] {} (CUDA Driver API ready via {driver_lib})",
+                    ctx.device_name
+                );
                 Some(ctx)
             }
             Err(reason) => {
                 println!(
-                    "CUDA / GPU:    [FALLBACK] CPU backend active ({reason})"
+                    "CUDA / GPU:    [FALLBACK] CPU backend active ({reason}; expected {driver_lib})"
                 );
                 None
             }
         },
         None => {
             println!(
-                "CUDA / GPU:    [FALLBACK] CPU backend active (kernel binary not found on disk)"
+                "CUDA / GPU:    [FALLBACK] CPU backend active (kernel binary not found on disk; driver={driver_lib})"
             );
             None
         }
@@ -165,6 +176,37 @@ pub fn run_doctor() -> i32 {
             return 1;
         }
     };
+
+    match abi {
+        TargetAbi::Win64 => {
+            let coff = write_coff_x64(&cpu_res);
+            if coff.len() >= 2 && coff[0..2] == 0x8664u16.to_le_bytes() {
+                println!(
+                    "  [OK]   COFF .obj emit: {} B (x86-64 machine 0x8664)",
+                    coff.len()
+                );
+            } else {
+                println!("  [FAIL] COFF .obj emit: invalid x86-64 COFF header");
+                failed = true;
+            }
+        }
+        TargetAbi::SysV => {
+            let elf = write_elf64_x86_64(&cpu_res);
+            let valid_elf64 = elf.len() >= 64
+                && &elf[0..4] == b"\x7fELF"
+                && elf[4] == 2
+                && elf[18..20] == 0x003Eu16.to_le_bytes();
+            if valid_elf64 {
+                println!(
+                    "  [OK]   ELF64 .o emit:  {} B (x86-64 ET_REL, valid ELF64 header)",
+                    elf.len()
+                );
+            } else {
+                println!("  [FAIL] ELF64 .o emit: invalid x86-64 ELF64 header");
+                failed = true;
+            }
+        }
+    }
 
     if let Some(ref gpu) = gpu_ctx {
         match gpu.codegen_module_gpu(&module, abi) {
@@ -219,7 +261,7 @@ pub fn run_doctor() -> i32 {
 
     #[cfg(not(windows))]
     {
-        println!("  [SKIP] In-memory JIT exec is Windows x64 only (x86-64 codegen verified)");
+        println!("  [SKIP] In-memory JIT exec is Windows x64 only (SysV ELF64 .o codegen verified)");
     }
 
     let exe_str = std::env::current_exe()

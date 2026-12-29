@@ -30,13 +30,8 @@ use crate::{codegen_mir_module, mir_import};
 
 /// Returns `true` if `arg` points to a `rustc` executable (`rustc` or `rustc.exe`).
 pub fn is_rustc_binary(arg: &str) -> bool {
-    let p = Path::new(arg);
-    match p.file_name().and_then(|n| n.to_str()) {
-        Some(name) => {
-            name.eq_ignore_ascii_case("rustc") || name.eq_ignore_ascii_case("rustc.exe")
-        }
-        None => false,
-    }
+    let name = arg.rsplit(['/', '\\']).next().unwrap_or("");
+    name.eq_ignore_ascii_case("rustc") || name.eq_ignore_ascii_case("rustc.exe")
 }
 
 /// Returns `true` if `GPURUSTC_MIR_OFFLOAD` is enabled (`1`, `true`, or `yes`).
@@ -292,9 +287,8 @@ pub fn should_offload_mir(rustc_args: &[String]) -> bool {
         }
         if !a.starts_with('-') && a.ends_with(".rs") {
             has_rs_input = true;
-            if Path::new(a)
-                .file_name()
-                .and_then(|n| n.to_str())
+            if a.rsplit(['/', '\\'])
+                .next()
                 .map(|n| n.eq_ignore_ascii_case("build.rs"))
                 .unwrap_or(false)
             {
@@ -581,6 +575,380 @@ pub fn append_summary_log(log_path: &Path, line: &str) -> std::io::Result<()> {
         .append(true)
         .open(log_path)?;
     writeln!(file, "{line}")
+}
+
+/// Parsed per-crate row from a `GPURUSTC_SUMMARY_LOG` NDJSON file.
+#[derive(Debug, Clone, PartialEq)]
+pub struct ParsedSummaryRow {
+    pub crate_name: String,
+    pub rustc_version: String,
+    pub backend: String,
+    pub offloaded_funcs: usize,
+    pub text_bytes: usize,
+    pub obj_bytes: usize,
+    pub mir_parse_ms: f64,
+    pub codegen_ms: f64,
+    pub compile_ms: f64,
+    pub obj_path: String,
+}
+
+/// Aggregated statistics for a multi-crate `GPURUSTC_SUMMARY_LOG` NDJSON file.
+#[derive(Debug, Clone, PartialEq)]
+pub struct SummaryReport {
+    pub rows: Vec<ParsedSummaryRow>,
+    pub total_crates: usize,
+    pub offloaded_crates: usize,
+    pub total_funcs: usize,
+    pub total_text_bytes: usize,
+    pub total_obj_bytes: usize,
+    pub total_compile_ms: f64,
+}
+
+fn skip_json_ws(bytes: &[u8], i: &mut usize) {
+    while *i < bytes.len() && matches!(bytes[*i], b' ' | b'\t' | b'\r' | b'\n') {
+        *i += 1;
+    }
+}
+
+fn parse_json_string(s: &str, i: &mut usize) -> Result<String, String> {
+    let bytes = s.as_bytes();
+    if *i >= bytes.len() || bytes[*i] != b'"' {
+        return Err(format!("expected '\"' at byte offset {}", *i));
+    }
+    *i += 1;
+    let mut out = String::new();
+    while *i < bytes.len() {
+        let b = bytes[*i];
+        if b == b'"' {
+            *i += 1;
+            return Ok(out);
+        }
+        if b == b'\\' {
+            *i += 1;
+            if *i >= bytes.len() {
+                return Err("unterminated escape sequence in JSON string".to_string());
+            }
+            match bytes[*i] {
+                b'"' => {
+                    out.push('"');
+                    *i += 1;
+                }
+                b'\\' => {
+                    out.push('\\');
+                    *i += 1;
+                }
+                b'/' => {
+                    out.push('/');
+                    *i += 1;
+                }
+                b'n' => {
+                    out.push('\n');
+                    *i += 1;
+                }
+                b'r' => {
+                    out.push('\r');
+                    *i += 1;
+                }
+                b't' => {
+                    out.push('\t');
+                    *i += 1;
+                }
+                b'b' => {
+                    out.push('\u{0008}');
+                    *i += 1;
+                }
+                b'f' => {
+                    out.push('\u{000C}');
+                    *i += 1;
+                }
+                b'u' => {
+                    *i += 1;
+                    if *i + 4 > bytes.len() {
+                        return Err("truncated \\uXXXX escape in JSON string".to_string());
+                    }
+                    let hex = &s[*i..*i + 4];
+                    let code = u32::from_str_radix(hex, 16)
+                        .map_err(|_| format!("invalid \\uXXXX escape: \\u{hex}"))?;
+                    if let Some(ch) = char::from_u32(code) {
+                        out.push(ch);
+                    }
+                    *i += 4;
+                }
+                other => {
+                    return Err(format!("unsupported JSON escape '\\{}'", other as char));
+                }
+            }
+        } else {
+            let ch = s[*i..].chars().next().ok_or("unexpected end of string")?;
+            out.push(ch);
+            *i += ch.len_utf8();
+        }
+    }
+    Err("unterminated JSON string".to_string())
+}
+
+fn parse_json_raw_token<'a>(s: &'a str, i: &mut usize) -> Result<&'a str, String> {
+    let bytes = s.as_bytes();
+    let start = *i;
+    while *i < bytes.len() && !matches!(bytes[*i], b',' | b'}' | b' ' | b'\t' | b'\r' | b'\n') {
+        *i += 1;
+    }
+    if *i == start {
+        return Err(format!("expected JSON value at byte offset {start}"));
+    }
+    Ok(&s[start..*i])
+}
+
+/// Parse a single NDJSON object line emitted by `format_summary_ndjson_line`.
+pub fn parse_summary_ndjson_line(line: &str) -> Result<ParsedSummaryRow, String> {
+    let bytes = line.as_bytes();
+    let mut i = 0;
+    skip_json_ws(bytes, &mut i);
+    if i >= bytes.len() || bytes[i] != b'{' {
+        return Err("expected JSON object starting with '{'".to_string());
+    }
+    i += 1;
+
+    let mut crate_name: Option<String> = None;
+    let mut rustc_version = String::new();
+    let mut backend = String::from("unknown");
+    let mut offloaded_funcs: usize = 0;
+    let mut text_bytes: usize = 0;
+    let mut obj_bytes: usize = 0;
+    let mut mir_parse_ms: f64 = 0.0;
+    let mut codegen_ms: f64 = 0.0;
+    let mut compile_ms: Option<f64> = None;
+    let mut obj_path = String::new();
+
+    loop {
+        skip_json_ws(bytes, &mut i);
+        if i >= bytes.len() {
+            return Err("unterminated JSON object (missing '}')".to_string());
+        }
+        if bytes[i] == b'}' {
+            i += 1;
+            break;
+        }
+        let key = parse_json_string(line, &mut i)?;
+        skip_json_ws(bytes, &mut i);
+        if i >= bytes.len() || bytes[i] != b':' {
+            return Err(format!("expected ':' after key '{key}'"));
+        }
+        i += 1;
+        skip_json_ws(bytes, &mut i);
+        if i >= bytes.len() {
+            return Err(format!("missing value for key '{key}'"));
+        }
+
+        if bytes[i] == b'"' {
+            let val = parse_json_string(line, &mut i)?;
+            match key.as_str() {
+                "crate" => crate_name = Some(val),
+                "rustc" => rustc_version = val,
+                "backend" => backend = val,
+                "obj_path" => obj_path = val,
+                _ => {}
+            }
+        } else {
+            let tok = parse_json_raw_token(line, &mut i)?;
+            match key.as_str() {
+                "offloaded_funcs" => {
+                    offloaded_funcs = tok
+                        .parse::<usize>()
+                        .map_err(|_| format!("invalid offloaded_funcs '{tok}'"))?;
+                }
+                "text_bytes" => {
+                    text_bytes = tok
+                        .parse::<usize>()
+                        .map_err(|_| format!("invalid text_bytes '{tok}'"))?;
+                }
+                "obj_bytes" => {
+                    obj_bytes = tok
+                        .parse::<usize>()
+                        .map_err(|_| format!("invalid obj_bytes '{tok}'"))?;
+                }
+                "mir_parse_ms" => {
+                    mir_parse_ms = tok
+                        .parse::<f64>()
+                        .map_err(|_| format!("invalid mir_parse_ms '{tok}'"))?;
+                }
+                "codegen_ms" => {
+                    codegen_ms = tok
+                        .parse::<f64>()
+                        .map_err(|_| format!("invalid codegen_ms '{tok}'"))?;
+                }
+                "compile_ms" => {
+                    compile_ms = Some(
+                        tok.parse::<f64>()
+                            .map_err(|_| format!("invalid compile_ms '{tok}'"))?,
+                    );
+                }
+                _ => {}
+            }
+        }
+
+        skip_json_ws(bytes, &mut i);
+        if i < bytes.len() && bytes[i] == b',' {
+            i += 1;
+        } else if i < bytes.len() && bytes[i] == b'}' {
+            i += 1;
+            break;
+        } else {
+            return Err(format!("expected ',' or '}}' at byte offset {i}"));
+        }
+    }
+
+    skip_json_ws(bytes, &mut i);
+    if i != bytes.len() {
+        return Err(format!("unexpected trailing characters at byte offset {i}"));
+    }
+
+    let crate_name = crate_name.ok_or_else(|| "missing required \"crate\" field".to_string())?;
+    let total_ms = compile_ms.unwrap_or(mir_parse_ms + codegen_ms);
+
+    Ok(ParsedSummaryRow {
+        crate_name,
+        rustc_version,
+        backend,
+        offloaded_funcs,
+        text_bytes,
+        obj_bytes,
+        mir_parse_ms,
+        codegen_ms,
+        compile_ms: total_ms,
+        obj_path,
+    })
+}
+
+/// Parse an entire NDJSON summary log into a `SummaryReport`.
+pub fn parse_summary_ndjson(ndjson: &str) -> Result<SummaryReport, String> {
+    let mut rows = Vec::new();
+    let mut offloaded_crates = 0usize;
+    let mut total_funcs = 0usize;
+    let mut total_text_bytes = 0usize;
+    let mut total_obj_bytes = 0usize;
+    let mut total_compile_ms = 0.0f64;
+
+    for (idx, raw_line) in ndjson.lines().enumerate() {
+        let trimmed = raw_line.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let row = parse_summary_ndjson_line(trimmed)
+            .map_err(|e| format!("NDJSON parse error on line {}: {e}", idx + 1))?;
+        if row.offloaded_funcs > 0 {
+            offloaded_crates += 1;
+        }
+        total_funcs += row.offloaded_funcs;
+        total_text_bytes += row.text_bytes;
+        total_obj_bytes += row.obj_bytes;
+        if row.compile_ms.is_finite() {
+            total_compile_ms += row.compile_ms;
+        }
+        rows.push(row);
+    }
+
+    let total_crates = rows.len();
+    Ok(SummaryReport {
+        rows,
+        total_crates,
+        offloaded_crates,
+        total_funcs,
+        total_text_bytes,
+        total_obj_bytes,
+        total_compile_ms,
+    })
+}
+
+/// Format an NDJSON `GPURUSTC_SUMMARY_LOG` payload as a clean, aligned summary table.
+pub fn summarize_ndjson(ndjson: &str) -> Result<String, String> {
+    let report = parse_summary_ndjson(ndjson)?;
+    if report.rows.is_empty() {
+        return Ok(
+            "gpurustc cargo-stats summary (0 crates)\n(no crate records found in log)\n"
+                .to_string(),
+        );
+    }
+
+    let total_crate_label = format!("TOTAL ({})", report.total_crates);
+    let total_backend_label = format!("{} offloaded", report.offloaded_crates);
+    let total_funcs_str = report.total_funcs.to_string();
+    let total_text_str = report.total_text_bytes.to_string();
+    let total_obj_str = report.total_obj_bytes.to_string();
+    let total_ms_str = format!("{:.3}", report.total_compile_ms);
+
+    let mut w_crate = "Crate".len().max(total_crate_label.len());
+    let mut w_backend = "Backend".len().max(total_backend_label.len());
+    let mut w_funcs = "Funcs".len().max(total_funcs_str.len());
+    let mut w_text = ".text B".len().max(total_text_str.len());
+    let mut w_obj = ".obj B".len().max(total_obj_str.len());
+    let mut w_ms = "Compile ms".len().max(total_ms_str.len());
+
+    let formatted_rows: Vec<(String, String, String, String, String, String)> = report
+        .rows
+        .iter()
+        .map(|r| {
+            let f = r.offloaded_funcs.to_string();
+            let t = r.text_bytes.to_string();
+            let o = r.obj_bytes.to_string();
+            let m = format!("{:.3}", if r.compile_ms.is_finite() { r.compile_ms } else { 0.0 });
+            w_crate = w_crate.max(r.crate_name.len());
+            w_backend = w_backend.max(r.backend.len());
+            w_funcs = w_funcs.max(f.len());
+            w_text = w_text.max(t.len());
+            w_obj = w_obj.max(o.len());
+            w_ms = w_ms.max(m.len());
+            (r.crate_name.clone(), r.backend.clone(), f, t, o, m)
+        })
+        .collect();
+
+    let table_width = w_crate + 2 + w_backend + 2 + w_funcs + 2 + w_text + 2 + w_obj + 2 + w_ms;
+    let eq_rule = "=".repeat(table_width);
+    let dash_rule = "-".repeat(table_width);
+
+    let mut out = String::new();
+    out.push_str(&format!(
+        "gpurustc cargo-stats summary ({} crate{}, {} offloaded)\n",
+        report.total_crates,
+        if report.total_crates == 1 { "" } else { "s" },
+        report.offloaded_crates
+    ));
+    out.push_str(&format!("{eq_rule}\n"));
+    out.push_str(&format!(
+        "{:<w_crate$}  {:<w_backend$}  {:>w_funcs$}  {:>w_text$}  {:>w_obj$}  {:>w_ms$}\n",
+        "Crate", "Backend", "Funcs", ".text B", ".obj B", "Compile ms"
+    ));
+    out.push_str(&format!("{dash_rule}\n"));
+
+    for (c, b, f, t, o, m) in &formatted_rows {
+        out.push_str(&format!(
+            "{:<w_crate$}  {:<w_backend$}  {:>w_funcs$}  {:>w_text$}  {:>w_obj$}  {:>w_ms$}\n",
+            c, b, f, t, o, m
+        ));
+    }
+
+    out.push_str(&format!("{dash_rule}\n"));
+    out.push_str(&format!(
+        "{:<w_crate$}  {:<w_backend$}  {:>w_funcs$}  {:>w_text$}  {:>w_obj$}  {:>w_ms$}\n",
+        total_crate_label,
+        total_backend_label,
+        total_funcs_str,
+        total_text_str,
+        total_obj_str,
+        total_ms_str
+    ));
+    out.push_str(&format!("{eq_rule}\n"));
+    Ok(out)
+}
+
+/// Read an NDJSON file produced by `GPURUSTC_SUMMARY_LOG=<path>` during a
+/// multi-crate `cargo build` and print a clean, aligned summary table.
+pub fn print_summary_log_report(path: &Path) -> Result<(), String> {
+    let content = std::fs::read_to_string(path)
+        .map_err(|e| format!("failed to read summary log '{}': {e}", path.display()))?;
+    let report = summarize_ndjson(&content)?;
+    print!("{report}");
+    Ok(())
 }
 
 fn record_crate_summary(rec: &CrateSummaryRecord<'_>) {
@@ -1023,11 +1391,14 @@ mod tests {
             parse_link_obj_env(Some("yes")),
             Some(LinkObjMode::AutoDiscover)
         );
+        let sample_obj = if cfg!(windows) {
+            r"G:\out\math.gpurustc.obj"
+        } else {
+            "/tmp/out/math.gpurustc.o"
+        };
         assert_eq!(
-            parse_link_obj_env(Some(r"G:\out\math.gpurustc.obj")),
-            Some(LinkObjMode::Explicit(vec![PathBuf::from(
-                r"G:\out\math.gpurustc.obj"
-            )]))
+            parse_link_obj_env(Some(sample_obj)),
+            Some(LinkObjMode::Explicit(vec![PathBuf::from(sample_obj)]))
         );
 
         // Linking invocations
@@ -1132,6 +1503,115 @@ mod tests {
         assert_eq!(lines.len(), 2);
         assert_eq!(lines[0], line1);
         assert_eq!(lines[1], line2);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn summarizes_ndjson_multi_crate_table_and_totals() {
+        let line1 = format_summary_ndjson_line(&CrateSummaryRecord {
+            crate_name: "math_kernel",
+            rustc_version: "1.86.0",
+            backend: "GPU (RTX 4090)",
+            offloaded_funcs: 2,
+            total_text_bytes: 164,
+            obj_bytes: 412,
+            mir_parse_ms: 0.250,
+            codegen_ms: 0.125,
+            obj_path: r"G:\out\math_kernel.gpurustc.obj",
+        });
+        let line2 = format_summary_ndjson_line(&CrateSummaryRecord {
+            crate_name: "dsp_ops",
+            rustc_version: "1.86.0",
+            backend: "GPU (RTX 4090)",
+            offloaded_funcs: 5,
+            total_text_bytes: 512,
+            obj_bytes: 1024,
+            mir_parse_ms: 0.500,
+            codegen_ms: 0.320,
+            obj_path: "/tmp/out/dsp_ops.gpurustc.o",
+        });
+        let line3 = format_summary_ndjson_line(&CrateSummaryRecord {
+            crate_name: "empty_crate",
+            rustc_version: "1.86.0",
+            backend: "CPU",
+            offloaded_funcs: 0,
+            total_text_bytes: 0,
+            obj_bytes: 0,
+            mir_parse_ms: 0.050,
+            codegen_ms: 0.0,
+            obj_path: "",
+        });
+
+        let ndjson = format!("{line1}\n\n{line2}\n{line3}\n");
+        let parsed = parse_summary_ndjson(&ndjson).expect("parse_summary_ndjson");
+        assert_eq!(parsed.total_crates, 3);
+        assert_eq!(parsed.offloaded_crates, 2);
+        assert_eq!(parsed.total_funcs, 7);
+        assert_eq!(parsed.total_text_bytes, 676);
+        assert_eq!(parsed.total_obj_bytes, 1436);
+        assert!((parsed.total_compile_ms - 1.245).abs() < 1e-6);
+        assert_eq!(
+            parsed.rows[0].obj_path,
+            r"G:\out\math_kernel.gpurustc.obj"
+        );
+
+        let table = summarize_ndjson(&ndjson).expect("summarize_ndjson");
+        assert!(table.contains("gpurustc cargo-stats summary (3 crates, 2 offloaded)"));
+        assert!(table.contains("Crate"));
+        assert!(table.contains("Backend"));
+        assert!(table.contains("Funcs"));
+        assert!(table.contains(".text B"));
+        assert!(table.contains(".obj B"));
+        assert!(table.contains("Compile ms"));
+        assert!(table.contains("math_kernel"));
+        assert!(table.contains("dsp_ops"));
+        assert!(table.contains("empty_crate"));
+        assert!(table.contains("TOTAL (3)"));
+        assert!(table.contains("2 offloaded"));
+        assert!(table.contains("676"));
+        assert!(table.contains("1436"));
+        assert!(table.contains("1.245"));
+    }
+
+    #[test]
+    fn summarizes_empty_and_rejects_malformed_ndjson() {
+        let empty = summarize_ndjson("  \n\n\t\n").expect("empty ndjson");
+        assert!(empty.contains("0 crates"));
+
+        let bad_syntax = summarize_ndjson("not json at all\n");
+        assert!(bad_syntax.is_err());
+
+        let missing_crate = summarize_ndjson(r#"{"backend":"CPU","offloaded_funcs":0}"#);
+        assert!(missing_crate.is_err());
+    }
+
+    #[test]
+    fn print_summary_log_report_reads_file_and_errors_on_missing() {
+        let dir = std::env::temp_dir().join(format!(
+            "gpurustc_cargo_stats_test_{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        let log_path = dir.join("build.ndjson");
+
+        let line = format_summary_ndjson_line(&CrateSummaryRecord {
+            crate_name: "demo_lib",
+            rustc_version: "1.86.0",
+            backend: "CPU",
+            offloaded_funcs: 1,
+            total_text_bytes: 96,
+            obj_bytes: 320,
+            mir_parse_ms: 0.120,
+            codegen_ms: 0.080,
+            obj_path: "/tmp/demo_lib.gpurustc.o",
+        });
+        append_summary_log(&log_path, &line).expect("append log");
+
+        assert!(print_summary_log_report(&log_path).is_ok());
+
+        let missing = dir.join("does_not_exist.ndjson");
+        assert!(print_summary_log_report(&missing).is_err());
 
         let _ = std::fs::remove_dir_all(&dir);
     }

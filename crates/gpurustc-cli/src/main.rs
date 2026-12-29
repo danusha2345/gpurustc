@@ -318,7 +318,7 @@ fn collect_rs_files(dir: &Path, out: &mut Vec<PathBuf>) -> Result<(), String> {
 }
 
 fn print_usage() {
-    eprintln!("gpurustc v0.7.0 — GPU-Accelerated Rust Compiler");
+    eprintln!("gpurustc v0.8.0 — GPU-Accelerated Rust Compiler");
     eprintln!("Usage:");
     eprintln!("  gpurustc compile <file.rs> -o <out.obj> [--emit coff|elf] [--backend auto|gpu|cpu|verify] [--no-opt]");
     eprintln!("  gpurustc run <file.rs> --fn <name> [--arg <i64> ...] [--backend auto|gpu|cpu|verify] [--no-opt]");
@@ -327,6 +327,7 @@ fn print_usage() {
     eprintln!("  gpurustc corpus <dir> [--backend auto|gpu|cpu|verify]");
     eprintln!("  gpurustc mir-compile <file.mir> [--fn <name> --arg <i64> ...] [-o <out.obj>] [--emit coff|elf] [--backend auto|gpu|cpu|verify] [--no-opt]");
     eprintln!("  gpurustc doctor");
+    eprintln!("  gpurustc cargo-stats <summary.ndjson>");
     eprintln!("  gpurustc wrap <rustc> <rustc-args...>   (or set RUSTC_WRAPPER=gpurustc)");
 }
 
@@ -361,6 +362,17 @@ fn main() {
     match args[1].as_str() {
         "doctor" => {
             std::process::exit(doctor::run_doctor());
+        }
+        "cargo-stats" => {
+            if args.len() < 3 {
+                eprintln!("ERROR: missing NDJSON summary log path");
+                print_usage();
+                std::process::exit(1);
+            }
+            if let Err(e) = wrapper::print_summary_log_report(Path::new(&args[2])) {
+                eprintln!("ERROR: {e}");
+                std::process::exit(1);
+            }
         }
         "compile" => {
             if args.len() < 3 {

@@ -88,6 +88,7 @@ pub struct GpuCompilerContext {
     k_brace_scan_blocks: Option<CuFunction>,
     k_find_fn_spans: Option<CuFunction>,
     k_parse_fns_gpu: Option<CuFunction>,
+    k_optimize_mir_gpu: Option<CuFunction>,
     k_mir_x86: CuFunction,
     k_mir_x86_small: CuFunction,
     pub device_name: String,
@@ -156,6 +157,7 @@ impl GpuCompilerContext {
                 k_brace_scan_blocks: get_fn("k_brace_scan_blocks").ok(),
                 k_find_fn_spans: get_fn("k_find_fn_spans").ok(),
                 k_parse_fns_gpu: get_fn("k_parse_fns_gpu").ok(),
+                k_optimize_mir_gpu: get_fn("k_optimize_mir_gpu").ok(),
                 k_mir_x86,
                 k_mir_x86_small,
                 api, ctx, module, device_name,
@@ -983,7 +985,8 @@ impl GpuCompilerContext {
                 // Phase 2: VRAM-resident per-function GPU parser (k_parse_fns_gpu)
                 let t1 = std::time::Instant::now();
                 let inst_stride = ((max_span_bytes / 4) + 16).clamp(32, 128);
-                let code_stride = (((inst_stride * 18) + 128 + 15) & !15).min(65520);
+                let bytes_per_inst = if self.k_optimize_mir_gpu.is_some() { 12 } else { 18 };
+                let code_stride = (((inst_stride * bytes_per_inst) + 128 + 15) & !15).min(65520);
 
                 let funcs_bytes = nf * core::mem::size_of::<MirFuncHeader>();
                 let insts_bytes = nf * (inst_stride as usize) * core::mem::size_of::<MirInst>();
@@ -1062,8 +1065,24 @@ impl GpuCompilerContext {
                         return Ok(None);
                     }
 
-                    // Phase 3: Back-to-back VRAM x86-64 codegen (zero MirInst roundtrip)
+                    // Phase 3: Back-to-back VRAM MIR optimizer + x86-64 codegen (zero MirInst roundtrip)
                     let t2 = std::time::Instant::now();
+                    if let Some(k_optimize_mir_gpu) = self.k_optimize_mir_gpu {
+                        let mut p_opt: [*mut c_void; 4] = [
+                            &mut d_funcs as *mut _ as *mut c_void,
+                            &mut d_insts as *mut _ as *mut c_void,
+                            &mut nf_u32 as *mut _ as *mut c_void,
+                            &mut inst_stride_arg as *mut _ as *mut c_void,
+                        ];
+                        let rc = (self.api.cu_launch_kernel)(
+                            k_optimize_mir_gpu, blocks, 1, 1, block_dim, 1, 1,
+                            0, core::ptr::null_mut(), p_opt.as_mut_ptr(), core::ptr::null_mut(),
+                        );
+                        if rc != 0 {
+                            return Err(format!("k_optimize_mir_gpu failed rc={rc}"));
+                        }
+                    }
+
                     let mut abi_u32 = abi as u32;
                     let mut stride_u32 = code_stride;
                     let mut p_cg: [*mut c_void; 7] = [
@@ -1351,5 +1370,68 @@ fn f_bitwise(a: i64, b: i64) -> i64 {
             .compile_source_gpu_e2e(src_for, TargetAbi::Win64)
             .expect("compile_source_gpu_e2e error");
         assert!(res.is_none(), "expected Ok(None) fallback on for loop");
+    }
+
+    #[test]
+    fn gpu_e2e_mir_optimizer_folds_constants_identities_dce_and_preserves_loops() {
+        let fatbin = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("..\\..\\cuda\\gpurustc_kernels.fatbin");
+        let ctx = match GpuCompilerContext::try_new(&fatbin) {
+            Ok(c) => c,
+            Err(e) => {
+                eprintln!("skipping GPU test (no CUDA device / fatbin): {e}");
+                return;
+            }
+        };
+        assert!(
+            ctx.k_optimize_mir_gpu.is_some(),
+            "k_optimize_mir_gpu should be present in rebuilt fatbin"
+        );
+
+        let src = br#"
+pub fn f_fold_and_dce(a: i64, b: i64) -> i64 {
+    let c = (2 + 3) * 4 - (10 / 2) + (17 % 5);
+    let x = (a + 0) * 1;
+    let y = (x ^ 0) | 0;
+    let z = y & -1;
+    let zero1 = b * 0;
+    let zero2 = b & 0;
+    let dead1 = a * 7 + b * 13;
+    let dead2 = dead1 ^ 999;
+    return z + c + zero1 + zero2;
+}
+
+pub fn f_loop_carried(a: i64, b: i64) -> i64 {
+    let mut sum = 0;
+    let mut i = 0;
+    while i < b {
+        let tmp = sum + a;
+        sum = tmp + i;
+        i += 1;
+    }
+    return sum;
+}
+"#;
+
+        let (res, _, _, _) = ctx
+            .compile_source_gpu_e2e(src, TargetAbi::Win64)
+            .expect("compile_source_gpu_e2e error")
+            .expect("expected GPU E2E fast path to succeed");
+
+        assert_eq!(res.func_names, vec!["f_fold_and_dce", "f_loop_carried"]);
+        // c = 20 - 5 + 2 = 17; result = a + 17
+        assert_eq!(jit_eval_i64(&res, 0, 100, 999), 117);
+        assert_eq!(jit_eval_i64(&res, 0, -17, 42), 0);
+        // After constant folding + identities + DCE, f_fold_and_dce should be tiny (< 64 bytes of x86-64!)
+        assert!(
+            res.metas[0].code_len < 64,
+            "expected optimized f_fold_and_dce code_len < 64, got {}",
+            res.metas[0].code_len
+        );
+
+        // f_loop_carried(10, 5) = 5*10 + (0+1+2+3+4) = 60
+        assert_eq!(jit_eval_i64(&res, 1, 10, 5), 60);
+        assert_eq!(jit_eval_i64(&res, 1, 7, 0), 0);
+        assert_eq!(jit_eval_i64(&res, 1, 3, 4), 18);
     }
 }

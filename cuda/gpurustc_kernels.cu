@@ -2337,4 +2337,378 @@ __global__ __launch_bounds__(64, 8) void k_parse_fns_gpu(
     funcs_out[fid] = hdr;
 }
 
+// ============================================================================
+// Phase 2b: VRAM-Resident Per-Function MIR Optimizer (1 thread / fn)
+// Runs in-place on (funcs, insts) between k_parse_fns_gpu and k_mir_to_x86_64_small.
+// Intra-basic-block copy propagation, constant folding, algebraic identities,
+// fixed-point DCE, and in-place compaction. Resets state at Label/Jmp/BrIfZero/
+// Ret/Call/Store barriers so loop-carried variables are never mis-folded.
+// ============================================================================
+static __device__ __forceinline__ void opt_invalidate_reg(
+    uint16_t r,
+    uint64_t &has_const_mask,
+    uint64_t &has_copy_mask,
+    uint8_t *copy_of
+) {
+    if (r < 64u) {
+        uint64_t bit = 1ull << r;
+        has_const_mask &= ~bit;
+        has_copy_mask &= ~bit;
+    }
+    uint64_t m = has_copy_mask;
+    while (m != 0ull) {
+        int j = __ffsll((long long)m) - 1;
+        m &= (m - 1ull);
+        if ((uint16_t)copy_of[j] == r) {
+            has_copy_mask &= ~(1ull << j);
+        }
+    }
+}
+
+__global__ __launch_bounds__(64, 8) void k_optimize_mir_gpu(
+    GpuMirFunc *funcs,
+    GpuMirInst *insts,
+    uint32_t num_funcs,
+    uint32_t inst_stride
+) {
+    uint32_t fid = blockIdx.x * blockDim.x + threadIdx.x;
+    if (fid >= num_funcs) return;
+
+    GpuMirFunc fn = funcs[fid];
+    uint32_t count = fn.inst_count;
+    if (fn.reg_count > 64u || count == 0u || count > inst_stride) return;
+
+    GpuMirInst *fi = insts + fn.inst_offset;
+
+    uint64_t has_const_mask = 0ull;
+    uint64_t has_copy_mask = 0ull;
+    int32_t cval[64];
+    uint8_t copy_of[64];
+
+    // Pass 1: Intra-basic-block copy propagation, constant folding, algebraic identities
+    for (uint32_t k = 0u; k < count; ++k) {
+        GpuMirInst in = fi[k];
+        uint16_t op = in.op;
+        if (op == 0u) continue; // Nop
+
+        if (op == 20u || op == 21u) { // Label, Jmp
+            has_const_mask = 0ull;
+            has_copy_mask = 0ull;
+            continue;
+        }
+
+        // Copy-propagate read operands
+        if (op == 2u || op == 13u || op == 22u || op == 23u || op == 25u
+            || op == 29u || op == 31u || op == 37u || op == 38u) {
+            if (in.lhs < 64u && ((has_copy_mask >> in.lhs) & 1ull)) {
+                in.lhs = (uint16_t)copy_of[in.lhs];
+            }
+        } else if ((op >= 3u && op <= 12u) || (op >= 14u && op <= 19u)
+            || op == 27u || op == 30u || op == 32u
+            || (op >= 33u && op <= 36u) || op == 39u) {
+            if (in.lhs < 64u && ((has_copy_mask >> in.lhs) & 1ull)) {
+                in.lhs = (uint16_t)copy_of[in.lhs];
+            }
+            if (in.rhs < 64u && ((has_copy_mask >> in.rhs) & 1ull)) {
+                in.rhs = (uint16_t)copy_of[in.rhs];
+            }
+        } else if (op == 28u) { // Store64
+            if (in.lhs < 64u && ((has_copy_mask >> in.lhs) & 1ull)) {
+                in.lhs = (uint16_t)copy_of[in.lhs];
+            }
+            if (in.rhs < 64u && ((has_copy_mask >> in.rhs) & 1ull)) {
+                in.rhs = (uint16_t)copy_of[in.rhs];
+            }
+            if (in.dst < 64u && ((has_copy_mask >> in.dst) & 1ull)) {
+                in.dst = (uint16_t)copy_of[in.dst];
+            }
+        }
+
+        // Block barriers that read operands before resetting state
+        if (op == 22u || op == 23u || op == 26u || op == 28u || op == 30u || op == 32u) {
+            has_const_mask = 0ull;
+            has_copy_mask = 0ull;
+            fi[k] = in;
+            continue;
+        }
+        if (op == 25u) { // Arg
+            fi[k] = in;
+            continue;
+        }
+        if (op == 24u || op == 27u || op == 29u || op == 31u) { // Param, Load*
+            opt_invalidate_reg(in.dst, has_const_mask, has_copy_mask, copy_of);
+            fi[k] = in;
+            continue;
+        }
+
+        bool has_l = (in.lhs < 64u) && (((has_const_mask >> in.lhs) & 1ull) != 0ull);
+        bool has_r = (in.rhs < 64u) && (((has_const_mask >> in.rhs) & 1ull) != 0ull);
+        int64_t cl = has_l ? (int64_t)cval[in.lhs] : 0LL;
+        int64_t cr = has_r ? (int64_t)cval[in.rhs] : 0LL;
+
+        bool folded = false;
+        int64_t fval = 0LL;
+        bool simplified_copy = false;
+        uint16_t copy_src = 0u;
+
+        switch (op) {
+        case 1u: // ConstI64
+            folded = true;
+            fval = in.imm;
+            break;
+        case 2u: // Copy
+            if (in.dst == in.lhs) {
+                in.op = 0u; in.dst = 0u; in.lhs = 0u; in.rhs = 0u; in.imm = 0LL;
+                fi[k] = in;
+                continue;
+            }
+            if (has_l) {
+                folded = true;
+                fval = cl;
+            } else {
+                simplified_copy = true;
+                copy_src = in.lhs;
+            }
+            break;
+        case 13u: // Neg
+            if (has_l) {
+                folded = true;
+                fval = (int64_t)(0ull - (uint64_t)cl);
+            }
+            break;
+        case 3u: // Add
+            if (has_l && has_r) {
+                folded = true;
+                fval = (int64_t)((uint64_t)cl + (uint64_t)cr);
+            } else if (has_r && cr == 0LL) {
+                simplified_copy = true;
+                copy_src = in.lhs;
+            } else if (has_l && cl == 0LL) {
+                simplified_copy = true;
+                copy_src = in.rhs;
+            }
+            break;
+        case 4u: // Sub
+            if (has_l && has_r) {
+                folded = true;
+                fval = (int64_t)((uint64_t)cl - (uint64_t)cr);
+            } else if (has_r && cr == 0LL) {
+                simplified_copy = true;
+                copy_src = in.lhs;
+            } else if (in.lhs == in.rhs) {
+                folded = true;
+                fval = 0LL;
+            }
+            break;
+        case 5u: // Mul
+            if (has_l && has_r) {
+                folded = true;
+                fval = (int64_t)((uint64_t)cl * (uint64_t)cr);
+            } else if ((has_r && cr == 0LL) || (has_l && cl == 0LL)) {
+                folded = true;
+                fval = 0LL;
+            } else if (has_r && cr == 1LL) {
+                simplified_copy = true;
+                copy_src = in.lhs;
+            } else if (has_l && cl == 1LL) {
+                simplified_copy = true;
+                copy_src = in.rhs;
+            } else if (has_r && cr == -1LL) {
+                in.op = 13u; in.rhs = 0u; in.imm = 0LL;
+            } else if (has_l && cl == -1LL) {
+                in.op = 13u; in.lhs = in.rhs; in.rhs = 0u; in.imm = 0LL;
+            }
+            break;
+        case 6u: // Div
+            if (has_l && has_r && cr != 0LL && !(cl == (-9223372036854775807LL - 1LL) && cr == -1LL)) {
+                folded = true;
+                fval = cl / cr;
+            } else if (has_r && cr == 1LL) {
+                simplified_copy = true;
+                copy_src = in.lhs;
+            }
+            break;
+        case 7u: // Rem
+            if (has_l && has_r && cr != 0LL && !(cl == (-9223372036854775807LL - 1LL) && cr == -1LL)) {
+                folded = true;
+                fval = cl % cr;
+            } else if (has_r && cr == 1LL) {
+                folded = true;
+                fval = 0LL;
+            }
+            break;
+        case 8u: // BitAnd
+            if (has_l && has_r) {
+                folded = true;
+                fval = cl & cr;
+            } else if ((has_r && cr == 0LL) || (has_l && cl == 0LL)) {
+                folded = true;
+                fval = 0LL;
+            } else if (has_r && cr == -1LL) {
+                simplified_copy = true;
+                copy_src = in.lhs;
+            } else if (has_l && cl == -1LL) {
+                simplified_copy = true;
+                copy_src = in.rhs;
+            } else if (in.lhs == in.rhs) {
+                simplified_copy = true;
+                copy_src = in.lhs;
+            }
+            break;
+        case 9u: // BitOr
+            if (has_l && has_r) {
+                folded = true;
+                fval = cl | cr;
+            } else if (has_r && cr == 0LL) {
+                simplified_copy = true;
+                copy_src = in.lhs;
+            } else if (has_l && cl == 0LL) {
+                simplified_copy = true;
+                copy_src = in.rhs;
+            } else if ((has_r && cr == -1LL) || (has_l && cl == -1LL)) {
+                folded = true;
+                fval = -1LL;
+            } else if (in.lhs == in.rhs) {
+                simplified_copy = true;
+                copy_src = in.lhs;
+            }
+            break;
+        case 10u: // BitXor
+            if (has_l && has_r) {
+                folded = true;
+                fval = cl ^ cr;
+            } else if (has_r && cr == 0LL) {
+                simplified_copy = true;
+                copy_src = in.lhs;
+            } else if (has_l && cl == 0LL) {
+                simplified_copy = true;
+                copy_src = in.rhs;
+            } else if (in.lhs == in.rhs) {
+                folded = true;
+                fval = 0LL;
+            }
+            break;
+        case 11u: // Shl
+            if (has_l && has_r) {
+                folded = true;
+                fval = (int64_t)((uint64_t)cl << ((uint32_t)cr & 63u));
+            } else if (has_r && (cr & 63LL) == 0LL) {
+                simplified_copy = true;
+                copy_src = in.lhs;
+            } else if (has_l && cl == 0LL) {
+                folded = true;
+                fval = 0LL;
+            }
+            break;
+        case 12u: // Shr (arithmetic)
+            if (has_l && has_r) {
+                uint32_t sh = (uint32_t)cr & 63u;
+                folded = true;
+                fval = (cl >= 0LL)
+                    ? (int64_t)((uint64_t)cl >> sh)
+                    : (int64_t)(~((~(uint64_t)cl) >> sh));
+            } else if (has_r && (cr & 63LL) == 0LL) {
+                simplified_copy = true;
+                copy_src = in.lhs;
+            } else if (has_l && cl == 0LL) {
+                folded = true;
+                fval = 0LL;
+            }
+            break;
+        case 14u: case 15u: case 16u: case 17u: case 18u: case 19u: // CmpEq..CmpGe
+            if (has_l && has_r) {
+                bool cond = (op == 14u) ? (cl == cr)
+                    : (op == 15u) ? (cl != cr)
+                    : (op == 16u) ? (cl < cr)
+                    : (op == 17u) ? (cl <= cr)
+                    : (op == 18u) ? (cl > cr)
+                    : (cl >= cr);
+                folded = true;
+                fval = cond ? 1LL : 0LL;
+            }
+            break;
+        default:
+            break;
+        }
+
+        if (folded) {
+            opt_invalidate_reg(in.dst, has_const_mask, has_copy_mask, copy_of);
+            if (in.dst < 64u && fval >= -2147483648LL && fval <= 2147483647LL) {
+                has_const_mask |= (1ull << in.dst);
+                cval[in.dst] = (int32_t)fval;
+            }
+            in.op = 1u; in.lhs = 0u; in.rhs = 0u; in.imm = fval;
+            fi[k] = in;
+        } else if (simplified_copy) {
+            if (in.dst == copy_src) {
+                in.op = 0u; in.dst = 0u; in.lhs = 0u; in.rhs = 0u; in.imm = 0LL;
+                fi[k] = in;
+            } else {
+                opt_invalidate_reg(in.dst, has_const_mask, has_copy_mask, copy_of);
+                if (in.dst < 64u && copy_src < 64u) {
+                    has_copy_mask |= (1ull << in.dst);
+                    copy_of[in.dst] = (uint8_t)copy_src;
+                }
+                in.op = 2u; in.lhs = copy_src; in.rhs = 0u; in.imm = 0LL;
+                fi[k] = in;
+            }
+        } else {
+            opt_invalidate_reg(in.dst, has_const_mask, has_copy_mask, copy_of);
+            fi[k] = in;
+        }
+    }
+
+    // Pass 2: Fixed-point dead-instruction elimination (up to 4 iterations)
+    for (int iter = 0; iter < 4; ++iter) {
+        uint64_t used_mask = 0ull;
+        for (uint32_t k = 0u; k < count; ++k) {
+            GpuMirInst in = fi[k];
+            uint16_t op = in.op;
+            if (op == 0u || op == 1u || op == 20u || op == 21u || op == 24u || op == 26u) {
+                continue;
+            }
+            if (op == 2u || op == 13u || op == 22u || op == 23u || op == 25u
+                || op == 29u || op == 31u || op == 37u || op == 38u) {
+                if (in.lhs < 64u) used_mask |= (1ull << in.lhs);
+            } else if ((op >= 3u && op <= 12u) || (op >= 14u && op <= 19u)
+                || op == 27u || op == 30u || op == 32u
+                || (op >= 33u && op <= 36u) || op == 39u) {
+                if (in.lhs < 64u) used_mask |= (1ull << in.lhs);
+                if (in.rhs < 64u) used_mask |= (1ull << in.rhs);
+            } else if (op == 28u) { // Store64
+                if (in.lhs < 64u) used_mask |= (1ull << in.lhs);
+                if (in.rhs < 64u) used_mask |= (1ull << in.rhs);
+                if (in.dst < 64u) used_mask |= (1ull << in.dst);
+            }
+        }
+
+        bool changed = false;
+        for (uint32_t k = 0u; k < count; ++k) {
+            GpuMirInst in = fi[k];
+            uint16_t op = in.op;
+            bool is_pure = (op == 1u || op == 2u || op == 3u || op == 4u || op == 5u
+                || (op >= 8u && op <= 19u)
+                || (op >= 33u && op <= 39u));
+            if (is_pure && in.dst < 64u && (((used_mask >> in.dst) & 1ull) == 0ull)) {
+                fi[k].op = 0u;
+                changed = true;
+            }
+        }
+        if (!changed) break;
+    }
+
+    // Pass 3: Compact non-Nop instructions in-place and update inst_count
+    uint32_t write_idx = 0u;
+    for (uint32_t k = 0u; k < count; ++k) {
+        GpuMirInst in = fi[k];
+        if (in.op != 0u) {
+            if (write_idx != k) {
+                fi[write_idx] = in;
+            }
+            write_idx++;
+        }
+    }
+    funcs[fid].inst_count = write_idx;
+}
+
 } // extern "C"

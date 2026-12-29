@@ -8,27 +8,28 @@ Rust compilation is notoriously CPU-bound: LLVM spends most of its time sequenti
 
 `gpurustc` puts your GPU to work on the massively parallel parts of Rust compilation:
 
-- **500×–1,400× faster codegen throughput on massive function sets:** compiles **900,000 LOC (100,000 functions → 116.8 MB of native x86-64 machine code) in `28.68 ms` (`31.38M LOC/s`)** 100% inside GPU VRAM on an RTX 3090 — **571× faster than `rustc -O3`** and **1,424× faster than `rustc -O0`** on 20K functions (`6.41 ms`).
+- **680×–1,700× faster codegen throughput on massive function sets:** compiles and optimizes **900,000 LOC (100,000 functions → 81.6 MB of native x86-64 machine code) in `24.92 ms` (`36.11M LOC/s`)** 100% inside GPU VRAM on an RTX 3090 — **687× faster than `rustc -O3`** and **1,712× faster than `rustc -O0`** on 20K functions (`5.33 ms`).
 - **Instant codebase lexing & analysis (`83.9M LOC/s`):** scans real production Rust repositories (`ripgrep` + `tokio`, 931 files, 256K LOC) in **`3.06 ms`** directly in VRAM.
 - **Faster debug-tier execution than `rustc -O0`:** GPU-side loop-weighted register allocation (11 Win64 / 9 SysV physical registers) + MIR optimizer produces native x86-64 that runs **1.45×–2.77× faster than `rustc -O0`** on crypto (`sha256_mix`) and video (`dct_sad_4x4`) kernels — while compiling in milliseconds.
 - **Works on ANY NVIDIA GPU:** ships a single universal fatbin (`sm_75` Turing through `sm_120` Blackwell + embedded `compute_75` PTX fallback) loaded dynamically via `nvcuda.dll` / `libcuda.so.1` with zero CUDA Toolkit runtime dependency.
 - **Works with ANY installed Rust version:** plugs into `cargo` via `RUSTC_WRAPPER=gpurustc` (`stable`, `beta`, `nightly`, `1.75`..`1.100+`) without fragile `rustc_driver` internal ABI coupling, with automatic fallback to `rustc` for unsupported functions.
 - **Bit-exact verification built in:** `--backend verify` checks GPU lexing and every emitted x86-64 machine instruction byte-for-byte against the CPU reference oracle.
 
-> **Current status (`v0.7.0`):** Working experimental GPU-resident compiler & `rustc --emit=mir` CUDA codegen backend. Supports 100% VRAM end-to-end compilation (`k_parse_fns_gpu` + `k_mir_to_x86_64_small`), `i64`/`u64`/`i32`/`u32`/`u16`/`u8`/`bool`, IEEE-754 `f64` (SSE2), SROA structs/tuples, `&[u8]`/`&[u32]`/`&[i64]`/`&str` slices, loops, recursion, calls, real `rustc` COFF (`.obj`) / ELF64 (`.o`) linking, and Win64 JIT. Full `cargo` crate replacement (generics, traits, full stdlib) is actively being expanded wave by wave.
+> **Current status (`v0.8.0`):** Working experimental 100% VRAM-resident GPU compiler & `rustc --emit=mir` CUDA codegen backend. Supports end-to-end VRAM compilation (`k_parse_fns_gpu` → `k_optimize_mir_gpu` → `k_mir_to_x86_64_small`), `i64`/`u64`/`i32`/`u32`/`u16`/`u8`/`bool`, IEEE-754 `f64` (SSE2), SROA structs/tuples/`Option<T>`/`Result<T, E>`/enums, `&[u8]`/`&[u32]`/`&[i64]`/`&str` slices, `checked_*`/ASCII/bit intrinsics, real `rustc` COFF (`.obj`) / ELF64 (`.o`) linking, `gpurustc doctor`, and `gpurustc cargo-stats`. Offloads **37 real functions** across 7 crates (`regex_syntax`, `memchr`, `core_detect`, `shlex`, `anyhow`, `scopeguard`, `zmij`) during a live `cargo check` of `ripgrep`.
 
 ---
 
-## Verified Benchmarks (RTX 3090, `v0.7.0`)
+## Verified Benchmarks (RTX 3090, `v0.8.0`)
 
 Measured live on NVIDIA GeForce RTX 3090 vs `rustc 1.100.1` (AMD EPYC 64-core host):
 
 | Workload | Size | `gpurustc` (RTX 3090) | Baseline / Notes |
 | --- | --- | --- | --- |
-| **Scale compile (20K funcs, 100% VRAM E2E)** | 180K LOC (3.25 MB) | **6.41 ms** (`28.07M LOC/s`) | **571×** faster than `rustc -O3` (`3,661 ms`), **1,424×** faster than `rustc -O0` (`9,126 ms`); `lex 1.82 ms`, `GPU parse 1.75 ms`, `codegen 2.84 ms` (`7.84 GB/s`) |
-| **Scale compile (100K funcs, 100% VRAM E2E)** | 900K LOC (16.29 MB) | **28.68 ms** (`31.38M LOC/s`) | `116.8 MB` x86-64 emitted (`lex 7.82 ms`, `GPU parse 7.62 ms`, `codegen 13.24 ms` @ **`8.41 GB/s`**, 0 CUDA spills) |
+| **Scale compile (20K funcs, 100% VRAM E2E)** | 180K LOC (3.25 MB) | **5.33 ms** (`33.75M LOC/s`) | **687×** faster than `rustc -O3` (`3,661 ms`), **1,712×** faster than `rustc -O0` (`9,126 ms`); `lex 1.76 ms`, `GPU parse 1.42 ms`, `GPU opt+codegen 2.16 ms` (`7.20 GB/s`) |
+| **Scale compile (100K funcs, 100% VRAM E2E)** | 900K LOC (16.29 MB) | **24.92 ms** (`36.11M LOC/s`) | `81.6 MB` optimized x86-64 (−30% size via `k_optimize_mir_gpu`; `lex 7.49 ms`, `GPU parse 6.81 ms`, `opt+codegen 10.62 ms` @ **`7.33 GB/s`**, 0 CUDA spills) |
 | **Real corpus (`ripgrep` + `tokio`)** | 931 files, 256,624 LOC (8.15 MB) | **3.06 ms** (`83.91M LOC/s`, `2,665 MB/s`) | 3-pass Blelloch DFA + VRAM token/keyword stats (zero `states` D2H) |
 | **Real corpus (`ripgrep` verify)** | 107 files, 58,541 LOC (1.95 MB) | **1.31 ms** (`44.53M LOC/s`, `1,486 MB/s`) | `--backend verify`: 100% byte-for-byte + stats parity with CPU |
+| **Real `rustc --emit=mir` (`Option`/`checked_*`)** | `rustc 1.100.1` MIR | **bit-exact GPU verify** | `option_checked_mix(10, 5) = 25`; live `ripgrep` `cargo check` offloads **37 funcs** (`4,106 B .text`, +37% funcs / +57% `.text`) |
 | **Real `rustc --emit=mir` (SROA struct)** | `rustc 1.100.1` MIR | **0.62 ms** GPU codegen | `--backend verify` bit-exact `struct Acc` state machine (`sroa_state_machine(16)=389`) |
 | **Real `rustc --emit=mir` (`f64` SSE2)** | `rustc 1.100.1` MIR | **0.91 ms** GPU codegen | `--backend verify` bit-exact IEEE-754 `f64` (`addsd`/`subsd`/`mulsd`/`divsd`/`ucomisd` NaN-safe) |
 | **Real `rustc --emit=mir` (`sha256_mix`)** | `rustc 1.100.1` MIR | **10.16 ms** GPU codegen | `--backend verify` bit-exact; generated code runs **1.45× faster than `rustc -O0`** (`4.95 ms` vs `7.17 ms`) |

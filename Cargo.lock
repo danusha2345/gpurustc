@@ -4,7 +4,7 @@ version = 4
 
 [[package]]
 name = "gpurustc-cli"
-version = "0.7.0"
+version = "0.8.0"
 dependencies = [
  "gpurustc-codegen",
  "gpurustc-cuda",
@@ -15,21 +15,21 @@ dependencies = [
 
 [[package]]
 name = "gpurustc-codegen"
-version = "0.7.0"
+version = "0.8.0"
 dependencies = [
  "gpurustc-ir",
 ]
 
 [[package]]
 name = "gpurustc-cuda"
-version = "0.7.0"
+version = "0.8.0"
 dependencies = [
  "gpurustc-ir",
 ]
 
 [[package]]
 name = "gpurustc-frontend"
-version = "0.7.0"
+version = "0.8.0"
 dependencies = [
  "gpurustc-ir",
  "gpurustc-lexer",
@@ -37,11 +37,11 @@ dependencies = [
 
 [[package]]
 name = "gpurustc-ir"
-version = "0.7.0"
+version = "0.8.0"
 
 [[package]]
 name = "gpurustc-lexer"
-version = "0.7.0"
+version = "0.8.0"
 dependencies = [
  "gpurustc-ir",
 ]
