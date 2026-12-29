@@ -35,6 +35,15 @@ static __device__ __forceinline__ DfaTrans dfa_for_byte(uint8_t b) {
     return r;
 }
 
+static __device__ __forceinline__ DfaTrans dfa_identity() {
+    DfaTrans r;
+    #pragma unroll
+    for (int s = 0; s < 9; ++s) {
+        r.t[s] = (uint8_t)s;
+    }
+    return r;
+}
+
 static __device__ __forceinline__ DfaTrans dfa_compose(DfaTrans a, DfaTrans b) {
     DfaTrans r;
     #pragma unroll
@@ -44,29 +53,148 @@ static __device__ __forceinline__ DfaTrans dfa_compose(DfaTrans a, DfaTrans b) {
     return r;
 }
 
-__global__ void k_dfa_monoid_init(const uint8_t *src, DfaTrans *out, uint32_t n) {
-    uint32_t i = blockIdx.x * blockDim.x + threadIdx.x;
-    if (i < n) {
-        out[i] = dfa_for_byte(src[i]);
+// 256-thread block inclusive prefix scan over DfaTrans in shared memory.
+// Preserves exact left-to-right non-commutative composition order.
+static __device__ __forceinline__ DfaTrans block_inclusive_scan_256(
+    DfaTrans val,
+    DfaTrans s_buf[2][256],
+    uint32_t tid
+) {
+    int cur = 0;
+    s_buf[0][tid] = val;
+    __syncthreads();
+    #pragma unroll
+    for (uint32_t offset = 1; offset < 256; offset <<= 1) {
+        int nxt = cur ^ 1;
+        DfaTrans v = s_buf[cur][tid];
+        if (tid >= offset) {
+            v = dfa_compose(s_buf[cur][tid - offset], v);
+        }
+        s_buf[nxt][tid] = v;
+        __syncthreads();
+        cur = nxt;
+    }
+    return s_buf[cur][tid];
+}
+
+// Pass 1: Each 256-thread block loads 1024 bytes coalesced (4 bytes/thread),
+// reduces its 4 bytes in registers, runs a 256-element shared-memory scan,
+// and writes the block's total DfaTrans to block_totals[blockIdx.x].
+__global__ void k_dfa_block_scan(
+    const uint8_t *src,
+    DfaTrans *block_totals,
+    uint32_t n
+) {
+    __shared__ uint8_t s_src[1024];
+    __shared__ DfaTrans s_buf[2][256];
+
+    uint32_t tid = threadIdx.x;
+    uint32_t base = blockIdx.x * 1024u;
+
+    // Coalesced load of 1024 bytes into shared memory
+    #pragma unroll
+    for (uint32_t k = 0; k < 4; ++k) {
+        uint32_t off = tid + k * 256u;
+        uint32_t idx = base + off;
+        s_src[off] = (idx < n) ? src[idx] : 0;
+    }
+    __syncthreads();
+
+    // Compose 4 consecutive bytes per thread in registers
+    uint32_t local_off = tid * 4u;
+    DfaTrans acc = dfa_identity();
+    #pragma unroll
+    for (uint32_t k = 0; k < 4; ++k) {
+        if (base + local_off + k < n) {
+            acc = dfa_compose(acc, dfa_for_byte(s_src[local_off + k]));
+        }
+    }
+
+    DfaTrans scanned = block_inclusive_scan_256(acc, s_buf, tid);
+    if (tid == 255) {
+        block_totals[blockIdx.x] = scanned;
     }
 }
 
-__global__ void k_dfa_monoid_step(const DfaTrans *in_buf, DfaTrans *out_buf, uint32_t n, uint32_t step) {
-    uint32_t i = blockIdx.x * blockDim.x + threadIdx.x;
-    if (i < n) {
-        DfaTrans cur = in_buf[i];
-        if (i >= step) {
-            out_buf[i] = dfa_compose(in_buf[i - step], cur);
-        } else {
-            out_buf[i] = cur;
+// Pass 2: Single-block (256 threads) inclusive prefix scan over block_totals[0..num_blocks].
+__global__ void k_dfa_scan_blocks(
+    DfaTrans *block_totals,
+    uint32_t num_blocks
+) {
+    __shared__ DfaTrans s_buf[2][256];
+
+    uint32_t tid = threadIdx.x;
+    uint32_t chunk = (num_blocks + 255u) / 256u;
+    uint32_t start = tid * chunk;
+    uint32_t end = start + chunk;
+    if (end > num_blocks) end = num_blocks;
+
+    DfaTrans acc = dfa_identity();
+    for (uint32_t i = start; i < end; ++i) {
+        acc = dfa_compose(acc, block_totals[i]);
+        block_totals[i] = acc;
+    }
+
+    block_inclusive_scan_256(acc, s_buf, tid);
+
+    if (tid > 0 && start < end) {
+        DfaTrans prefix = s_buf[0][tid - 1];
+        for (uint32_t i = start; i < end; ++i) {
+            block_totals[i] = dfa_compose(prefix, block_totals[i]);
         }
     }
 }
 
-__global__ void k_dfa_extract_states(const DfaTrans *trans, uint8_t *states, uint32_t n) {
-    uint32_t i = blockIdx.x * blockDim.x + threadIdx.x;
-    if (i < n) {
-        states[i] = trans[i].t[0];
+// Pass 3: Each 256-thread block applies block_totals[blockIdx.x - 1] (initial state)
+// across its 1024 bytes via shared-memory scan and writes final uint8_t states[i] coalesced.
+__global__ void k_dfa_apply_prefix(
+    const uint8_t *src,
+    const DfaTrans *block_totals,
+    uint8_t *states,
+    uint32_t n
+) {
+    __shared__ uint8_t s_src[1024];
+    __shared__ uint8_t s_out[1024];
+    __shared__ DfaTrans s_buf[2][256];
+
+    uint32_t tid = threadIdx.x;
+    uint32_t base = blockIdx.x * 1024u;
+
+    // Coalesced load of 1024 bytes
+    #pragma unroll
+    for (uint32_t k = 0; k < 4; ++k) {
+        uint32_t off = tid + k * 256u;
+        uint32_t idx = base + off;
+        s_src[off] = (idx < n) ? src[idx] : 0;
+    }
+    __syncthreads();
+
+    uint32_t local_off = tid * 4u;
+    DfaTrans t0 = (base + local_off + 0 < n) ? dfa_for_byte(s_src[local_off + 0]) : dfa_identity();
+    DfaTrans t1 = (base + local_off + 1 < n) ? dfa_for_byte(s_src[local_off + 1]) : dfa_identity();
+    DfaTrans t2 = (base + local_off + 2 < n) ? dfa_for_byte(s_src[local_off + 2]) : dfa_identity();
+    DfaTrans t3 = (base + local_off + 3 < n) ? dfa_for_byte(s_src[local_off + 3]) : dfa_identity();
+
+    DfaTrans acc = dfa_compose(dfa_compose(t0, t1), dfa_compose(t2, t3));
+    block_inclusive_scan_256(acc, s_buf, tid);
+
+    uint8_t init_state = (blockIdx.x == 0) ? 0u : block_totals[blockIdx.x - 1].t[0];
+    uint8_t st = (tid == 0) ? init_state : s_buf[0][tid - 1].t[init_state];
+
+    st = t0.t[st]; s_out[local_off + 0] = st;
+    st = t1.t[st]; s_out[local_off + 1] = st;
+    st = t2.t[st]; s_out[local_off + 2] = st;
+    st = t3.t[st]; s_out[local_off + 3] = st;
+    __syncthreads();
+
+    // Coalesced store of 1024 final states
+    #pragma unroll
+    for (uint32_t k = 0; k < 4; ++k) {
+        uint32_t off = tid + k * 256u;
+        uint32_t idx = base + off;
+        if (idx < n) {
+            states[idx] = s_out[off];
+        }
     }
 }
 
@@ -306,6 +434,74 @@ __global__ void k_mir_to_x86_64(
             emit_load_rax(buf, pos, stride_bytes, in.lhs, err);
             emit_u8(buf, pos, stride_bytes, 0x48, err); emit_u8(buf, pos, stride_bytes, 0x89, err); emit_u8(buf, pos, stride_bytes, 0xEC, err);
             emit_u8(buf, pos, stride_bytes, 0x5D, err); emit_u8(buf, pos, stride_bytes, 0xC3, err);
+            break;
+        case 25: { // Arg (lhs=reg, imm=arg_idx 0..3)
+            int32_t disp = slot_disp(in.lhs);
+            if (abi == 0) { // Win64: rcx, rdx, r8, r9
+                if (in.imm == 0) {
+                    emit_u8(buf, pos, stride_bytes, 0x48, err); emit_u8(buf, pos, stride_bytes, 0x8B, err); emit_u8(buf, pos, stride_bytes, 0x8D, err);
+                    emit_i32(buf, pos, stride_bytes, disp, err);
+                } else if (in.imm == 1) {
+                    emit_u8(buf, pos, stride_bytes, 0x48, err); emit_u8(buf, pos, stride_bytes, 0x8B, err); emit_u8(buf, pos, stride_bytes, 0x95, err);
+                    emit_i32(buf, pos, stride_bytes, disp, err);
+                } else if (in.imm == 2) {
+                    emit_u8(buf, pos, stride_bytes, 0x4C, err); emit_u8(buf, pos, stride_bytes, 0x8B, err); emit_u8(buf, pos, stride_bytes, 0x85, err);
+                    emit_i32(buf, pos, stride_bytes, disp, err);
+                } else if (in.imm == 3) {
+                    emit_u8(buf, pos, stride_bytes, 0x4C, err); emit_u8(buf, pos, stride_bytes, 0x8B, err); emit_u8(buf, pos, stride_bytes, 0x8D, err);
+                    emit_i32(buf, pos, stride_bytes, disp, err);
+                } else {
+                    err = 3;
+                }
+            } else { // SysV: rdi, rsi, rdx, rcx
+                if (in.imm == 0) {
+                    emit_u8(buf, pos, stride_bytes, 0x48, err); emit_u8(buf, pos, stride_bytes, 0x8B, err); emit_u8(buf, pos, stride_bytes, 0xBD, err);
+                    emit_i32(buf, pos, stride_bytes, disp, err);
+                } else if (in.imm == 1) {
+                    emit_u8(buf, pos, stride_bytes, 0x48, err); emit_u8(buf, pos, stride_bytes, 0x8B, err); emit_u8(buf, pos, stride_bytes, 0xB5, err);
+                    emit_i32(buf, pos, stride_bytes, disp, err);
+                } else if (in.imm == 2) {
+                    emit_u8(buf, pos, stride_bytes, 0x48, err); emit_u8(buf, pos, stride_bytes, 0x8B, err); emit_u8(buf, pos, stride_bytes, 0x95, err);
+                    emit_i32(buf, pos, stride_bytes, disp, err);
+                } else if (in.imm == 3) {
+                    emit_u8(buf, pos, stride_bytes, 0x48, err); emit_u8(buf, pos, stride_bytes, 0x8B, err); emit_u8(buf, pos, stride_bytes, 0x8D, err);
+                    emit_i32(buf, pos, stride_bytes, disp, err);
+                } else {
+                    err = 3;
+                }
+            }
+            break;
+        }
+        case 26: { // Call (dst=ret_reg, imm=target_func_idx)
+            if (in.imm < 0 || (uint64_t)in.imm >= (uint64_t)num_funcs) {
+                err = 7;
+                break;
+            }
+            if (abi == 0) { // Win64: sub rsp, 32
+                emit_u8(buf, pos, stride_bytes, 0x48, err); emit_u8(buf, pos, stride_bytes, 0x83, err); emit_u8(buf, pos, stride_bytes, 0xEC, err); emit_u8(buf, pos, stride_bytes, 0x20, err);
+            }
+            emit_u8(buf, pos, stride_bytes, 0xE8, err);
+            uint32_t call_patch_pos = pos;
+            int32_t rel = (int32_t)((uint32_t)in.imm * stride_bytes) - (int32_t)(base_off + call_patch_pos + 4u);
+            emit_i32(buf, pos, stride_bytes, rel, err);
+            if (abi == 0) { // Win64: add rsp, 32
+                emit_u8(buf, pos, stride_bytes, 0x48, err); emit_u8(buf, pos, stride_bytes, 0x83, err); emit_u8(buf, pos, stride_bytes, 0xC4, err); emit_u8(buf, pos, stride_bytes, 0x20, err);
+            }
+            emit_store_rax(buf, pos, stride_bytes, in.dst, err);
+            break;
+        }
+        case 27: // Load64 (dst, lhs=base_ptr_reg, rhs=index_reg)
+            emit_load_rax(buf, pos, stride_bytes, in.lhs, err);
+            emit_load_rcx(buf, pos, stride_bytes, in.rhs, err);
+            emit_u8(buf, pos, stride_bytes, 0x48, err); emit_u8(buf, pos, stride_bytes, 0x8B, err); emit_u8(buf, pos, stride_bytes, 0x04, err); emit_u8(buf, pos, stride_bytes, 0xC8, err);
+            emit_store_rax(buf, pos, stride_bytes, in.dst, err);
+            break;
+        case 28: // Store64 (dst=val_reg, lhs=base_ptr_reg, rhs=index_reg)
+            emit_load_rax(buf, pos, stride_bytes, in.lhs, err);
+            emit_load_rcx(buf, pos, stride_bytes, in.rhs, err);
+            emit_u8(buf, pos, stride_bytes, 0x48, err); emit_u8(buf, pos, stride_bytes, 0x8D, err); emit_u8(buf, pos, stride_bytes, 0x04, err); emit_u8(buf, pos, stride_bytes, 0xC8, err);
+            emit_load_rcx(buf, pos, stride_bytes, in.dst, err);
+            emit_u8(buf, pos, stride_bytes, 0x48, err); emit_u8(buf, pos, stride_bytes, 0x89, err); emit_u8(buf, pos, stride_bytes, 0x08, err);
             break;
         default:
             err = 6;

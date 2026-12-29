@@ -113,6 +113,10 @@ pub enum MirOp {
     BrIfZero = 22,  // if lhs == 0 jump to label id = imm
     Ret = 23,       // return lhs
     Param = 24,     // dst = arg[imm] (0..3 in Win64 / 0..5 in SysV)
+    Arg = 25,       // set outgoing call arg[imm] = lhs (0..3)
+    Call = 26,      // dst = call func_index(imm)
+    Load64 = 27,    // dst = *(i64*)(lhs + rhs * 8)
+    Store64 = 28,   // *(i64*)(lhs + rhs * 8) = dst
 }
 
 /// 16-byte coalesced GPU-friendly MIR instruction matching CUDA `struct GpuMirInst`.
@@ -176,6 +180,24 @@ pub struct CodegenFuncMeta {
     pub code_len: u32,
     pub status: u32, // 0 = OK, non-zero = error code
     pub reserved: u32,
+}
+
+/// 16-byte function span detected by parallel structural brace-depth scan.
+#[repr(C)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct GpuFuncSpan {
+    pub tok_start: u32,
+    pub tok_end: u32,
+    pub byte_start: u32,
+    pub byte_end: u32,
+}
+
+/// Call-site relocation emitted by CPU/GPU codegen for intra-module `call rel32`.
+#[repr(C)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct CallReloc {
+    pub patch_offset: u32, // byte offset inside `CodegenResult.code`
+    pub target_func: u32,  // index into `MirModule.funcs`
 }
 
 /// Compiled machine code for an entire `MirModule`.

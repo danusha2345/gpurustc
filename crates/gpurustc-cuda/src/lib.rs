@@ -80,9 +80,9 @@ pub struct GpuCompilerContext {
     api: CudaApi,
     ctx: CuContext,
     module: CuModule,
-    k_dfa_init: CuFunction,
-    k_dfa_step: CuFunction,
-    k_dfa_extract: CuFunction,
+    k_dfa_block_scan: CuFunction,
+    k_dfa_scan_blocks: CuFunction,
+    k_dfa_apply_prefix: CuFunction,
     k_mir_x86: CuFunction,
     pub device_name: String,
 }
@@ -129,77 +129,93 @@ impl GpuCompilerContext {
             };
 
             Ok(Self {
-                k_dfa_init: get_fn("k_dfa_monoid_init")?,
-                k_dfa_step: get_fn("k_dfa_monoid_step")?,
-                k_dfa_extract: get_fn("k_dfa_extract_states")?,
+                k_dfa_block_scan: get_fn("k_dfa_block_scan")?,
+                k_dfa_scan_blocks: get_fn("k_dfa_scan_blocks")?,
+                k_dfa_apply_prefix: get_fn("k_dfa_apply_prefix")?,
                 k_mir_x86: get_fn("k_mir_to_x86_64")?,
                 api, ctx, module, device_name,
             })
         }
     }
 
-    /// Run the 9-state DFA monoid parallel lexer on CUDA cores.
+    /// Run the 3-pass block-level shared-memory 9-state DFA monoid lexer on CUDA cores.
     pub fn dfa_lex_gpu(&self, src: &[u8]) -> Result<Vec<u8>, String> {
         let n = src.len();
         if n == 0 { return Ok(Vec::new()); }
         let n_u32 = n as u32;
-        let blocks = (n_u32 + 255) / 256;
+        let num_blocks = (n_u32 + 1023) / 1024;
+
+        // Single contiguous device buffer: [src | states | block_totals] (16-byte aligned)
+        let off_st = (n + 15) & !15;
+        let off_totals = (off_st + n + 15) & !15;
+        let totals_bytes = (num_blocks as usize) * 9;
+        let total_bytes = off_totals + totals_bytes;
+
         unsafe {
-            let mut d_src: CuDevicePtr = 0;
-            let mut d_a: CuDevicePtr = 0;
-            let mut d_b: CuDevicePtr = 0;
-            let mut d_st: CuDevicePtr = 0;
-            (self.api.cu_mem_alloc)(&mut d_src, n);
-            (self.api.cu_mem_alloc)(&mut d_a, n * 9);
-            (self.api.cu_mem_alloc)(&mut d_b, n * 9);
-            (self.api.cu_mem_alloc)(&mut d_st, n);
-            (self.api.cu_memcpy_htod)(d_src, src.as_ptr() as *const c_void, n);
+            let mut d_buf: CuDevicePtr = 0;
+            let rc = (self.api.cu_mem_alloc)(&mut d_buf, total_bytes);
+            if rc != 0 { return Err(format!("cuMemAlloc({total_bytes}) failed rc={rc}")); }
 
-            let mut p_init: [*mut c_void; 3] = [
-                &mut d_src as *mut _ as *mut c_void,
-                &mut d_a as *mut _ as *mut c_void,
-                &mut { n_u32 } as *mut _ as *mut c_void,
-            ];
-            let rc = (self.api.cu_launch_kernel)(self.k_dfa_init, blocks, 1, 1, 256, 1, 1, 0, core::ptr::null_mut(), p_init.as_mut_ptr(), core::ptr::null_mut());
-            if rc != 0 { return Err(format!("k_dfa_monoid_init failed rc={rc}")); }
+            let mut d_src = d_buf;
+            let mut d_st = d_buf + off_st as u64;
+            let mut d_totals = d_buf + off_totals as u64;
 
-            let mut step = 1u32;
-            let mut cur_a = true;
-            while (step as usize) < n {
-                let mut in_p = if cur_a { d_a } else { d_b };
-                let mut out_p = if cur_a { d_b } else { d_a };
+            let res = (|| -> Result<Vec<u8>, String> {
+                let rc = (self.api.cu_memcpy_htod)(d_src, src.as_ptr() as *const c_void, n);
+                if rc != 0 { return Err(format!("cuMemcpyHtoD(src) failed rc={rc}")); }
+
+                // Pass 1: Block-level shared-memory reduction (1024 bytes/block, 256 threads)
                 let mut n_arg = n_u32;
-                let mut s_arg = step;
-                let mut p_step: [*mut c_void; 4] = [
-                    &mut in_p as *mut _ as *mut c_void,
-                    &mut out_p as *mut _ as *mut c_void,
+                let mut p_pass1: [*mut c_void; 3] = [
+                    &mut d_src as *mut _ as *mut c_void,
+                    &mut d_totals as *mut _ as *mut c_void,
                     &mut n_arg as *mut _ as *mut c_void,
-                    &mut s_arg as *mut _ as *mut c_void,
                 ];
-                let rc = (self.api.cu_launch_kernel)(self.k_dfa_step, blocks, 1, 1, 256, 1, 1, 0, core::ptr::null_mut(), p_step.as_mut_ptr(), core::ptr::null_mut());
-                if rc != 0 { return Err(format!("k_dfa_monoid_step failed rc={rc}")); }
-                cur_a = !cur_a;
-                step <<= 1;
-            }
+                let rc = (self.api.cu_launch_kernel)(
+                    self.k_dfa_block_scan, num_blocks, 1, 1, 256, 1, 1,
+                    0, core::ptr::null_mut(), p_pass1.as_mut_ptr(), core::ptr::null_mut(),
+                );
+                if rc != 0 { return Err(format!("k_dfa_block_scan failed rc={rc}")); }
 
-            let mut fin_p = if cur_a { d_a } else { d_b };
-            let mut n_arg = n_u32;
-            let mut p_ext: [*mut c_void; 3] = [
-                &mut fin_p as *mut _ as *mut c_void,
-                &mut d_st as *mut _ as *mut c_void,
-                &mut n_arg as *mut _ as *mut c_void,
-            ];
-            let rc = (self.api.cu_launch_kernel)(self.k_dfa_extract, blocks, 1, 1, 256, 1, 1, 0, core::ptr::null_mut(), p_ext.as_mut_ptr(), core::ptr::null_mut());
-            if rc != 0 { return Err(format!("k_dfa_extract_states failed rc={rc}")); }
-            (self.api.cu_ctx_synchronize)();
+                // Pass 2: Single-block inclusive scan over block_totals
+                if num_blocks > 1 {
+                    let mut nb_arg = num_blocks;
+                    let mut p_pass2: [*mut c_void; 2] = [
+                        &mut d_totals as *mut _ as *mut c_void,
+                        &mut nb_arg as *mut _ as *mut c_void,
+                    ];
+                    let rc = (self.api.cu_launch_kernel)(
+                        self.k_dfa_scan_blocks, 1, 1, 1, 256, 1, 1,
+                        0, core::ptr::null_mut(), p_pass2.as_mut_ptr(), core::ptr::null_mut(),
+                    );
+                    if rc != 0 { return Err(format!("k_dfa_scan_blocks failed rc={rc}")); }
+                }
 
-            let mut out = vec![0u8; n];
-            (self.api.cu_memcpy_dtoh)(out.as_mut_ptr() as *mut c_void, d_st, n);
-            let _ = (self.api.cu_mem_free)(d_src);
-            let _ = (self.api.cu_mem_free)(d_a);
-            let _ = (self.api.cu_mem_free)(d_b);
-            let _ = (self.api.cu_mem_free)(d_st);
-            Ok(out)
+                // Pass 3: Apply block prefix and emit final uint8_t states
+                let mut n_arg3 = n_u32;
+                let mut p_pass3: [*mut c_void; 4] = [
+                    &mut d_src as *mut _ as *mut c_void,
+                    &mut d_totals as *mut _ as *mut c_void,
+                    &mut d_st as *mut _ as *mut c_void,
+                    &mut n_arg3 as *mut _ as *mut c_void,
+                ];
+                let rc = (self.api.cu_launch_kernel)(
+                    self.k_dfa_apply_prefix, num_blocks, 1, 1, 256, 1, 1,
+                    0, core::ptr::null_mut(), p_pass3.as_mut_ptr(), core::ptr::null_mut(),
+                );
+                if rc != 0 { return Err(format!("k_dfa_apply_prefix failed rc={rc}")); }
+
+                let rc = (self.api.cu_ctx_synchronize)();
+                if rc != 0 { return Err(format!("cuCtxSynchronize failed rc={rc}")); }
+
+                let mut out = vec![0u8; n];
+                let rc = (self.api.cu_memcpy_dtoh)(out.as_mut_ptr() as *mut c_void, d_st, n);
+                if rc != 0 { return Err(format!("cuMemcpyDtoH(states) failed rc={rc}")); }
+                Ok(out)
+            })();
+
+            let _ = (self.api.cu_mem_free)(d_buf);
+            res
         }
     }
 
@@ -216,46 +232,63 @@ impl GpuCompilerContext {
         let insts_bytes = module.insts.len().max(1) * core::mem::size_of::<MirInst>();
         let metas_bytes = nf * core::mem::size_of::<CodegenFuncMeta>();
 
+        // Single contiguous device buffer: [funcs | insts | code | metas] (16-byte aligned)
+        let off_insts = (funcs_bytes + 15) & !15;
+        let off_code = (off_insts + insts_bytes + 15) & !15;
+        let off_meta = (off_code + code_bytes + 15) & !15;
+        let total_bytes = off_meta + metas_bytes;
+
         unsafe {
-            let (mut d_funcs, mut d_insts, mut d_code, mut d_meta) = (0u64, 0u64, 0u64, 0u64);
-            (self.api.cu_mem_alloc)(&mut d_funcs, funcs_bytes);
-            (self.api.cu_mem_alloc)(&mut d_insts, insts_bytes);
-            (self.api.cu_mem_alloc)(&mut d_code, code_bytes);
-            (self.api.cu_mem_alloc)(&mut d_meta, metas_bytes);
+            let mut d_buf: CuDevicePtr = 0;
+            let rc = (self.api.cu_mem_alloc)(&mut d_buf, total_bytes);
+            if rc != 0 { return Err(format!("cuMemAlloc({total_bytes}) failed rc={rc}")); }
 
-            (self.api.cu_memcpy_htod)(d_funcs, module.funcs.as_ptr() as *const c_void, funcs_bytes);
-            if !module.insts.is_empty() {
-                (self.api.cu_memcpy_htod)(d_insts, module.insts.as_ptr() as *const c_void, insts_bytes);
-            }
+            let mut d_funcs = d_buf;
+            let mut d_insts = d_buf + off_insts as u64;
+            let mut d_code = d_buf + off_code as u64;
+            let mut d_meta = d_buf + off_meta as u64;
 
-            let mut nf_u32 = nf as u32;
-            let mut abi_u32 = abi as u32;
-            let mut stride_u32 = stride;
-            let blocks = (nf_u32 + 127) / 128;
-            let mut params: [*mut c_void; 7] = [
-                &mut d_funcs as *mut _ as *mut c_void,
-                &mut d_insts as *mut _ as *mut c_void,
-                &mut nf_u32 as *mut _ as *mut c_void,
-                &mut abi_u32 as *mut _ as *mut c_void,
-                &mut stride_u32 as *mut _ as *mut c_void,
-                &mut d_code as *mut _ as *mut c_void,
-                &mut d_meta as *mut _ as *mut c_void,
-            ];
-            let rc = (self.api.cu_launch_kernel)(self.k_mir_x86, blocks, 1, 1, 128, 1, 1, 0, core::ptr::null_mut(), params.as_mut_ptr(), core::ptr::null_mut());
-            if rc != 0 { return Err(format!("k_mir_to_x86_64 failed rc={rc}")); }
-            (self.api.cu_ctx_synchronize)();
+            let res = (|| -> Result<CodegenResult, String> {
+                let rc = (self.api.cu_memcpy_htod)(d_funcs, module.funcs.as_ptr() as *const c_void, funcs_bytes);
+                if rc != 0 { return Err(format!("cuMemcpyHtoD(funcs) failed rc={rc}")); }
+                if !module.insts.is_empty() {
+                    let rc = (self.api.cu_memcpy_htod)(d_insts, module.insts.as_ptr() as *const c_void, insts_bytes);
+                    if rc != 0 { return Err(format!("cuMemcpyHtoD(insts) failed rc={rc}")); }
+                }
 
-            let mut code = vec![0u8; code_bytes];
-            let mut metas = vec![CodegenFuncMeta::default(); nf];
-            (self.api.cu_memcpy_dtoh)(code.as_mut_ptr() as *mut c_void, d_code, code_bytes);
-            (self.api.cu_memcpy_dtoh)(metas.as_mut_ptr() as *mut c_void, d_meta, metas_bytes);
+                let mut nf_u32 = nf as u32;
+                let mut abi_u32 = abi as u32;
+                let mut stride_u32 = stride;
+                let blocks = (nf_u32 + 127) / 128;
+                let mut params: [*mut c_void; 7] = [
+                    &mut d_funcs as *mut _ as *mut c_void,
+                    &mut d_insts as *mut _ as *mut c_void,
+                    &mut nf_u32 as *mut _ as *mut c_void,
+                    &mut abi_u32 as *mut _ as *mut c_void,
+                    &mut stride_u32 as *mut _ as *mut c_void,
+                    &mut d_code as *mut _ as *mut c_void,
+                    &mut d_meta as *mut _ as *mut c_void,
+                ];
+                let rc = (self.api.cu_launch_kernel)(
+                    self.k_mir_x86, blocks, 1, 1, 128, 1, 1,
+                    0, core::ptr::null_mut(), params.as_mut_ptr(), core::ptr::null_mut(),
+                );
+                if rc != 0 { return Err(format!("k_mir_to_x86_64 failed rc={rc}")); }
+                let rc = (self.api.cu_ctx_synchronize)();
+                if rc != 0 { return Err(format!("cuCtxSynchronize failed rc={rc}")); }
 
-            let _ = (self.api.cu_mem_free)(d_funcs);
-            let _ = (self.api.cu_mem_free)(d_insts);
-            let _ = (self.api.cu_mem_free)(d_code);
-            let _ = (self.api.cu_mem_free)(d_meta);
+                let mut code = vec![0u8; code_bytes];
+                let mut metas = vec![CodegenFuncMeta::default(); nf];
+                let rc = (self.api.cu_memcpy_dtoh)(code.as_mut_ptr() as *mut c_void, d_code, code_bytes);
+                if rc != 0 { return Err(format!("cuMemcpyDtoH(code) failed rc={rc}")); }
+                let rc = (self.api.cu_memcpy_dtoh)(metas.as_mut_ptr() as *mut c_void, d_meta, metas_bytes);
+                if rc != 0 { return Err(format!("cuMemcpyDtoH(metas) failed rc={rc}")); }
 
-            Ok(CodegenResult { abi, func_names: module.func_names.clone(), metas, code })
+                Ok(CodegenResult { abi, func_names: module.func_names.clone(), metas, code })
+            })();
+
+            let _ = (self.api.cu_mem_free)(d_buf);
+            res
         }
     }
 }
