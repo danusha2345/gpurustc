@@ -1,9 +1,11 @@
+mod mir_import;
+
 use std::path::{Path, PathBuf};
 use std::time::Instant;
 use gpurustc_codegen::{codegen_module_cpu, write_coff_x64, write_elf64_x86_64};
 use gpurustc_cuda::GpuCompilerContext;
 use gpurustc_frontend::Parser;
-use gpurustc_ir::{CodegenResult, TargetAbi};
+use gpurustc_ir::{CodegenResult, MirModule, TargetAbi, TokenKind};
 use gpurustc_lexer::{dfa_monoid_scan_states, tokens_from_states};
 
 fn find_ptx() -> PathBuf {
@@ -174,6 +176,73 @@ fn jit_bench_i64(
     }
 }
 
+fn init_gpu_for_backend(backend: &str) -> Result<Option<GpuCompilerContext>, String> {
+    if backend == "cpu" {
+        Ok(None)
+    } else {
+        match GpuCompilerContext::try_new(&find_ptx()) {
+            Ok(ctx) => Ok(Some(ctx)),
+            Err(e) if backend == "gpu" || backend == "verify" => {
+                Err(format!("GPU requested but unavailable: {e}"))
+            }
+            Err(_) => Ok(None),
+        }
+    }
+}
+
+fn codegen_mir_module(
+    module: &MirModule,
+    backend: &str,
+    abi: TargetAbi,
+) -> Result<(CodegenResult, String, f64), String> {
+    let gpu = init_gpu_for_backend(backend)?;
+    let t0 = Instant::now();
+    let res = if let Some(ref g) = gpu {
+        let gres = g.codegen_module_gpu(module, abi)?;
+        if backend == "verify" {
+            let cres = codegen_module_cpu(module, abi)?;
+            for (i, gm) in gres.metas.iter().enumerate() {
+                let cm = cres.metas[i];
+                let gb = &gres.code[gm.code_offset as usize..(gm.code_offset + gm.code_len) as usize];
+                let cb = &cres.code[cm.code_offset as usize..(cm.code_offset + cm.code_len) as usize];
+                if gm.status != 0 || gb != cb {
+                    return Err(format!(
+                        "GPU x86-64 mismatch on fn '{}' (status={}, gpu_len={}, cpu_len={})",
+                        module.func_names[i],
+                        gm.status,
+                        gb.len(),
+                        cb.len()
+                    ));
+                }
+            }
+        }
+        gres
+    } else {
+        codegen_module_cpu(module, abi)?
+    };
+    let cg_ms = t0.elapsed().as_secs_f64() * 1000.0;
+    let label = match gpu {
+        Some(ref g) => format!("GPU ({})", g.device_name),
+        None => "CPU-oracle".to_string(),
+    };
+    Ok((res, label, cg_ms))
+}
+
+fn collect_rs_files(dir: &Path, out: &mut Vec<PathBuf>) -> Result<(), String> {
+    let entries = std::fs::read_dir(dir)
+        .map_err(|e| format!("failed to read directory {}: {e}", dir.display()))?;
+    for entry in entries {
+        let entry = entry.map_err(|e| format!("read_dir entry error: {e}"))?;
+        let path = entry.path();
+        if path.is_dir() {
+            collect_rs_files(&path, out)?;
+        } else if path.extension().and_then(|s| s.to_str()) == Some("rs") {
+            out.push(path);
+        }
+    }
+    Ok(())
+}
+
 fn print_usage() {
     eprintln!("gpurustc v0.1.0 — GPU-Accelerated Rust Compiler");
     eprintln!("Usage:");
@@ -181,6 +250,8 @@ fn print_usage() {
     eprintln!("  gpurustc run <file.rs> --fn <name> [--arg <i64> ...] [--backend auto|gpu|cpu|verify]");
     eprintln!("  gpurustc bench-exec <file.rs> --fn <name> [--arg <i64> ...] [--iters 1000] [--backend auto|gpu|cpu|verify]");
     eprintln!("  gpurustc bench [--funcs 10000] [--backend auto|gpu|cpu|verify] [--dump-src <path.rs>]");
+    eprintln!("  gpurustc corpus <dir> [--backend auto|gpu|cpu|verify]");
+    eprintln!("  gpurustc mir-compile <file.mir> [--fn <name> --arg <i64> ...] [-o <out.obj>] [--emit coff|elf] [--backend auto|gpu|cpu|verify]");
 }
 
 fn main() {
@@ -399,6 +470,246 @@ fn main() {
                 res.code.len(),
                 res.metas.len()
             );
+        }
+        "corpus" => {
+            if args.len() < 3 {
+                eprintln!("ERROR: missing corpus directory");
+                print_usage();
+                std::process::exit(1);
+            }
+            let dir = Path::new(&args[2]);
+            let mut rs_files = Vec::new();
+            collect_rs_files(dir, &mut rs_files).unwrap_or_else(|e| {
+                eprintln!("ERROR: {e}");
+                std::process::exit(1);
+            });
+            rs_files.sort();
+            if rs_files.is_empty() {
+                eprintln!("ERROR: no .rs files found under {}", dir.display());
+                std::process::exit(1);
+            }
+
+            let mut buf: Vec<u8> = Vec::new();
+            let mut total_lines: usize = 0;
+            for (idx, path) in rs_files.iter().enumerate() {
+                let data = std::fs::read(path).unwrap_or_else(|e| {
+                    eprintln!("ERROR: failed to read {}: {e}", path.display());
+                    std::process::exit(1);
+                });
+                total_lines += data.iter().filter(|&&b| b == b'\n').count();
+                if !data.is_empty() && *data.last().unwrap() != b'\n' {
+                    total_lines += 1;
+                }
+                if idx > 0 {
+                    buf.push(b'\n');
+                }
+                buf.extend_from_slice(&data);
+            }
+
+            let gpu = init_gpu_for_backend(&backend).unwrap_or_else(|e| {
+                eprintln!("ERROR: {e}");
+                std::process::exit(1);
+            });
+
+            let t_lex = Instant::now();
+            let states = if let Some(ref g) = gpu {
+                g.dfa_lex_gpu(&buf).unwrap_or_else(|e| {
+                    eprintln!("ERROR: GPU DFA lex failed: {e}");
+                    std::process::exit(1);
+                })
+            } else {
+                dfa_monoid_scan_states(&buf)
+            };
+            let lex_ms = t_lex.elapsed().as_secs_f64() * 1000.0;
+
+            let mut verified = false;
+            if backend == "verify" {
+                let cpu_states = dfa_monoid_scan_states(&buf);
+                if states != cpu_states {
+                    let mismatch_pos = states
+                        .iter()
+                        .zip(cpu_states.iter())
+                        .position(|(a, b)| a != b)
+                        .unwrap_or(states.len().min(cpu_states.len()));
+                    eprintln!(
+                        "ERROR: GPU DFA states != CPU oracle at byte {mismatch_pos} (gpu={:?}, cpu={:?})",
+                        states.get(mismatch_pos),
+                        cpu_states.get(mismatch_pos)
+                    );
+                    std::process::exit(1);
+                }
+                verified = true;
+            }
+
+            let t_tok = Instant::now();
+            let toks = tokens_from_states(&buf, &states);
+            let tok_ms = t_tok.elapsed().as_secs_f64() * 1000.0;
+
+            let mut fn_count = 0usize;
+            let mut struct_count = 0usize;
+            let mut impl_count = 0usize;
+            for tok in &toks {
+                if tok.kind == TokenKind::KwFn as u16 {
+                    fn_count += 1;
+                } else if tok.kind == TokenKind::KwStruct as u16 {
+                    struct_count += 1;
+                } else if tok.kind == TokenKind::KwImpl as u16 {
+                    impl_count += 1;
+                }
+            }
+            let total_tokens = toks.len().saturating_sub(1); // exclude trailing Eof
+
+            let total_bytes = buf.len();
+            let mb = total_bytes as f64 / (1024.0 * 1024.0);
+            let lex_s = (lex_ms / 1000.0).max(1e-9);
+            let total_ms = lex_ms + tok_ms;
+            let total_s = (total_ms / 1000.0).max(1e-9);
+            let lex_mloc_s = (total_lines as f64 / 1_000_000.0) / lex_s;
+            let lex_mb_s = mb / lex_s;
+            let total_mloc_s = (total_lines as f64 / 1_000_000.0) / total_s;
+            let total_mb_s = mb / total_s;
+
+            let label = match gpu {
+                Some(ref g) => {
+                    if verified {
+                        format!("GPU ({}) [VERIFIED byte-for-byte vs CPU]", g.device_name)
+                    } else {
+                        format!("GPU ({})", g.device_name)
+                    }
+                }
+                None => "CPU-oracle".to_string(),
+            };
+
+            println!("[gpurustc CORPUS] {label} | dir={}", dir.display());
+            println!(
+                "  files={} | lines={} | bytes={} ({mb:.2} MB) | tokens={total_tokens}",
+                rs_files.len(),
+                total_lines,
+                total_bytes
+            );
+            println!(
+                "  keywords: fn={fn_count} | struct={struct_count} | impl={impl_count}"
+            );
+            println!(
+                "  timing: lex_ms={lex_ms:.2} ms | tok_ms={tok_ms:.2} ms | total={total_ms:.2} ms"
+            );
+            println!(
+                "  throughput (lex):   {lex_mloc_s:.2} MLOC/s | {lex_mb_s:.2} MB/s"
+            );
+            println!(
+                "  throughput (total): {total_mloc_s:.2} MLOC/s | {total_mb_s:.2} MB/s"
+            );
+        }
+        "mir-compile" => {
+            if args.len() < 3 {
+                eprintln!("ERROR: missing input .mir file");
+                print_usage();
+                std::process::exit(1);
+            }
+            let input = Path::new(&args[2]);
+            let mut fn_name: Option<String> = None;
+            let mut fn_args: Vec<i64> = Vec::new();
+            let mut out_path: Option<PathBuf> = None;
+            let mut emit_fmt = "coff".to_string();
+            let mut i = 3;
+            while i < args.len() {
+                if args[i] == "--fn" && i + 1 < args.len() {
+                    fn_name = Some(args[i + 1].clone());
+                    i += 2;
+                } else if args[i] == "--arg" && i + 1 < args.len() {
+                    fn_args.push(args[i + 1].parse().expect("i64 arg"));
+                    i += 2;
+                } else if args[i] == "-o" && i + 1 < args.len() {
+                    out_path = Some(PathBuf::from(&args[i + 1]));
+                    i += 2;
+                } else if args[i] == "--emit" && i + 1 < args.len() {
+                    emit_fmt = args[i + 1].to_lowercase();
+                    i += 2;
+                } else if args[i] == "--backend" {
+                    i += 2;
+                } else {
+                    i += 1;
+                }
+            }
+
+            let abi = if out_path.is_some() {
+                match emit_fmt.as_str() {
+                    "coff" => TargetAbi::Win64,
+                    "elf" => TargetAbi::SysV,
+                    other => {
+                        eprintln!("ERROR: unsupported --emit format '{other}' (expected 'coff' or 'elf')");
+                        std::process::exit(1);
+                    }
+                }
+            } else {
+                TargetAbi::host_default()
+            };
+
+            let mir_text = std::fs::read_to_string(input).unwrap_or_else(|e| {
+                eprintln!("ERROR: failed to read {}: {e}", input.display());
+                std::process::exit(1);
+            });
+
+            let t_parse = Instant::now();
+            let module = mir_import::parse_rustc_mir(&mir_text).unwrap_or_else(|e| {
+                eprintln!("MIR PARSE ERROR: {e}");
+                std::process::exit(1);
+            });
+            let parse_ms = t_parse.elapsed().as_secs_f64() * 1000.0;
+
+            let (res, label, cg_ms) = codegen_mir_module(&module, &backend, abi)
+                .unwrap_or_else(|e| {
+                    eprintln!("CODEGEN ERROR: {e}");
+                    std::process::exit(1);
+                });
+
+            if let Some(ref out_p) = out_path {
+                let obj = match emit_fmt.as_str() {
+                    "coff" => write_coff_x64(&res),
+                    "elf" => write_elf64_x86_64(&res),
+                    _ => unreachable!(),
+                };
+                std::fs::write(out_p, &obj).expect("write obj");
+                println!(
+                    "[gpurustc MIR] {label} | emit={emit_fmt} | {} funcs -> {} ({} B .text, {} B obj) | mir_parse={parse_ms:.2}ms codegen={cg_ms:.2}ms",
+                    res.func_names.len(),
+                    out_p.display(),
+                    res.code.len(),
+                    obj.len()
+                );
+            }
+
+            if let Some(ref target_fn) = fn_name {
+                #[cfg(windows)]
+                {
+                    let val = gpurustc_codegen::jit_exec_i64(&res, target_fn, &fn_args)
+                        .unwrap_or_else(|e| {
+                            eprintln!("JIT ERROR: {e}");
+                            std::process::exit(1);
+                        });
+                    if out_path.is_none() {
+                        println!(
+                            "[gpurustc MIR] {label} | {} funcs ({} B .text) | mir_parse={parse_ms:.2}ms codegen={cg_ms:.2}ms",
+                            res.func_names.len(),
+                            res.code.len()
+                        );
+                    }
+                    println!("{target_fn}({fn_args:?}) = {val}");
+                }
+                #[cfg(not(windows))]
+                {
+                    let _ = (target_fn, fn_args);
+                    eprintln!("ERROR: in-memory JIT execution is currently implemented on Windows x64");
+                    std::process::exit(1);
+                }
+            } else if out_path.is_none() {
+                println!(
+                    "[gpurustc MIR] {label} | compiled {} funcs ({} B .text): {:?} | mir_parse={parse_ms:.2}ms codegen={cg_ms:.2}ms",
+                    res.func_names.len(),
+                    res.code.len(),
+                    res.func_names
+                );
+            }
         }
         other => {
             eprintln!("Unknown command '{other}'");

@@ -13,31 +13,412 @@ use gpurustc_ir::{
 pub const MAX_LABELS: usize = 64;
 /// Maximum jump fixups per function (matches CUDA kernel).
 pub const MAX_FIXUPS: usize = 128;
+/// Maximum virtual registers tracked for physical register allocation (matches CUDA kernel).
+const MAX_TRACKED_REGS: usize = 256;
 
 #[inline]
-fn slot_disp(reg: u16) -> i32 {
-    -((reg as i32 + 1) * 8)
+fn emit_push(buf: &mut Vec<u8>, reg: u8) {
+    if reg < 8 {
+        buf.push(0x50 + reg);
+    } else {
+        buf.extend_from_slice(&[0x41, 0x50 + (reg & 7)]);
+    }
 }
 
 #[inline]
-fn emit_load_rax(buf: &mut Vec<u8>, reg: u16) {
-    // mov rax, [rbp + disp32]  => 48 8B 85 disp32
-    buf.extend_from_slice(&[0x48, 0x8B, 0x85]);
-    buf.extend_from_slice(&slot_disp(reg).to_le_bytes());
+fn emit_pop(buf: &mut Vec<u8>, reg: u8) {
+    if reg < 8 {
+        buf.push(0x58 + reg);
+    } else {
+        buf.extend_from_slice(&[0x41, 0x58 + (reg & 7)]);
+    }
 }
 
 #[inline]
-fn emit_load_rcx(buf: &mut Vec<u8>, reg: u16) {
-    // mov rcx, [rbp + disp32]  => 48 8B 8D disp32
-    buf.extend_from_slice(&[0x48, 0x8B, 0x8D]);
-    buf.extend_from_slice(&slot_disp(reg).to_le_bytes());
+fn emit_alu_rr(buf: &mut Vec<u8>, op_mr: u8, dst: u8, src: u8) {
+    let rex = 0x48 | (((src >> 3) & 1) << 2) | ((dst >> 3) & 1);
+    let modrm = 0xC0 | ((src & 7) << 3) | (dst & 7);
+    buf.extend_from_slice(&[rex, op_mr, modrm]);
 }
 
 #[inline]
-fn emit_store_rax(buf: &mut Vec<u8>, reg: u16) {
-    // mov [rbp + disp32], rax  => 48 89 85 disp32
-    buf.extend_from_slice(&[0x48, 0x89, 0x85]);
-    buf.extend_from_slice(&slot_disp(reg).to_le_bytes());
+fn emit_alu_imm(buf: &mut Vec<u8>, reg: u8, ext: u8, imm: i32) {
+    let rex = 0x48 | ((reg >> 3) & 1);
+    let modrm = 0xC0 | (ext << 3) | (reg & 7);
+    if (-128..=127).contains(&imm) {
+        buf.extend_from_slice(&[rex, 0x83, modrm, (imm as i8) as u8]);
+    } else {
+        buf.extend_from_slice(&[rex, 0x81, modrm]);
+        buf.extend_from_slice(&imm.to_le_bytes());
+    }
+}
+
+#[inline]
+fn emit_shift_imm(buf: &mut Vec<u8>, reg: u8, ext_base: u8, imm: u8) {
+    let rex = 0x48 | ((reg >> 3) & 1);
+    let modrm = ext_base | (reg & 7);
+    if imm == 1 {
+        buf.extend_from_slice(&[rex, 0xD1, modrm]);
+    } else {
+        buf.extend_from_slice(&[rex, 0xC1, modrm, imm]);
+    }
+}
+
+#[inline]
+fn emit_imul_imm(buf: &mut Vec<u8>, dst: u8, src: u8, imm: i32) {
+    let rex = 0x48 | (((dst >> 3) & 1) << 2) | ((src >> 3) & 1);
+    let modrm = 0xC0 | ((dst & 7) << 3) | (src & 7);
+    if (-128..=127).contains(&imm) {
+        buf.extend_from_slice(&[rex, 0x6B, modrm, (imm as i8) as u8]);
+    } else {
+        buf.extend_from_slice(&[rex, 0x69, modrm]);
+        buf.extend_from_slice(&imm.to_le_bytes());
+    }
+}
+
+#[inline]
+fn emit_mov_rr(buf: &mut Vec<u8>, dst: u8, src: u8) {
+    emit_alu_rr(buf, 0x89, dst, src);
+}
+
+#[inline]
+fn emit_rbp_mem(buf: &mut Vec<u8>, op: u8, reg: u8, disp: i32) {
+    let rex = 0x48 | (((reg >> 3) & 1) << 2);
+    if (-128..=127).contains(&disp) {
+        let modrm = 0x45 | ((reg & 7) << 3);
+        buf.extend_from_slice(&[rex, op, modrm, (disp as i8) as u8]);
+    } else {
+        let modrm = 0x85 | ((reg & 7) << 3);
+        buf.extend_from_slice(&[rex, op, modrm]);
+        buf.extend_from_slice(&disp.to_le_bytes());
+    }
+}
+
+#[inline]
+fn emit_imul_rr(buf: &mut Vec<u8>, dst: u8, src: u8) {
+    let rex = 0x48 | (((dst >> 3) & 1) << 2) | ((src >> 3) & 1);
+    let modrm = 0xC0 | ((dst & 7) << 3) | (src & 7);
+    buf.extend_from_slice(&[rex, 0x0F, 0xAF, modrm]);
+}
+
+#[inline]
+fn emit_imul_rm_rbp(buf: &mut Vec<u8>, dst: u8, disp: i32) {
+    let rex = 0x48 | (((dst >> 3) & 1) << 2);
+    if (-128..=127).contains(&disp) {
+        let modrm = 0x45 | ((dst & 7) << 3);
+        buf.extend_from_slice(&[rex, 0x0F, 0xAF, modrm, (disp as i8) as u8]);
+    } else {
+        let modrm = 0x85 | ((dst & 7) << 3);
+        buf.extend_from_slice(&[rex, 0x0F, 0xAF, modrm]);
+        buf.extend_from_slice(&disp.to_le_bytes());
+    }
+}
+
+#[inline]
+fn emit_mov_imm64_reg(buf: &mut Vec<u8>, dst: u8, imm: i64) {
+    if imm == 0 {
+        if dst < 8 {
+            buf.extend_from_slice(&[0x31, 0xC0 | (dst << 3) | dst]);
+        } else {
+            let d = dst & 7;
+            buf.extend_from_slice(&[0x45, 0x31, 0xC0 | (d << 3) | d]);
+        }
+    } else if imm > 0 && imm <= 0xFFFF_FFFF {
+        if dst < 8 {
+            buf.push(0xB8 + dst);
+        } else {
+            buf.extend_from_slice(&[0x41, 0xB8 + (dst & 7)]);
+        }
+        buf.extend_from_slice(&(imm as u32).to_le_bytes());
+    } else if (-0x8000_0000..0).contains(&imm) {
+        let rex = 0x48 | ((dst >> 3) & 1);
+        buf.extend_from_slice(&[rex, 0xC7, 0xC0 | (dst & 7)]);
+        buf.extend_from_slice(&(imm as i32).to_le_bytes());
+    } else {
+        let rex = 0x48 | ((dst >> 3) & 1);
+        buf.extend_from_slice(&[rex, 0xB8 + (dst & 7)]);
+        buf.extend_from_slice(&imm.to_le_bytes());
+    }
+}
+
+#[inline]
+fn is_foldable_const(insts: &[MirInst], k: usize, reg_uses: &[u16; MAX_TRACKED_REGS]) -> bool {
+    if k + 1 >= insts.len() {
+        return false;
+    }
+    let cur = insts[k];
+    if cur.op != MirOp::ConstI64 as u16 {
+        return false;
+    }
+    let c = cur.dst;
+    if (c as usize) >= MAX_TRACKED_REGS || reg_uses[c as usize] != 2 {
+        return false;
+    }
+    let nxt = insts[k + 1];
+    if nxt.rhs != c || nxt.lhs == c {
+        return false;
+    }
+    match nxt.op {
+        3 | 4 | 5 | 8 | 9 | 10 | 14..=19 => (-0x8000_0000..=0x7FFF_FFFF).contains(&cur.imm),
+        11 | 12 => (0..=63).contains(&cur.imm),
+        _ => false,
+    }
+}
+
+#[inline]
+fn can_elide_spill_store(
+    insts: &[MirInst],
+    k: usize,
+    dst: u16,
+    reg_uses: &[u16; MAX_TRACKED_REGS],
+) -> bool {
+    if (dst as usize) >= MAX_TRACKED_REGS || reg_uses[dst as usize] != 2 {
+        return false;
+    }
+    let mut nk = k + 1;
+    if nk < insts.len() && is_foldable_const(insts, nk, reg_uses) {
+        nk += 1;
+    }
+    if nk >= insts.len() {
+        return false;
+    }
+    let nxt = insts[nk];
+    if nxt.lhs == dst {
+        matches!(nxt.op, 2..=19 | 22 | 23 | 27 | 28)
+    } else if nxt.rhs == dst && nk == k + 1 {
+        matches!(nxt.op, 3 | 5 | 8 | 9 | 10)
+    } else {
+        false
+    }
+}
+
+struct RegAlloc {
+    reg_uses: [u16; MAX_TRACKED_REGS],
+    vreg_phys: [i8; MAX_TRACKED_REGS],
+    vreg_spill: [i16; MAX_TRACKED_REGS],
+    saved_regs: [u8; 8],
+    n_saved: usize,
+    n_spills_tracked: i32,
+    sub_rsp: i32,
+}
+
+impl RegAlloc {
+    fn build(func: &MirFuncHeader, insts: &[MirInst], abi: TargetAbi) -> Self {
+        let mut reg_uses = [0u16; MAX_TRACKED_REGS];
+        let mut reg_score = [0u32; MAX_TRACKED_REGS];
+        let mut has_call = false;
+        let mut max_param: i64 = -1;
+
+        // Detect loop back-edges (Jmp to an already-seen Label) to weight inner-loop regs higher.
+        let mut label_idx = [u32::MAX; MAX_LABELS];
+        let mut loops = [(0usize, 0usize); 16];
+        let mut n_loops = 0usize;
+        for (k, inst) in insts.iter().enumerate() {
+            if inst.op == MirOp::Label as u16 {
+                let id = inst.imm as usize;
+                if id < MAX_LABELS {
+                    label_idx[id] = k as u32;
+                }
+            } else if inst.op == MirOp::Jmp as u16 {
+                let id = inst.imm as usize;
+                if id < MAX_LABELS && label_idx[id] != u32::MAX && (label_idx[id] as usize) < k && n_loops < 16 {
+                    loops[n_loops] = (label_idx[id] as usize, k);
+                    n_loops += 1;
+                }
+            }
+        }
+
+        let bump = |uses: &mut [u16; MAX_TRACKED_REGS], scores: &mut [u32; MAX_TRACKED_REGS], r: u16, w: u32| {
+            let idx = r as usize;
+            if idx < MAX_TRACKED_REGS {
+                uses[idx] = uses[idx].saturating_add(1);
+                scores[idx] = scores[idx].saturating_add(w);
+            }
+        };
+
+        for (k, inst) in insts.iter().enumerate() {
+            let mut w: u32 = 1;
+            for l in 0..n_loops {
+                if k >= loops[l].0 && k <= loops[l].1 && w < 64 {
+                    w *= 8;
+                }
+            }
+            match inst.op {
+                0 | 20 | 21 => {}
+                1 => bump(&mut reg_uses, &mut reg_score, inst.dst, w),
+                2 | 13 => {
+                    bump(&mut reg_uses, &mut reg_score, inst.dst, w);
+                    bump(&mut reg_uses, &mut reg_score, inst.lhs, w);
+                }
+                3..=12 | 14..=19 | 27 | 28 => {
+                    bump(&mut reg_uses, &mut reg_score, inst.dst, w);
+                    bump(&mut reg_uses, &mut reg_score, inst.lhs, w);
+                    bump(&mut reg_uses, &mut reg_score, inst.rhs, w);
+                }
+                22 | 23 => bump(&mut reg_uses, &mut reg_score, inst.lhs, w),
+                24 => {
+                    if inst.imm > max_param {
+                        max_param = inst.imm;
+                    }
+                    bump(&mut reg_uses, &mut reg_score, inst.dst, w);
+                }
+                25 => {
+                    has_call = true;
+                    bump(&mut reg_uses, &mut reg_score, inst.lhs, w);
+                }
+                26 => {
+                    has_call = true;
+                    bump(&mut reg_uses, &mut reg_score, inst.dst, w);
+                }
+                _ => {}
+            }
+        }
+
+        // Physical register pool:
+        // - Leaf functions (!has_call) use caller-saved scratch regs first (0 prologue/epilogue cost)
+        //   followed by callee-saved regs (rbx, r12..r15, and rsi/rdi on Win64).
+        // - Non-leaf functions use only callee-saved regs so values survive MirOp::Call untouched.
+        let mut pool = [0u8; 12];
+        let mut pool_len = 0usize;
+        if !has_call {
+            pool[pool_len] = 10; pool_len += 1; // r10
+            pool[pool_len] = 11; pool_len += 1; // r11
+            if abi == TargetAbi::SysV || max_param < 2 {
+                pool[pool_len] = 8; pool_len += 1; // r8
+                pool[pool_len] = 9; pool_len += 1; // r9
+            }
+        }
+        pool[pool_len] = 3;  pool_len += 1; // rbx
+        pool[pool_len] = 12; pool_len += 1; // r12
+        pool[pool_len] = 13; pool_len += 1; // r13
+        pool[pool_len] = 14; pool_len += 1; // r14
+        pool[pool_len] = 15; pool_len += 1; // r15
+        if abi == TargetAbi::Win64 {
+            pool[pool_len] = 6; pool_len += 1; // rsi
+            pool[pool_len] = 7; pool_len += 1; // rdi
+        }
+
+        let mut vreg_phys = [-1i8; MAX_TRACKED_REGS];
+        let mut vreg_spill = [-1i16; MAX_TRACKED_REGS];
+        let mut saved_regs = [0u8; 8];
+        let mut n_saved = 0usize;
+
+        for &phys in &pool[..pool_len] {
+            let mut best_r: usize = MAX_TRACKED_REGS;
+            let mut best_s: u32 = 0;
+            for r in 0..MAX_TRACKED_REGS {
+                if vreg_phys[r] == -1 && reg_score[r] > best_s {
+                    best_s = reg_score[r];
+                    best_r = r;
+                }
+            }
+            if best_r == MAX_TRACKED_REGS {
+                break;
+            }
+            vreg_phys[best_r] = phys as i8;
+            if phys == 3 || phys == 6 || phys == 7 || phys >= 12 {
+                saved_regs[n_saved] = phys;
+                n_saved += 1;
+            }
+        }
+
+        let mut n_spills_tracked: i32 = 0;
+        for r in 0..MAX_TRACKED_REGS {
+            if vreg_phys[r] == -1 && reg_uses[r] > 0 {
+                vreg_spill[r] = n_spills_tracked as i16;
+                n_spills_tracked += 1;
+            }
+        }
+
+        let extra_spills = if (func.reg_count as usize) > MAX_TRACKED_REGS {
+            (func.reg_count as i32) - (MAX_TRACKED_REGS as i32)
+        } else {
+            0
+        };
+        let n_spills = n_spills_tracked + extra_spills;
+        let total_needed = ((n_saved as i32) + n_spills) * 8;
+        let total_aligned = (total_needed + 15) & !15;
+        let sub_rsp = total_aligned - (n_saved as i32) * 8;
+
+        Self {
+            reg_uses,
+            vreg_phys,
+            vreg_spill,
+            saved_regs,
+            n_saved,
+            n_spills_tracked,
+            sub_rsp,
+        }
+    }
+
+    #[inline]
+    fn phys(&self, reg: u16) -> i8 {
+        let idx = reg as usize;
+        if idx < MAX_TRACKED_REGS {
+            self.vreg_phys[idx]
+        } else {
+            -1
+        }
+    }
+
+    #[inline]
+    fn spill_disp(&self, reg: u16) -> i32 {
+        let idx = reg as usize;
+        let slot = if idx < MAX_TRACKED_REGS {
+            self.vreg_spill[idx] as i32
+        } else {
+            self.n_spills_tracked + (reg as i32 - MAX_TRACKED_REGS as i32)
+        };
+        -((self.n_saved as i32 + slot + 1) * 8)
+    }
+
+    #[inline]
+    fn emit_load(&self, buf: &mut Vec<u8>, dst_phys: u8, vreg: u16, rax_vreg: &mut i32) {
+        if dst_phys == 0 && *rax_vreg == vreg as i32 {
+            return;
+        }
+        let p = self.phys(vreg);
+        if p >= 0 {
+            if (p as u8) != dst_phys {
+                emit_mov_rr(buf, dst_phys, p as u8);
+            }
+        } else {
+            emit_rbp_mem(buf, 0x8B, dst_phys, self.spill_disp(vreg));
+        }
+        if dst_phys == 0 {
+            *rax_vreg = vreg as i32;
+        }
+    }
+
+    #[inline]
+    fn emit_store(&self, buf: &mut Vec<u8>, vreg: u16, src_phys: u8) {
+        let p = self.phys(vreg);
+        if p >= 0 {
+            if (p as u8) != src_phys {
+                emit_mov_rr(buf, p as u8, src_phys);
+            }
+        } else {
+            emit_rbp_mem(buf, 0x89, src_phys, self.spill_disp(vreg));
+        }
+    }
+
+    #[inline]
+    fn emit_store_rax_or_elide(
+        &self,
+        buf: &mut Vec<u8>,
+        insts: &[MirInst],
+        k: usize,
+        dst: u16,
+        rax_vreg: &mut i32,
+    ) {
+        let pd = self.phys(dst);
+        if pd >= 0 {
+            emit_mov_rr(buf, pd as u8, 0);
+        } else if !can_elide_spill_store(insts, k, dst, &self.reg_uses) {
+            emit_rbp_mem(buf, 0x89, 0, self.spill_disp(dst));
+        }
+        *rax_vreg = dst as i32;
+    }
 }
 
 /// Emit real x86-64 machine code for a single flat MIR function, returning both
@@ -47,51 +428,75 @@ pub fn emit_function_x86_64_with_relocs(
     insts: &[MirInst],
     abi: TargetAbi,
 ) -> Result<(Vec<u8>, Vec<CallReloc>), String> {
-    let mut out = Vec::with_capacity(insts.len() * 24 + 64);
-    let frame_bytes: i32 = (((func.reg_count as i32 + 1) * 8 + 15) & !15).max(16);
+    let ra = RegAlloc::build(func, insts, abi);
+    let mut out = Vec::with_capacity(insts.len() * 14 + 64);
 
-    // Prologue: push rbp; mov rbp, rsp; sub rsp, frame_bytes
-    out.extend_from_slice(&[0x55, 0x48, 0x89, 0xE5, 0x48, 0x81, 0xEC]);
-    out.extend_from_slice(&frame_bytes.to_le_bytes());
+    // Prologue: push rbp; mov rbp, rsp; push saved_regs...; sub rsp, sub_rsp
+    out.extend_from_slice(&[0x55, 0x48, 0x89, 0xE5]);
+    for i in 0..ra.n_saved {
+        emit_push(&mut out, ra.saved_regs[i]);
+    }
+    if ra.sub_rsp > 0 {
+        if ra.sub_rsp <= 127 {
+            out.extend_from_slice(&[0x48, 0x83, 0xEC, ra.sub_rsp as u8]);
+        } else {
+            out.extend_from_slice(&[0x48, 0x81, 0xEC]);
+            out.extend_from_slice(&ra.sub_rsp.to_le_bytes());
+        }
+    }
 
     let mut label_pos = [0usize; MAX_LABELS];
     let mut fixups: Vec<(usize, usize)> = Vec::new(); // (patch_offset, label_id)
     let mut call_relocs: Vec<CallReloc> = Vec::new();
+    let mut rax_vreg: i32 = -1;
+    let mut has_folded_imm = false;
+    let mut folded_imm: i64 = 0;
 
-    for inst in insts {
+    let mut k = 0usize;
+    while k < insts.len() {
+        let inst = insts[k];
+        if !has_folded_imm && is_foldable_const(insts, k, &ra.reg_uses) {
+            has_folded_imm = true;
+            folded_imm = inst.imm;
+            k += 1;
+            continue;
+        }
+        let use_imm = has_folded_imm;
+        let imm_val = folded_imm;
+        has_folded_imm = false;
+
         match inst.op {
             x if x == MirOp::Nop as u16 => {}
             x if x == MirOp::Param as u16 => {
-                let idx = inst.imm;
-                // Move ABI arg register into rax, then store to slot(dst)
-                match (abi, idx) {
-                    (TargetAbi::Win64, 0) => out.extend_from_slice(&[0x48, 0x89, 0xC8]), // mov rax, rcx
-                    (TargetAbi::Win64, 1) => out.extend_from_slice(&[0x48, 0x89, 0xD0]), // mov rax, rdx
-                    (TargetAbi::Win64, 2) => out.extend_from_slice(&[0x4C, 0x89, 0xC0]), // mov rax, r8
-                    (TargetAbi::Win64, 3) => out.extend_from_slice(&[0x4C, 0x89, 0xC8]), // mov rax, r9
-                    (TargetAbi::SysV, 0)  => out.extend_from_slice(&[0x48, 0x89, 0xF8]), // mov rax, rdi
-                    (TargetAbi::SysV, 1)  => out.extend_from_slice(&[0x48, 0x89, 0xF0]), // mov rax, rsi
-                    (TargetAbi::SysV, 2)  => out.extend_from_slice(&[0x48, 0x89, 0xD0]), // mov rax, rdx
-                    (TargetAbi::SysV, 3)  => out.extend_from_slice(&[0x48, 0x89, 0xC8]), // mov rax, rcx
-                    _ => return Err(format!("param index {idx} exceeds 4 register args in MVP")),
+                let src_reg: u8 = match (abi, inst.imm) {
+                    (TargetAbi::Win64, 0) => 1, // rcx
+                    (TargetAbi::Win64, 1) => 2, // rdx
+                    (TargetAbi::Win64, 2) => 8, // r8
+                    (TargetAbi::Win64, 3) => 9, // r9
+                    (TargetAbi::SysV, 0)  => 7, // rdi
+                    (TargetAbi::SysV, 1)  => 6, // rsi
+                    (TargetAbi::SysV, 2)  => 2, // rdx
+                    (TargetAbi::SysV, 3)  => 1, // rcx
+                    _ => return Err(format!("param index {} exceeds 4 register args in MVP", inst.imm)),
+                };
+                ra.emit_store(&mut out, inst.dst, src_reg);
+                if rax_vreg == inst.dst as i32 {
+                    rax_vreg = -1;
                 }
-                emit_store_rax(&mut out, inst.dst);
             }
             x if x == MirOp::Arg as u16 => {
-                let idx = inst.imm;
-                let prefix: [u8; 3] = match (abi, idx) {
-                    (TargetAbi::Win64, 0) => [0x48, 0x8B, 0x8D], // mov rcx, [rbp + disp32]
-                    (TargetAbi::Win64, 1) => [0x48, 0x8B, 0x95], // mov rdx, [rbp + disp32]
-                    (TargetAbi::Win64, 2) => [0x4C, 0x8B, 0x85], // mov r8,  [rbp + disp32]
-                    (TargetAbi::Win64, 3) => [0x4C, 0x8B, 0x8D], // mov r9,  [rbp + disp32]
-                    (TargetAbi::SysV, 0)  => [0x48, 0x8B, 0xBD], // mov rdi, [rbp + disp32]
-                    (TargetAbi::SysV, 1)  => [0x48, 0x8B, 0xB5], // mov rsi, [rbp + disp32]
-                    (TargetAbi::SysV, 2)  => [0x48, 0x8B, 0x95], // mov rdx, [rbp + disp32]
-                    (TargetAbi::SysV, 3)  => [0x48, 0x8B, 0x8D], // mov rcx, [rbp + disp32]
-                    _ => return Err(format!("arg index {idx} exceeds 4 register args")),
+                let dst_reg: u8 = match (abi, inst.imm) {
+                    (TargetAbi::Win64, 0) => 1, // rcx
+                    (TargetAbi::Win64, 1) => 2, // rdx
+                    (TargetAbi::Win64, 2) => 8, // r8
+                    (TargetAbi::Win64, 3) => 9, // r9
+                    (TargetAbi::SysV, 0)  => 7, // rdi
+                    (TargetAbi::SysV, 1)  => 6, // rsi
+                    (TargetAbi::SysV, 2)  => 2, // rdx
+                    (TargetAbi::SysV, 3)  => 1, // rcx
+                    _ => return Err(format!("arg index {} exceeds 4 register args", inst.imm)),
                 };
-                out.extend_from_slice(&prefix);
-                out.extend_from_slice(&slot_disp(inst.lhs).to_le_bytes());
+                ra.emit_load(&mut out, dst_reg, inst.lhs, &mut rax_vreg);
             }
             x if x == MirOp::Call as u16 => {
                 if abi == TargetAbi::Win64 {
@@ -107,100 +512,231 @@ pub fn emit_function_x86_64_with_relocs(
                 if abi == TargetAbi::Win64 {
                     out.extend_from_slice(&[0x48, 0x83, 0xC4, 0x20]); // add rsp, 32
                 }
-                emit_store_rax(&mut out, inst.dst);
+                ra.emit_store_rax_or_elide(&mut out, insts, k, inst.dst, &mut rax_vreg);
             }
             x if x == MirOp::Load64 as u16 => {
-                emit_load_rax(&mut out, inst.lhs);
-                emit_load_rcx(&mut out, inst.rhs);
+                ra.emit_load(&mut out, 0, inst.lhs, &mut rax_vreg);
+                ra.emit_load(&mut out, 1, inst.rhs, &mut rax_vreg);
                 out.extend_from_slice(&[0x48, 0x8B, 0x04, 0xC8]); // mov rax, [rax + rcx*8]
-                emit_store_rax(&mut out, inst.dst);
+                ra.emit_store_rax_or_elide(&mut out, insts, k, inst.dst, &mut rax_vreg);
             }
             x if x == MirOp::Store64 as u16 => {
-                emit_load_rax(&mut out, inst.lhs);
-                emit_load_rcx(&mut out, inst.rhs);
+                ra.emit_load(&mut out, 0, inst.lhs, &mut rax_vreg);
+                ra.emit_load(&mut out, 1, inst.rhs, &mut rax_vreg);
                 out.extend_from_slice(&[0x48, 0x8D, 0x04, 0xC8]); // lea rax, [rax + rcx*8]
-                emit_load_rcx(&mut out, inst.dst);
+                rax_vreg = -1;
+                ra.emit_load(&mut out, 1, inst.dst, &mut rax_vreg);
                 out.extend_from_slice(&[0x48, 0x89, 0x08]); // mov [rax], rcx
             }
             x if x == MirOp::ConstI64 as u16 => {
-                // movabs rax, imm64 => 48 B8 imm64
-                out.extend_from_slice(&[0x48, 0xB8]);
-                out.extend_from_slice(&inst.imm.to_le_bytes());
-                emit_store_rax(&mut out, inst.dst);
+                let pd = ra.phys(inst.dst);
+                if pd >= 0 {
+                    emit_mov_imm64_reg(&mut out, pd as u8, inst.imm);
+                    if rax_vreg == inst.dst as i32 {
+                        rax_vreg = -1;
+                    }
+                } else if (-0x8000_0000..=0x7FFF_FFFF).contains(&inst.imm) {
+                    emit_rbp_mem(&mut out, 0xC7, 0, ra.spill_disp(inst.dst));
+                    out.extend_from_slice(&(inst.imm as i32).to_le_bytes());
+                    if rax_vreg == inst.dst as i32 {
+                        rax_vreg = -1;
+                    }
+                } else {
+                    emit_mov_imm64_reg(&mut out, 0, inst.imm);
+                    ra.emit_store_rax_or_elide(&mut out, insts, k, inst.dst, &mut rax_vreg);
+                }
             }
             x if x == MirOp::Copy as u16 => {
-                emit_load_rax(&mut out, inst.lhs);
-                emit_store_rax(&mut out, inst.dst);
+                if inst.dst != inst.lhs {
+                    let pd = ra.phys(inst.dst);
+                    let pl = ra.phys(inst.lhs);
+                    if rax_vreg == inst.lhs as i32 {
+                        ra.emit_store_rax_or_elide(&mut out, insts, k, inst.dst, &mut rax_vreg);
+                    } else if pd >= 0 && pl >= 0 {
+                        emit_mov_rr(&mut out, pd as u8, pl as u8);
+                        if rax_vreg == inst.dst as i32 {
+                            rax_vreg = -1;
+                        }
+                    } else if pd >= 0 {
+                        emit_rbp_mem(&mut out, 0x8B, pd as u8, ra.spill_disp(inst.lhs));
+                        if rax_vreg == inst.dst as i32 {
+                            rax_vreg = -1;
+                        }
+                    } else if pl >= 0 {
+                        emit_rbp_mem(&mut out, 0x89, pl as u8, ra.spill_disp(inst.dst));
+                        if rax_vreg == inst.dst as i32 {
+                            rax_vreg = -1;
+                        }
+                    } else {
+                        ra.emit_load(&mut out, 0, inst.lhs, &mut rax_vreg);
+                        ra.emit_store_rax_or_elide(&mut out, insts, k, inst.dst, &mut rax_vreg);
+                    }
+                }
             }
-            x if x == MirOp::Add as u16 => {
-                emit_load_rax(&mut out, inst.lhs);
-                emit_load_rcx(&mut out, inst.rhs);
-                out.extend_from_slice(&[0x48, 0x01, 0xC8]); // add rax, rcx
-                emit_store_rax(&mut out, inst.dst);
-            }
-            x if x == MirOp::Sub as u16 => {
-                emit_load_rax(&mut out, inst.lhs);
-                emit_load_rcx(&mut out, inst.rhs);
-                out.extend_from_slice(&[0x48, 0x29, 0xC8]); // sub rax, rcx
-                emit_store_rax(&mut out, inst.dst);
+            x if x == MirOp::Add as u16
+                || x == MirOp::Sub as u16
+                || x == MirOp::BitAnd as u16
+                || x == MirOp::BitOr as u16
+                || x == MirOp::BitXor as u16 =>
+            {
+                let (op_mr, op_rm, imm_ext, is_comm): (u8, u8, u8, bool) = match x {
+                    o if o == MirOp::Add as u16 => (0x01, 0x03, 0, true),
+                    o if o == MirOp::Sub as u16 => (0x29, 0x2B, 5, false),
+                    o if o == MirOp::BitAnd as u16 => (0x21, 0x23, 4, true),
+                    o if o == MirOp::BitOr as u16 => (0x09, 0x0B, 1, true),
+                    _ => (0x31, 0x33, 6, true), // BitXor
+                };
+                let pd = ra.phys(inst.dst);
+                if use_imm {
+                    if inst.dst == inst.lhs && pd >= 0 {
+                        emit_alu_imm(&mut out, pd as u8, imm_ext, imm_val as i32);
+                        if rax_vreg == inst.dst as i32 {
+                            rax_vreg = -1;
+                        }
+                    } else {
+                        ra.emit_load(&mut out, 0, inst.lhs, &mut rax_vreg);
+                        emit_alu_imm(&mut out, 0, imm_ext, imm_val as i32);
+                        ra.emit_store_rax_or_elide(&mut out, insts, k, inst.dst, &mut rax_vreg);
+                    }
+                } else {
+                    let mut lhs = inst.lhs;
+                    let mut rhs = inst.rhs;
+                    if inst.dst == lhs && pd >= 0 {
+                        let pr = ra.phys(rhs);
+                        if pr >= 0 {
+                            emit_alu_rr(&mut out, op_mr, pd as u8, pr as u8);
+                        } else if rax_vreg == rhs as i32 {
+                            emit_alu_rr(&mut out, op_mr, pd as u8, 0);
+                        } else {
+                            emit_rbp_mem(&mut out, op_rm, pd as u8, ra.spill_disp(rhs));
+                        }
+                        if rax_vreg == inst.dst as i32 {
+                            rax_vreg = -1;
+                        }
+                    } else {
+                        if is_comm && rax_vreg == rhs as i32 && rax_vreg != lhs as i32 {
+                            core::mem::swap(&mut lhs, &mut rhs);
+                        }
+                        ra.emit_load(&mut out, 0, lhs, &mut rax_vreg);
+                        let pr = ra.phys(rhs);
+                        if pr >= 0 {
+                            emit_alu_rr(&mut out, op_mr, 0, pr as u8);
+                        } else {
+                            emit_rbp_mem(&mut out, op_rm, 0, ra.spill_disp(rhs));
+                        }
+                        ra.emit_store_rax_or_elide(&mut out, insts, k, inst.dst, &mut rax_vreg);
+                    }
+                }
             }
             x if x == MirOp::Mul as u16 => {
-                emit_load_rax(&mut out, inst.lhs);
-                emit_load_rcx(&mut out, inst.rhs);
-                out.extend_from_slice(&[0x48, 0x0F, 0xAF, 0xC1]); // imul rax, rcx
-                emit_store_rax(&mut out, inst.dst);
+                let pd = ra.phys(inst.dst);
+                if use_imm {
+                    if inst.dst == inst.lhs && pd >= 0 {
+                        emit_imul_imm(&mut out, pd as u8, pd as u8, imm_val as i32);
+                        if rax_vreg == inst.dst as i32 {
+                            rax_vreg = -1;
+                        }
+                    } else {
+                        let pl = ra.phys(inst.lhs);
+                        if pd >= 0 && pl >= 0 {
+                            emit_imul_imm(&mut out, pd as u8, pl as u8, imm_val as i32);
+                            if rax_vreg == inst.dst as i32 {
+                                rax_vreg = -1;
+                            }
+                        } else {
+                            ra.emit_load(&mut out, 0, inst.lhs, &mut rax_vreg);
+                            emit_imul_imm(&mut out, 0, 0, imm_val as i32);
+                            ra.emit_store_rax_or_elide(&mut out, insts, k, inst.dst, &mut rax_vreg);
+                        }
+                    }
+                } else {
+                    let mut lhs = inst.lhs;
+                    let mut rhs = inst.rhs;
+                    if inst.dst == lhs && pd >= 0 {
+                        let pr = ra.phys(rhs);
+                        if pr >= 0 {
+                            emit_imul_rr(&mut out, pd as u8, pr as u8);
+                        } else if rax_vreg == rhs as i32 {
+                            emit_imul_rr(&mut out, pd as u8, 0);
+                        } else {
+                            emit_imul_rm_rbp(&mut out, pd as u8, ra.spill_disp(rhs));
+                        }
+                        if rax_vreg == inst.dst as i32 {
+                            rax_vreg = -1;
+                        }
+                    } else {
+                        if rax_vreg == rhs as i32 && rax_vreg != lhs as i32 {
+                            core::mem::swap(&mut lhs, &mut rhs);
+                        }
+                        ra.emit_load(&mut out, 0, lhs, &mut rax_vreg);
+                        let pr = ra.phys(rhs);
+                        if pr >= 0 {
+                            emit_imul_rr(&mut out, 0, pr as u8);
+                        } else {
+                            emit_imul_rm_rbp(&mut out, 0, ra.spill_disp(rhs));
+                        }
+                        ra.emit_store_rax_or_elide(&mut out, insts, k, inst.dst, &mut rax_vreg);
+                    }
+                }
             }
             x if x == MirOp::Div as u16 => {
-                emit_load_rax(&mut out, inst.lhs);
-                emit_load_rcx(&mut out, inst.rhs);
+                ra.emit_load(&mut out, 0, inst.lhs, &mut rax_vreg);
+                ra.emit_load(&mut out, 1, inst.rhs, &mut rax_vreg);
                 out.extend_from_slice(&[0x48, 0x99, 0x48, 0xF7, 0xF9]); // cqo; idiv rcx
-                emit_store_rax(&mut out, inst.dst);
+                ra.emit_store_rax_or_elide(&mut out, insts, k, inst.dst, &mut rax_vreg);
             }
             x if x == MirOp::Rem as u16 => {
-                emit_load_rax(&mut out, inst.lhs);
-                emit_load_rcx(&mut out, inst.rhs);
-                out.extend_from_slice(&[0x48, 0x99, 0x48, 0xF7, 0xF9, 0x48, 0x89, 0xD0]); // cqo; idiv rcx; mov rax, rdx
-                emit_store_rax(&mut out, inst.dst);
+                ra.emit_load(&mut out, 0, inst.lhs, &mut rax_vreg);
+                ra.emit_load(&mut out, 1, inst.rhs, &mut rax_vreg);
+                out.extend_from_slice(&[0x48, 0x99, 0x48, 0xF7, 0xF9]); // cqo; idiv rcx
+                rax_vreg = -1;
+                ra.emit_store(&mut out, inst.dst, 2); // rdx
             }
-            x if x == MirOp::BitAnd as u16 => {
-                emit_load_rax(&mut out, inst.lhs);
-                emit_load_rcx(&mut out, inst.rhs);
-                out.extend_from_slice(&[0x48, 0x21, 0xC8]); // and rax, rcx
-                emit_store_rax(&mut out, inst.dst);
-            }
-            x if x == MirOp::BitOr as u16 => {
-                emit_load_rax(&mut out, inst.lhs);
-                emit_load_rcx(&mut out, inst.rhs);
-                out.extend_from_slice(&[0x48, 0x09, 0xC8]); // or rax, rcx
-                emit_store_rax(&mut out, inst.dst);
-            }
-            x if x == MirOp::BitXor as u16 => {
-                emit_load_rax(&mut out, inst.lhs);
-                emit_load_rcx(&mut out, inst.rhs);
-                out.extend_from_slice(&[0x48, 0x31, 0xC8]); // xor rax, rcx
-                emit_store_rax(&mut out, inst.dst);
-            }
-            x if x == MirOp::Shl as u16 => {
-                emit_load_rax(&mut out, inst.lhs);
-                emit_load_rcx(&mut out, inst.rhs);
-                out.extend_from_slice(&[0x48, 0xD3, 0xE0]); // shl rax, cl
-                emit_store_rax(&mut out, inst.dst);
-            }
-            x if x == MirOp::Shr as u16 => {
-                emit_load_rax(&mut out, inst.lhs);
-                emit_load_rcx(&mut out, inst.rhs);
-                out.extend_from_slice(&[0x48, 0xD3, 0xF8]); // sar rax, cl
-                emit_store_rax(&mut out, inst.dst);
+            x if x == MirOp::Shl as u16 || x == MirOp::Shr as u16 => {
+                let ext: u8 = if x == MirOp::Shl as u16 { 0xE0 } else { 0xF8 };
+                let pd = ra.phys(inst.dst);
+                if use_imm {
+                    if inst.dst == inst.lhs && pd >= 0 {
+                        emit_shift_imm(&mut out, pd as u8, ext, imm_val as u8);
+                        if rax_vreg == inst.dst as i32 {
+                            rax_vreg = -1;
+                        }
+                    } else {
+                        ra.emit_load(&mut out, 0, inst.lhs, &mut rax_vreg);
+                        emit_shift_imm(&mut out, 0, ext, imm_val as u8);
+                        ra.emit_store_rax_or_elide(&mut out, insts, k, inst.dst, &mut rax_vreg);
+                    }
+                } else if inst.dst == inst.lhs && pd >= 0 {
+                    ra.emit_load(&mut out, 1, inst.rhs, &mut rax_vreg);
+                    let p = pd as u8;
+                    let rex = 0x48 | ((p >> 3) & 1);
+                    out.extend_from_slice(&[rex, 0xD3, ext | (p & 7)]);
+                    if rax_vreg == inst.dst as i32 {
+                        rax_vreg = -1;
+                    }
+                } else {
+                    ra.emit_load(&mut out, 0, inst.lhs, &mut rax_vreg);
+                    ra.emit_load(&mut out, 1, inst.rhs, &mut rax_vreg);
+                    out.extend_from_slice(&[0x48, 0xD3, ext]);
+                    ra.emit_store_rax_or_elide(&mut out, insts, k, inst.dst, &mut rax_vreg);
+                }
             }
             x if x == MirOp::Neg as u16 => {
-                emit_load_rax(&mut out, inst.lhs);
-                out.extend_from_slice(&[0x48, 0xF7, 0xD8]); // neg rax
-                emit_store_rax(&mut out, inst.dst);
+                let pd = ra.phys(inst.dst);
+                if inst.dst == inst.lhs && pd >= 0 {
+                    let p = pd as u8;
+                    let rex = 0x48 | ((p >> 3) & 1);
+                    out.extend_from_slice(&[rex, 0xF7, 0xD8 | (p & 7)]);
+                    if rax_vreg == inst.dst as i32 {
+                        rax_vreg = -1;
+                    }
+                } else {
+                    ra.emit_load(&mut out, 0, inst.lhs, &mut rax_vreg);
+                    out.extend_from_slice(&[0x48, 0xF7, 0xD8]); // neg rax
+                    ra.emit_store_rax_or_elide(&mut out, insts, k, inst.dst, &mut rax_vreg);
+                }
             }
             x if x >= MirOp::CmpEq as u16 && x <= MirOp::CmpGe as u16 => {
-                emit_load_rax(&mut out, inst.lhs);
-                emit_load_rcx(&mut out, inst.rhs);
-                // cmp rax, rcx => 48 39 C8; setcc al => 0F 9x C0; movzx rax, al => 48 0F B6 C0
                 let setcc: u8 = match x {
                     o if o == MirOp::CmpEq as u16 => 0x94,
                     o if o == MirOp::CmpNe as u16 => 0x95,
@@ -209,8 +745,51 @@ pub fn emit_function_x86_64_with_relocs(
                     o if o == MirOp::CmpGt as u16 => 0x9F,
                     _ => 0x9D, // CmpGe
                 };
-                out.extend_from_slice(&[0x48, 0x39, 0xC8, 0x0F, setcc, 0xC0, 0x48, 0x0F, 0xB6, 0xC0]);
-                emit_store_rax(&mut out, inst.dst);
+                let pl = ra.phys(inst.lhs);
+                if use_imm {
+                    if pl >= 0 {
+                        emit_alu_imm(&mut out, pl as u8, 7, imm_val as i32);
+                    } else {
+                        ra.emit_load(&mut out, 0, inst.lhs, &mut rax_vreg);
+                        emit_alu_imm(&mut out, 0, 7, imm_val as i32);
+                    }
+                } else {
+                    let pr = ra.phys(inst.rhs);
+                    if pl >= 0 {
+                        if pr >= 0 {
+                            emit_alu_rr(&mut out, 0x39, pl as u8, pr as u8);
+                        } else if rax_vreg == inst.rhs as i32 {
+                            emit_alu_rr(&mut out, 0x39, pl as u8, 0);
+                        } else {
+                            emit_rbp_mem(&mut out, 0x3B, pl as u8, ra.spill_disp(inst.rhs));
+                        }
+                    } else {
+                        ra.emit_load(&mut out, 0, inst.lhs, &mut rax_vreg);
+                        if pr >= 0 {
+                            emit_alu_rr(&mut out, 0x39, 0, pr as u8);
+                        } else {
+                            emit_rbp_mem(&mut out, 0x3B, 0, ra.spill_disp(inst.rhs));
+                        }
+                    }
+                }
+                // Fuse Cmp* + BrIfZero when cmp result is single-use
+                if k + 1 < insts.len()
+                    && insts[k + 1].op == MirOp::BrIfZero as u16
+                    && insts[k + 1].lhs == inst.dst
+                    && (inst.dst as usize) < MAX_TRACKED_REGS
+                    && ra.reg_uses[inst.dst as usize] == 2
+                {
+                    let inv_jcc = (setcc - 0x10) ^ 1;
+                    out.extend_from_slice(&[0x0F, inv_jcc]);
+                    let patch = out.len();
+                    out.extend_from_slice(&[0, 0, 0, 0]);
+                    fixups.push((patch, insts[k + 1].imm as usize));
+                    k += 2;
+                    continue;
+                }
+                // setcc al; movzx eax, al (zero-extends to rax)
+                out.extend_from_slice(&[0x0F, setcc, 0xC0, 0x0F, 0xB6, 0xC0]);
+                ra.emit_store_rax_or_elide(&mut out, insts, k, inst.dst, &mut rax_vreg);
             }
             x if x == MirOp::Label as u16 => {
                 let id = inst.imm as usize;
@@ -218,6 +797,7 @@ pub fn emit_function_x86_64_with_relocs(
                     return Err("too many labels".into());
                 }
                 label_pos[id] = out.len();
+                rax_vreg = -1;
             }
             x if x == MirOp::Jmp as u16 => {
                 let id = inst.imm as usize;
@@ -225,22 +805,41 @@ pub fn emit_function_x86_64_with_relocs(
                 let patch = out.len();
                 out.extend_from_slice(&[0, 0, 0, 0]);
                 fixups.push((patch, id));
+                rax_vreg = -1;
             }
             x if x == MirOp::BrIfZero as u16 => {
                 let id = inst.imm as usize;
-                emit_load_rax(&mut out, inst.lhs);
-                out.extend_from_slice(&[0x48, 0x85, 0xC0, 0x0F, 0x84]); // test rax, rax; je rel32
+                let pl = ra.phys(inst.lhs);
+                if pl >= 0 {
+                    emit_alu_rr(&mut out, 0x85, pl as u8, pl as u8); // test pl, pl
+                } else {
+                    ra.emit_load(&mut out, 0, inst.lhs, &mut rax_vreg);
+                    out.extend_from_slice(&[0x48, 0x85, 0xC0]); // test rax, rax
+                }
+                out.extend_from_slice(&[0x0F, 0x84]); // je rel32
                 let patch = out.len();
                 out.extend_from_slice(&[0, 0, 0, 0]);
                 fixups.push((patch, id));
             }
             x if x == MirOp::Ret as u16 => {
-                emit_load_rax(&mut out, inst.lhs);
-                // mov rsp, rbp; pop rbp; ret => 48 89 EC 5D C3
-                out.extend_from_slice(&[0x48, 0x89, 0xEC, 0x5D, 0xC3]);
+                ra.emit_load(&mut out, 0, inst.lhs, &mut rax_vreg);
+                if ra.sub_rsp > 0 {
+                    if ra.n_saved == 0 {
+                        out.extend_from_slice(&[0x48, 0x89, 0xEC]); // mov rsp, rbp
+                    } else {
+                        let disp = -((ra.n_saved as i8) * 8);
+                        out.extend_from_slice(&[0x48, 0x8D, 0x65, disp as u8]); // lea rsp, [rbp - n_saved*8]
+                    }
+                }
+                for i in (0..ra.n_saved).rev() {
+                    emit_pop(&mut out, ra.saved_regs[i]);
+                }
+                out.extend_from_slice(&[0x5D, 0xC3]); // pop rbp; ret
+                rax_vreg = -1;
             }
             other => return Err(format!("unsupported MirOp {other}")),
         }
+        k += 1;
     }
 
     for (patch, lbl) in fixups {
