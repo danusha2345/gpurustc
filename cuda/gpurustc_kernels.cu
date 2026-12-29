@@ -402,7 +402,324 @@ __global__ void k_brace_scan_blocks(
     }
 }
 
-// Pass 1c-3: Each 256-thread block resolves exact per-byte brace depth over 1024 bytes,
+static __device__ __forceinline__ uint32_t block_inclusive_scan_u32_256(
+    uint32_t val,
+    uint32_t s_buf[2][256],
+    uint32_t tid
+) {
+    int cur = 0;
+    s_buf[0][tid] = val;
+    __syncthreads();
+    #pragma unroll
+    for (uint32_t offset = 1u; offset < 256u; offset <<= 1) {
+        int nxt = cur ^ 1;
+        uint32_t v = s_buf[cur][tid];
+        if (tid >= offset) {
+            v += s_buf[cur][tid - offset];
+        }
+        s_buf[nxt][tid] = v;
+        __syncthreads();
+        cur = nxt;
+    }
+    return s_buf[cur][tid];
+}
+
+static __device__ __forceinline__ bool is_top_level_fn_start(
+    const uint8_t *src,
+    const uint8_t *states,
+    const uint8_t *s_src,
+    const uint8_t *s_st,
+    uint32_t off,
+    uint32_t idx,
+    uint32_t n,
+    int32_t d_before,
+    uint8_t b,
+    uint8_t st
+) {
+    if (d_before != 0 || st != 1u || b != 'f' || idx + 2u > n) {
+        return false;
+    }
+    uint8_t prev_st = (off > 0u) ? s_st[off - 1u] : ((idx == 0u) ? 0u : states[idx - 1u]);
+    if (prev_st == 1u) {
+        return false;
+    }
+    uint8_t b1 = (off + 1u < 1024u) ? s_src[off + 1u] : src[idx + 1u];
+    if (b1 != 'n') {
+        return false;
+    }
+    uint8_t st2 = (idx + 2u == n)
+        ? 0u
+        : ((off + 2u < 1024u) ? s_st[off + 2u] : states[idx + 2u]);
+    return st2 != 1u;
+}
+
+// Pass 1c-2b: Each 256-thread block resolves per-byte brace depth over 1024 bytes
+// and reduces ONLY the block's top-level `fn` start count and depth 1->0 closing `}`
+// end count into block_start_counts[b] and block_end_counts[b] (zero atomicAdd).
+__global__ void k_fn_span_count_blocks(
+    const uint8_t *src,
+    const uint8_t *states,
+    const int32_t *block_deltas,
+    uint32_t n,
+    uint32_t *block_start_counts,
+    uint32_t *block_end_counts
+) {
+    __shared__ uint8_t s_src[1024];
+    __shared__ uint8_t s_st[1024];
+    __shared__ int32_t s_scan[2][256];
+
+    uint32_t tid = threadIdx.x;
+    uint32_t base = blockIdx.x * 1024u;
+
+    #pragma unroll
+    for (uint32_t k = 0u; k < 4u; ++k) {
+        uint32_t off = tid + k * 256u;
+        uint32_t idx = base + off;
+        if (idx < n) {
+            s_src[off] = src[idx];
+            s_st[off] = states[idx];
+        } else {
+            s_src[off] = 0u;
+            s_st[off] = 0u;
+        }
+    }
+    __syncthreads();
+
+    uint32_t local_off = tid * 4u;
+    int32_t acc = 0;
+    #pragma unroll
+    for (uint32_t k = 0u; k < 4u; ++k) {
+        uint32_t off = local_off + k;
+        if (base + off < n && s_st[off] == 0u) {
+            uint8_t b = s_src[off];
+            if (b == '{') acc += 1;
+            else if (b == '}') acc -= 1;
+        }
+    }
+
+    block_inclusive_scan_i32_256(acc, s_scan, tid);
+
+    int32_t block_init = (blockIdx.x == 0u) ? 0 : block_deltas[blockIdx.x - 1u];
+    int32_t depth = block_init + ((tid == 0u) ? 0 : s_scan[0][tid - 1u]);
+
+    uint32_t local_starts = 0u;
+    uint32_t local_ends = 0u;
+    #pragma unroll
+    for (uint32_t k = 0u; k < 4u; ++k) {
+        uint32_t off = local_off + k;
+        uint32_t idx = base + off;
+        if (idx >= n) break;
+
+        uint8_t b = s_src[off];
+        uint8_t st = s_st[off];
+        int32_t d_before = depth;
+        int32_t delta = (st == 0u) ? ((b == '{') ? 1 : ((b == '}') ? -1 : 0)) : 0;
+        depth = d_before + delta;
+
+        if (is_top_level_fn_start(src, states, s_src, s_st, off, idx, n, d_before, b, st)) {
+            local_starts += 1u;
+        }
+        if (d_before == 1 && depth == 0) {
+            local_ends += 1u;
+        }
+    }
+
+    // Reuse s_scan[0] and s_scan[1] for block-level count reductions
+    __syncthreads();
+    uint32_t *s_starts = (uint32_t *)s_scan[0];
+    uint32_t *s_ends = (uint32_t *)s_scan[1];
+    s_starts[tid] = local_starts;
+    s_ends[tid] = local_ends;
+    __syncthreads();
+
+    #pragma unroll
+    for (uint32_t stride = 128u; stride > 0u; stride >>= 1) {
+        if (tid < stride) {
+            s_starts[tid] += s_starts[tid + stride];
+            s_ends[tid] += s_ends[tid + stride];
+        }
+        __syncthreads();
+    }
+
+    if (tid == 0u) {
+        block_start_counts[blockIdx.x] = s_starts[0];
+        block_end_counts[blockIdx.x] = s_ends[0];
+    }
+}
+
+// Pass 1c-2c: Single-block (256 threads) inclusive prefix sum over both
+// block_start_counts[0..num_blocks] and block_end_counts[0..num_blocks].
+// Writes total counts [total_starts, total_ends] into totals_out[0..2].
+__global__ void k_u32_scan_blocks(
+    uint32_t *block_start_counts,
+    uint32_t *block_end_counts,
+    uint32_t num_blocks,
+    uint32_t *totals_out
+) {
+    __shared__ uint32_t s_buf[2][256];
+
+    uint32_t tid = threadIdx.x;
+    uint32_t chunk = (num_blocks + 255u) / 256u;
+    uint32_t start = tid * chunk;
+    uint32_t end = start + chunk;
+    if (end > num_blocks) end = num_blocks;
+
+    // Scan block_start_counts
+    uint32_t acc_s = 0u;
+    for (uint32_t i = start; i < end; ++i) {
+        acc_s += block_start_counts[i];
+        block_start_counts[i] = acc_s;
+    }
+    block_inclusive_scan_u32_256(acc_s, s_buf, tid);
+    if (tid > 0u && start < end) {
+        uint32_t prefix_s = s_buf[0][tid - 1u];
+        for (uint32_t i = start; i < end; ++i) {
+            block_start_counts[i] += prefix_s;
+        }
+    }
+    __syncthreads();
+
+    // Scan block_end_counts
+    uint32_t acc_e = 0u;
+    for (uint32_t i = start; i < end; ++i) {
+        acc_e += block_end_counts[i];
+        block_end_counts[i] = acc_e;
+    }
+    block_inclusive_scan_u32_256(acc_e, s_buf, tid);
+    if (tid > 0u && start < end) {
+        uint32_t prefix_e = s_buf[0][tid - 1u];
+        for (uint32_t i = start; i < end; ++i) {
+            block_end_counts[i] += prefix_e;
+        }
+    }
+    __syncthreads();
+
+    if (tid == 0u && totals_out != nullptr) {
+        totals_out[0] = (num_blocks > 0u) ? block_start_counts[num_blocks - 1u] : 0u;
+        totals_out[1] = (num_blocks > 0u) ? block_end_counts[num_blocks - 1u] : 0u;
+    }
+}
+
+// Pass 1c-3 (Deterministic Ordered): Emits strictly ascending byte-sorted
+// fn_starts and fn_ends directly in VRAM using block + intra-block prefix sums
+// (ZERO atomicAdd, ZERO host sort).
+__global__ void k_find_fn_spans_ordered(
+    const uint8_t *src,
+    const uint8_t *states,
+    const int32_t *block_deltas,
+    const uint32_t *block_start_counts,
+    const uint32_t *block_end_counts,
+    uint32_t n,
+    uint32_t *fn_starts,
+    uint32_t *fn_ends,
+    uint32_t max_fns
+) {
+    uint32_t b_start_base = (blockIdx.x == 0u) ? 0u : block_start_counts[blockIdx.x - 1u];
+    uint32_t b_start_end  = block_start_counts[blockIdx.x];
+    uint32_t b_end_base   = (blockIdx.x == 0u) ? 0u : block_end_counts[blockIdx.x - 1u];
+    uint32_t b_end_end    = block_end_counts[blockIdx.x];
+    if (b_start_base == b_start_end && b_end_base == b_end_end) {
+        return;
+    }
+
+    __shared__ uint8_t s_src[1024];
+    __shared__ uint8_t s_st[1024];
+    __shared__ int32_t s_scan[2][256];
+
+    uint32_t tid = threadIdx.x;
+    uint32_t base = blockIdx.x * 1024u;
+
+    #pragma unroll
+    for (uint32_t k = 0u; k < 4u; ++k) {
+        uint32_t off = tid + k * 256u;
+        uint32_t idx = base + off;
+        if (idx < n) {
+            s_src[off] = src[idx];
+            s_st[off] = states[idx];
+        } else {
+            s_src[off] = 0u;
+            s_st[off] = 0u;
+        }
+    }
+    __syncthreads();
+
+    uint32_t local_off = tid * 4u;
+    int32_t acc = 0;
+    #pragma unroll
+    for (uint32_t k = 0u; k < 4u; ++k) {
+        uint32_t off = local_off + k;
+        if (base + off < n && s_st[off] == 0u) {
+            uint8_t b = s_src[off];
+            if (b == '{') acc += 1;
+            else if (b == '}') acc -= 1;
+        }
+    }
+
+    block_inclusive_scan_i32_256(acc, s_scan, tid);
+
+    int32_t block_init = (blockIdx.x == 0u) ? 0 : block_deltas[blockIdx.x - 1u];
+    int32_t depth = block_init + ((tid == 0u) ? 0 : s_scan[0][tid - 1u]);
+
+    uint8_t start_mask = 0u;
+    uint8_t end_mask = 0u;
+    uint32_t local_starts = 0u;
+    uint32_t local_ends = 0u;
+
+    #pragma unroll
+    for (uint32_t k = 0u; k < 4u; ++k) {
+        uint32_t off = local_off + k;
+        uint32_t idx = base + off;
+        if (idx >= n) break;
+
+        uint8_t b = s_src[off];
+        uint8_t st = s_st[off];
+        int32_t d_before = depth;
+        int32_t delta = (st == 0u) ? ((b == '{') ? 1 : ((b == '}') ? -1 : 0)) : 0;
+        depth = d_before + delta;
+
+        if (is_top_level_fn_start(src, states, s_src, s_st, off, idx, n, d_before, b, st)) {
+            start_mask |= (uint8_t)(1u << k);
+            local_starts += 1u;
+        }
+        if (d_before == 1 && depth == 0) {
+            end_mask |= (uint8_t)(1u << k);
+            local_ends += 1u;
+        }
+    }
+
+    // Intra-block inclusive prefix scans for start & end ranks (reusing s_scan)
+    __syncthreads();
+    uint32_t (*s_uscan)[256] = (uint32_t (*)[256])s_scan;
+
+    block_inclusive_scan_u32_256(local_starts, s_uscan, tid);
+    uint32_t s_rank = (tid == 0u) ? 0u : s_uscan[0][tid - 1u];
+    __syncthreads();
+
+    block_inclusive_scan_u32_256(local_ends, s_uscan, tid);
+    uint32_t e_rank = (tid == 0u) ? 0u : s_uscan[0][tid - 1u];
+
+    uint32_t s_pos = b_start_base + s_rank;
+    uint32_t e_pos = b_end_base + e_rank;
+
+    #pragma unroll
+    for (uint32_t k = 0u; k < 4u; ++k) {
+        uint32_t idx = base + local_off + k;
+        if ((start_mask >> k) & 1u) {
+            if (s_pos < max_fns) {
+                fn_starts[s_pos] = idx;
+            }
+            s_pos += 1u;
+        }
+        if ((end_mask >> k) & 1u) {
+            if (e_pos < max_fns) {
+                fn_ends[e_pos] = idx;
+            }
+            e_pos += 1u;
+        }
+    }
+}
+
+// Pass 1c-3 (Legacy atomic): Each 256-thread block resolves exact per-byte brace depth over 1024 bytes,
 // records every top-level `fn` keyword byte offset into fn_starts (counts[0])
 // and every depth 1->0 closing `}` byte offset into fn_ends (counts[1]).
 __global__ void k_find_fn_spans(
@@ -2046,9 +2363,15 @@ __global__ __launch_bounds__(64, 8) void k_parse_fns_gpu(
     uint32_t fid = blockIdx.x * blockDim.x + threadIdx.x;
     if (fid >= num_funcs) return;
 
+    // Zero output header up front so back-to-back optimizer/codegen kernels never read
+    // uninitialized metadata if this function bails out and sets fail_flag.
+    GpuMirFunc zero_hdr = { 0u, 0u, 0u, 0u, 0u };
+    funcs_out[fid] = zero_hdr;
+
     uint32_t fn_start = fn_starts[fid];
     uint32_t fn_end = fn_ends[fid];
-    if (fn_end < fn_start || (fn_end - fn_start) >= 65535u) {
+    if (fn_end <= fn_start || (fn_end - fn_start) >= 65535u
+        || (fid + 1u < num_funcs && fn_starts[fid + 1u] <= fn_end)) {
         atomicOr(fail_flag, 1u);
         return;
     }

@@ -1,6 +1,9 @@
 //! Zero-dependency dynamic CUDA Driver API (`nvcuda.dll` / `libcuda.so.1`) runner
 //! for `gpurustc_kernels.fatbin` / `gpurustc_kernels.ptx`. Works identically on Native NVIDIA and GCL6 drivers.
 
+#[cfg(unix)]
+mod unix_loader;
+
 use core::ffi::{c_char, c_int, c_uint, c_void};
 use std::ffi::CString;
 use std::path::Path;
@@ -20,6 +23,8 @@ unsafe extern "system" {
 }
 
 struct CudaApi {
+    #[cfg(unix)]
+    _lib: unix_loader::DynLib,
     cu_init: unsafe extern "C" fn(c_uint) -> CuResult,
     cu_device_get_count: unsafe extern "C" fn(*mut c_int) -> CuResult,
     cu_device_get: unsafe extern "C" fn(*mut CuDevice, c_int) -> CuResult,
@@ -76,6 +81,40 @@ unsafe fn load_cuda_api() -> Result<CudaApi, String> {
     })
 }
 
+#[cfg(unix)]
+unsafe fn load_cuda_api() -> Result<CudaApi, String> {
+    let lib = unix_loader::DynLib::open_cuda()?;
+    macro_rules! sym {
+        ($name:literal) => {{
+            let p = unsafe { lib.symbol(concat!($name, "\0").as_bytes())? };
+            unsafe { core::mem::transmute(p) }
+        }};
+    }
+    Ok(CudaApi {
+        cu_init: sym!("cuInit"),
+        cu_device_get_count: sym!("cuDeviceGetCount"),
+        cu_device_get: sym!("cuDeviceGet"),
+        cu_device_get_name: sym!("cuDeviceGetName"),
+        cu_ctx_create: sym!("cuCtxCreate_v2"),
+        cu_ctx_destroy: sym!("cuCtxDestroy_v2"),
+        cu_module_load_data: sym!("cuModuleLoadData"),
+        cu_module_unload: sym!("cuModuleUnload"),
+        cu_module_get_function: sym!("cuModuleGetFunction"),
+        cu_mem_alloc: sym!("cuMemAlloc_v2"),
+        cu_mem_free: sym!("cuMemFree_v2"),
+        cu_memcpy_htod: sym!("cuMemcpyHtoD_v2"),
+        cu_memcpy_dtoh: sym!("cuMemcpyDtoH_v2"),
+        cu_launch_kernel: sym!("cuLaunchKernel"),
+        cu_ctx_synchronize: sym!("cuCtxSynchronize"),
+        _lib: lib,
+    })
+}
+
+#[cfg(not(any(windows, unix)))]
+unsafe fn load_cuda_api() -> Result<CudaApi, String> {
+    Err("CUDA Driver API dynamic loading is supported on Windows and Unix".into())
+}
+
 pub struct GpuCompilerContext {
     api: CudaApi,
     ctx: CuContext,
@@ -86,6 +125,9 @@ pub struct GpuCompilerContext {
     k_token_stats: CuFunction,
     k_brace_block_scan: Option<CuFunction>,
     k_brace_scan_blocks: Option<CuFunction>,
+    k_fn_span_count_blocks: Option<CuFunction>,
+    k_u32_scan_blocks: Option<CuFunction>,
+    k_find_fn_spans_ordered: Option<CuFunction>,
     k_find_fn_spans: Option<CuFunction>,
     k_parse_fns_gpu: Option<CuFunction>,
     k_optimize_mir_gpu: Option<CuFunction>,
@@ -97,7 +139,6 @@ pub struct GpuCompilerContext {
 impl GpuCompilerContext {
     /// Initialize CUDA device 0 and load a `.fatbin` (precompiled SASS + PTX fallback)
     /// or `.ptx` kernel module.
-    #[cfg(windows)]
     pub fn try_new(kernel_path: &Path) -> Result<Self, String> {
         let mut kernel_bytes = std::fs::read(kernel_path)
             .map_err(|e| format!("failed to read kernel module {}: {e}", kernel_path.display()))?;
@@ -155,6 +196,9 @@ impl GpuCompilerContext {
                 k_token_stats: get_fn("k_token_stats_gpu")?,
                 k_brace_block_scan: get_fn("k_brace_block_scan").ok(),
                 k_brace_scan_blocks: get_fn("k_brace_scan_blocks").ok(),
+                k_fn_span_count_blocks: get_fn("k_fn_span_count_blocks").ok(),
+                k_u32_scan_blocks: get_fn("k_u32_scan_blocks").ok(),
+                k_find_fn_spans_ordered: get_fn("k_find_fn_spans_ordered").ok(),
                 k_find_fn_spans: get_fn("k_find_fn_spans").ok(),
                 k_parse_fns_gpu: get_fn("k_parse_fns_gpu").ok(),
                 k_optimize_mir_gpu: get_fn("k_optimize_mir_gpu").ok(),
@@ -387,8 +431,8 @@ impl GpuCompilerContext {
         Ok(stats)
     }
 
-    /// Run 3-pass DFA lexing + 3-pass structural brace-depth & top-level `fn` span
-    /// discovery entirely in VRAM (zero per-byte `states` D2H copy).
+    /// Run 3-pass DFA lexing + deterministic block-prefix-sum brace-depth & top-level `fn` span
+    /// discovery entirely in VRAM (zero per-byte `states` D2H copy, zero `atomicAdd`, zero CPU sort).
     /// Returns sorted `(start_byte, end_byte)` pairs (inclusive of closing `}`),
     /// where `start_byte` points directly to the `fn` keyword.
     pub fn find_fn_spans_gpu(&self, src: &[u8]) -> Result<Vec<(u32, u32)>, String> {
@@ -402,9 +446,23 @@ impl GpuCompilerContext {
         let k_brace_scan_blocks = self
             .k_brace_scan_blocks
             .ok_or_else(|| "kernel k_brace_scan_blocks not found in loaded module".to_string())?;
-        let k_find_fn_spans = self
-            .k_find_fn_spans
-            .ok_or_else(|| "kernel k_find_fn_spans not found in loaded module".to_string())?;
+
+        let ordered_kernels = match (
+            self.k_fn_span_count_blocks,
+            self.k_u32_scan_blocks,
+            self.k_find_fn_spans_ordered,
+        ) {
+            (Some(c), Some(s), Some(o)) => Some((c, s, o)),
+            _ => None,
+        };
+        let k_find_fn_spans_legacy = if ordered_kernels.is_none() {
+            Some(
+                self.k_find_fn_spans
+                    .ok_or_else(|| "kernel k_find_fn_spans not found in loaded module".to_string())?,
+            )
+        } else {
+            None
+        };
 
         let n_u32 = n as u32;
         let num_blocks = (n_u32 + 1023) / 1024;
@@ -412,13 +470,20 @@ impl GpuCompilerContext {
         let max_fns = ((n / 8) + 64).min(n.max(64)) as u32;
 
         // Single contiguous device buffer (16-byte aligned):
-        // [src | states | dfa_totals | brace_deltas | counts(2*u32) | fn_starts | fn_ends]
+        // [src | states | dfa_totals | brace_deltas | blk_starts | blk_ends | counts(2*u32) | fn_starts | fn_ends]
         let off_st = (n + 15) & !15;
         let off_totals = (off_st + n + 15) & !15;
         let totals_bytes = (num_blocks as usize) * 9;
         let off_bdeltas = (off_totals + totals_bytes + 15) & !15;
         let bdeltas_bytes = (num_blocks as usize) * core::mem::size_of::<i32>();
-        let off_counts = (off_bdeltas + bdeltas_bytes + 15) & !15;
+        let blk_cnt_bytes = if ordered_kernels.is_some() {
+            (num_blocks as usize) * core::mem::size_of::<u32>()
+        } else {
+            0
+        };
+        let off_blk_starts = (off_bdeltas + bdeltas_bytes + 15) & !15;
+        let off_blk_ends = (off_blk_starts + blk_cnt_bytes + 15) & !15;
+        let off_counts = (off_blk_ends + blk_cnt_bytes + 15) & !15;
         let counts_bytes = 2 * core::mem::size_of::<u32>();
         let off_starts = (off_counts + counts_bytes + 15) & !15;
         let spans_bytes = (max_fns as usize) * core::mem::size_of::<u32>();
@@ -436,6 +501,8 @@ impl GpuCompilerContext {
             let mut d_st = d_buf + off_st as u64;
             let mut d_totals = d_buf + off_totals as u64;
             let mut d_bdeltas = d_buf + off_bdeltas as u64;
+            let mut d_blk_starts = d_buf + off_blk_starts as u64;
+            let mut d_blk_ends = d_buf + off_blk_ends as u64;
             let mut d_counts = d_buf + off_counts as u64;
             let mut d_starts = d_buf + off_starts as u64;
             let mut d_ends = d_buf + off_ends as u64;
@@ -445,14 +512,16 @@ impl GpuCompilerContext {
                 if rc != 0 {
                     return Err(format!("cuMemcpyHtoD(src) failed rc={rc}"));
                 }
-                let zero_counts = [0u32; 2];
-                let rc = (self.api.cu_memcpy_htod)(
-                    d_counts,
-                    zero_counts.as_ptr() as *const c_void,
-                    counts_bytes,
-                );
-                if rc != 0 {
-                    return Err(format!("cuMemcpyHtoD(counts_zero) failed rc={rc}"));
+                if ordered_kernels.is_none() {
+                    let zero_counts = [0u32; 2];
+                    let rc = (self.api.cu_memcpy_htod)(
+                        d_counts,
+                        zero_counts.as_ptr() as *const c_void,
+                        counts_bytes,
+                    );
+                    if rc != 0 {
+                        return Err(format!("cuMemcpyHtoD(counts_zero) failed rc={rc}"));
+                    }
                 }
 
                 // Pass 1: DFA block scan
@@ -534,25 +603,80 @@ impl GpuCompilerContext {
                     }
                 }
 
-                // Pass 6: Find top-level `fn` starts and depth 1->0 closing `}` ends
-                let mut n_arg6 = n_u32;
-                let mut max_fns_arg = max_fns;
-                let mut p_pass6: [*mut c_void; 8] = [
-                    &mut d_src as *mut _ as *mut c_void,
-                    &mut d_st as *mut _ as *mut c_void,
-                    &mut d_bdeltas as *mut _ as *mut c_void,
-                    &mut n_arg6 as *mut _ as *mut c_void,
-                    &mut d_starts as *mut _ as *mut c_void,
-                    &mut d_ends as *mut _ as *mut c_void,
-                    &mut d_counts as *mut _ as *mut c_void,
-                    &mut max_fns_arg as *mut _ as *mut c_void,
-                ];
-                let rc = (self.api.cu_launch_kernel)(
-                    k_find_fn_spans, num_blocks, 1, 1, 256, 1, 1,
-                    0, core::ptr::null_mut(), p_pass6.as_mut_ptr(), core::ptr::null_mut(),
-                );
-                if rc != 0 {
-                    return Err(format!("k_find_fn_spans failed rc={rc}"));
+                // Pass 6: Deterministic ordered span emission (or legacy atomic fallback)
+                if let Some((k_count_blocks, k_u32_scan, k_find_ordered)) = ordered_kernels {
+                    let mut n_arg6a = n_u32;
+                    let mut p_pass6a: [*mut c_void; 6] = [
+                        &mut d_src as *mut _ as *mut c_void,
+                        &mut d_st as *mut _ as *mut c_void,
+                        &mut d_bdeltas as *mut _ as *mut c_void,
+                        &mut n_arg6a as *mut _ as *mut c_void,
+                        &mut d_blk_starts as *mut _ as *mut c_void,
+                        &mut d_blk_ends as *mut _ as *mut c_void,
+                    ];
+                    let rc = (self.api.cu_launch_kernel)(
+                        k_count_blocks, num_blocks, 1, 1, 256, 1, 1,
+                        0, core::ptr::null_mut(), p_pass6a.as_mut_ptr(), core::ptr::null_mut(),
+                    );
+                    if rc != 0 {
+                        return Err(format!("k_fn_span_count_blocks failed rc={rc}"));
+                    }
+
+                    let mut nb_arg6b = num_blocks;
+                    let mut p_pass6b: [*mut c_void; 4] = [
+                        &mut d_blk_starts as *mut _ as *mut c_void,
+                        &mut d_blk_ends as *mut _ as *mut c_void,
+                        &mut nb_arg6b as *mut _ as *mut c_void,
+                        &mut d_counts as *mut _ as *mut c_void,
+                    ];
+                    let rc = (self.api.cu_launch_kernel)(
+                        k_u32_scan, 1, 1, 1, 256, 1, 1,
+                        0, core::ptr::null_mut(), p_pass6b.as_mut_ptr(), core::ptr::null_mut(),
+                    );
+                    if rc != 0 {
+                        return Err(format!("k_u32_scan_blocks failed rc={rc}"));
+                    }
+
+                    let mut n_arg6c = n_u32;
+                    let mut max_fns_arg = max_fns;
+                    let mut p_pass6c: [*mut c_void; 9] = [
+                        &mut d_src as *mut _ as *mut c_void,
+                        &mut d_st as *mut _ as *mut c_void,
+                        &mut d_bdeltas as *mut _ as *mut c_void,
+                        &mut d_blk_starts as *mut _ as *mut c_void,
+                        &mut d_blk_ends as *mut _ as *mut c_void,
+                        &mut n_arg6c as *mut _ as *mut c_void,
+                        &mut d_starts as *mut _ as *mut c_void,
+                        &mut d_ends as *mut _ as *mut c_void,
+                        &mut max_fns_arg as *mut _ as *mut c_void,
+                    ];
+                    let rc = (self.api.cu_launch_kernel)(
+                        k_find_ordered, num_blocks, 1, 1, 256, 1, 1,
+                        0, core::ptr::null_mut(), p_pass6c.as_mut_ptr(), core::ptr::null_mut(),
+                    );
+                    if rc != 0 {
+                        return Err(format!("k_find_fn_spans_ordered failed rc={rc}"));
+                    }
+                } else {
+                    let mut n_arg6 = n_u32;
+                    let mut max_fns_arg = max_fns;
+                    let mut p_pass6: [*mut c_void; 8] = [
+                        &mut d_src as *mut _ as *mut c_void,
+                        &mut d_st as *mut _ as *mut c_void,
+                        &mut d_bdeltas as *mut _ as *mut c_void,
+                        &mut n_arg6 as *mut _ as *mut c_void,
+                        &mut d_starts as *mut _ as *mut c_void,
+                        &mut d_ends as *mut _ as *mut c_void,
+                        &mut d_counts as *mut _ as *mut c_void,
+                        &mut max_fns_arg as *mut _ as *mut c_void,
+                    ];
+                    let rc = (self.api.cu_launch_kernel)(
+                        k_find_fn_spans_legacy.unwrap(), num_blocks, 1, 1, 256, 1, 1,
+                        0, core::ptr::null_mut(), p_pass6.as_mut_ptr(), core::ptr::null_mut(),
+                    );
+                    if rc != 0 {
+                        return Err(format!("k_find_fn_spans failed rc={rc}"));
+                    }
                 }
 
                 let rc = (self.api.cu_ctx_synchronize)();
@@ -601,8 +725,10 @@ impl GpuCompilerContext {
                     }
                 }
 
-                starts.sort_unstable();
-                ends.sort_unstable();
+                if ordered_kernels.is_none() {
+                    starts.sort_unstable();
+                    ends.sort_unstable();
+                }
 
                 let mut spans = Vec::with_capacity(starts.len());
                 let mut ei = 0usize;
@@ -741,10 +867,19 @@ impl GpuCompilerContext {
                 0.0,
             )));
         }
-        let (Some(k_brace_block_scan), Some(k_brace_scan_blocks), Some(k_find_fn_spans), Some(k_parse_fns_gpu)) = (
+        let (
+            Some(k_brace_block_scan),
+            Some(k_brace_scan_blocks),
+            Some(k_fn_span_count_blocks),
+            Some(k_u32_scan_blocks),
+            Some(k_find_fn_spans_ordered),
+            Some(k_parse_fns_gpu),
+        ) = (
             self.k_brace_block_scan,
             self.k_brace_scan_blocks,
-            self.k_find_fn_spans,
+            self.k_fn_span_count_blocks,
+            self.k_u32_scan_blocks,
+            self.k_find_fn_spans_ordered,
             self.k_parse_fns_gpu,
         ) else {
             return Ok(None);
@@ -756,13 +891,16 @@ impl GpuCompilerContext {
         let max_fns = ((n / 8) + 64).min(n.max(64)) as u32;
 
         // Buffer 1 (16-byte aligned):
-        // [src | states | dfa_totals | brace_deltas | counts(2*u32) | fn_starts | fn_ends]
+        // [src | states | dfa_totals | brace_deltas | blk_starts | blk_ends | counts(2*u32) | fn_starts | fn_ends]
         let off_st = (n + 15) & !15;
         let off_totals = (off_st + n + 15) & !15;
         let totals_bytes = (num_blocks as usize) * 9;
         let off_bdeltas = (off_totals + totals_bytes + 15) & !15;
         let bdeltas_bytes = (num_blocks as usize) * core::mem::size_of::<i32>();
-        let off_counts = (off_bdeltas + bdeltas_bytes + 15) & !15;
+        let blk_cnt_bytes = (num_blocks as usize) * core::mem::size_of::<u32>();
+        let off_blk_starts = (off_bdeltas + bdeltas_bytes + 15) & !15;
+        let off_blk_ends = (off_blk_starts + blk_cnt_bytes + 15) & !15;
+        let off_counts = (off_blk_ends + blk_cnt_bytes + 15) & !15;
         let counts_bytes = 2 * core::mem::size_of::<u32>();
         let off_starts = (off_counts + counts_bytes + 15) & !15;
         let spans_bytes = (max_fns as usize) * core::mem::size_of::<u32>();
@@ -780,6 +918,8 @@ impl GpuCompilerContext {
             let mut d_st = d_lex_buf + off_st as u64;
             let mut d_totals = d_lex_buf + off_totals as u64;
             let mut d_bdeltas = d_lex_buf + off_bdeltas as u64;
+            let mut d_blk_starts = d_lex_buf + off_blk_starts as u64;
+            let mut d_blk_ends = d_lex_buf + off_blk_ends as u64;
             let mut d_counts = d_lex_buf + off_counts as u64;
             let mut d_starts = d_lex_buf + off_starts as u64;
             let mut d_ends = d_lex_buf + off_ends as u64;
@@ -788,15 +928,6 @@ impl GpuCompilerContext {
                 let rc = (self.api.cu_memcpy_htod)(d_src, src.as_ptr() as *const c_void, n);
                 if rc != 0 {
                     return Err(format!("cuMemcpyHtoD(src) failed rc={rc}"));
-                }
-                let zero_counts = [0u32; 2];
-                let rc = (self.api.cu_memcpy_htod)(
-                    d_counts,
-                    zero_counts.as_ptr() as *const c_void,
-                    counts_bytes,
-                );
-                if rc != 0 {
-                    return Err(format!("cuMemcpyHtoD(counts_zero) failed rc={rc}"));
                 }
 
                 // Pass 1: DFA block scan
@@ -878,25 +1009,60 @@ impl GpuCompilerContext {
                     }
                 }
 
-                // Pass 6: Find top-level `fn` starts and depth 1->0 closing `}` ends
-                let mut n_arg6 = n_u32;
-                let mut max_fns_arg = max_fns;
-                let mut p_pass6: [*mut c_void; 8] = [
+                // Pass 6a: Block-level top-level `fn` start & closing `}` count
+                let mut n_arg6a = n_u32;
+                let mut p_pass6a: [*mut c_void; 6] = [
                     &mut d_src as *mut _ as *mut c_void,
                     &mut d_st as *mut _ as *mut c_void,
                     &mut d_bdeltas as *mut _ as *mut c_void,
-                    &mut n_arg6 as *mut _ as *mut c_void,
+                    &mut n_arg6a as *mut _ as *mut c_void,
+                    &mut d_blk_starts as *mut _ as *mut c_void,
+                    &mut d_blk_ends as *mut _ as *mut c_void,
+                ];
+                let rc = (self.api.cu_launch_kernel)(
+                    k_fn_span_count_blocks, num_blocks, 1, 1, 256, 1, 1,
+                    0, core::ptr::null_mut(), p_pass6a.as_mut_ptr(), core::ptr::null_mut(),
+                );
+                if rc != 0 {
+                    return Err(format!("k_fn_span_count_blocks failed rc={rc}"));
+                }
+
+                // Pass 6b: Single-block inclusive prefix sum of block counts -> d_counts[0..2]
+                let mut nb_arg6b = num_blocks;
+                let mut p_pass6b: [*mut c_void; 4] = [
+                    &mut d_blk_starts as *mut _ as *mut c_void,
+                    &mut d_blk_ends as *mut _ as *mut c_void,
+                    &mut nb_arg6b as *mut _ as *mut c_void,
+                    &mut d_counts as *mut _ as *mut c_void,
+                ];
+                let rc = (self.api.cu_launch_kernel)(
+                    k_u32_scan_blocks, 1, 1, 1, 256, 1, 1,
+                    0, core::ptr::null_mut(), p_pass6b.as_mut_ptr(), core::ptr::null_mut(),
+                );
+                if rc != 0 {
+                    return Err(format!("k_u32_scan_blocks failed rc={rc}"));
+                }
+
+                // Pass 6c: Deterministic pre-sorted span emission directly into VRAM
+                let mut n_arg6c = n_u32;
+                let mut max_fns_arg = max_fns;
+                let mut p_pass6c: [*mut c_void; 9] = [
+                    &mut d_src as *mut _ as *mut c_void,
+                    &mut d_st as *mut _ as *mut c_void,
+                    &mut d_bdeltas as *mut _ as *mut c_void,
+                    &mut d_blk_starts as *mut _ as *mut c_void,
+                    &mut d_blk_ends as *mut _ as *mut c_void,
+                    &mut n_arg6c as *mut _ as *mut c_void,
                     &mut d_starts as *mut _ as *mut c_void,
                     &mut d_ends as *mut _ as *mut c_void,
-                    &mut d_counts as *mut _ as *mut c_void,
                     &mut max_fns_arg as *mut _ as *mut c_void,
                 ];
                 let rc = (self.api.cu_launch_kernel)(
-                    k_find_fn_spans, num_blocks, 1, 1, 256, 1, 1,
-                    0, core::ptr::null_mut(), p_pass6.as_mut_ptr(), core::ptr::null_mut(),
+                    k_find_fn_spans_ordered, num_blocks, 1, 1, 256, 1, 1,
+                    0, core::ptr::null_mut(), p_pass6c.as_mut_ptr(), core::ptr::null_mut(),
                 );
                 if rc != 0 {
-                    return Err(format!("k_find_fn_spans failed rc={rc}"));
+                    return Err(format!("k_find_fn_spans_ordered failed rc={rc}"));
                 }
 
                 let rc = (self.api.cu_ctx_synchronize)();
@@ -904,6 +1070,7 @@ impl GpuCompilerContext {
                     return Err(format!("cuCtxSynchronize failed rc={rc}"));
                 }
 
+                // Copy back ONLY 8 bytes (total_starts, total_ends) — zero span D2H/sort/H2D!
                 let mut counts = [0u32; 2];
                 let rc = (self.api.cu_memcpy_dtoh)(
                     counts.as_mut_ptr() as *mut c_void,
@@ -922,69 +1089,17 @@ impl GpuCompilerContext {
                 {
                     return Ok(None);
                 }
-
-                let nf = start_count as usize;
-                let span_copy_bytes = nf * core::mem::size_of::<u32>();
-                let mut starts = vec![0u32; nf];
-                let mut ends = vec![0u32; nf];
-                let rc = (self.api.cu_memcpy_dtoh)(
-                    starts.as_mut_ptr() as *mut c_void,
-                    d_starts,
-                    span_copy_bytes,
-                );
-                if rc != 0 {
-                    return Err(format!("cuMemcpyDtoH(fn_starts) failed rc={rc}"));
-                }
-                let rc = (self.api.cu_memcpy_dtoh)(
-                    ends.as_mut_ptr() as *mut c_void,
-                    d_ends,
-                    span_copy_bytes,
-                );
-                if rc != 0 {
-                    return Err(format!("cuMemcpyDtoH(fn_ends) failed rc={rc}"));
-                }
-
-                starts.sort_unstable();
-                ends.sort_unstable();
-
-                let mut max_span_bytes = 0u32;
-                for i in 0..nf {
-                    let s = starts[i];
-                    let e = ends[i];
-                    if e <= s || (i + 1 < nf && starts[i + 1] <= e) {
-                        return Ok(None);
-                    }
-                    let len = e - s + 1;
-                    if len >= 65535 {
-                        return Ok(None);
-                    }
-                    if len > max_span_bytes {
-                        max_span_bytes = len;
-                    }
-                }
-
-                // Upload sorted spans back into existing VRAM slots (zero extra alloc)
-                let rc = (self.api.cu_memcpy_htod)(
-                    d_starts,
-                    starts.as_ptr() as *const c_void,
-                    span_copy_bytes,
-                );
-                if rc != 0 {
-                    return Err(format!("cuMemcpyHtoD(fn_starts) failed rc={rc}"));
-                }
-                let rc = (self.api.cu_memcpy_htod)(
-                    d_ends,
-                    ends.as_ptr() as *const c_void,
-                    span_copy_bytes,
-                );
-                if rc != 0 {
-                    return Err(format!("cuMemcpyHtoD(fn_ends) failed rc={rc}"));
-                }
                 let lex_ms = t0.elapsed().as_secs_f64() * 1000.0;
 
-                // Phase 2: VRAM-resident per-function GPU parser (k_parse_fns_gpu)
+                // Phase 2 + Phase 3: Fused back-to-back VRAM parse -> MIR opt -> x86-64 codegen
                 let t1 = std::time::Instant::now();
-                let inst_stride = ((max_span_bytes / 4) + 16).clamp(32, 128);
+                let nf = start_count as usize;
+                let inst_stride = if nf <= 1024 {
+                    128u32
+                } else {
+                    let avg_span = (n as u32) / (nf as u32);
+                    ((avg_span / 4) + 24).clamp(48, 128)
+                };
                 let bytes_per_inst = if self.k_optimize_mir_gpu.is_some() { 12 } else { 18 };
                 let code_stride = (((inst_stride * bytes_per_inst) + 128 + 15) & !15).min(65520);
 
@@ -1028,6 +1143,8 @@ impl GpuCompilerContext {
                     let mut inst_stride_arg = inst_stride;
                     let block_dim = 64u32;
                     let blocks = (nf_u32 + block_dim - 1) / block_dim;
+
+                    // 1. Parse directly from VRAM-resident pre-sorted (d_starts, d_ends)
                     let mut p_parse: [*mut c_void; 8] = [
                         &mut d_src as *mut _ as *mut c_void,
                         &mut d_starts as *mut _ as *mut c_void,
@@ -1046,27 +1163,7 @@ impl GpuCompilerContext {
                         return Err(format!("k_parse_fns_gpu failed rc={rc}"));
                     }
 
-                    let rc = (self.api.cu_ctx_synchronize)();
-                    if rc != 0 {
-                        return Err(format!("cuCtxSynchronize(parse) failed rc={rc}"));
-                    }
-
-                    let mut fail_flag = 0u32;
-                    let rc = (self.api.cu_memcpy_dtoh)(
-                        &mut fail_flag as *mut u32 as *mut c_void,
-                        d_fail,
-                        fail_bytes,
-                    );
-                    if rc != 0 {
-                        return Err(format!("cuMemcpyDtoH(fail_flag) failed rc={rc}"));
-                    }
-                    let parse_ms = t1.elapsed().as_secs_f64() * 1000.0;
-                    if fail_flag != 0 {
-                        return Ok(None);
-                    }
-
-                    // Phase 3: Back-to-back VRAM MIR optimizer + x86-64 codegen (zero MirInst roundtrip)
-                    let t2 = std::time::Instant::now();
+                    // 2. Back-to-back VRAM MIR optimizer (no host sync barrier)
                     if let Some(k_optimize_mir_gpu) = self.k_optimize_mir_gpu {
                         let mut p_opt: [*mut c_void; 4] = [
                             &mut d_funcs as *mut _ as *mut c_void,
@@ -1083,6 +1180,7 @@ impl GpuCompilerContext {
                         }
                     }
 
+                    // 3. Back-to-back VRAM x86-64 codegen on Stream 0
                     let mut abi_u32 = abi as u32;
                     let mut stride_u32 = code_stride;
                     let mut p_cg: [*mut c_void; 7] = [
@@ -1102,21 +1200,22 @@ impl GpuCompilerContext {
                         return Err(format!("k_mir_to_x86_64_small failed rc={rc}"));
                     }
 
-                    // Overlap host function-name extraction with GPU codegen
-                    let mut func_names = Vec::with_capacity(nf);
-                    for &s in &starts {
-                        match extract_fn_name_from_start(src, s) {
-                            Some(name) => func_names.push(name),
-                            None => {
-                                let _ = (self.api.cu_ctx_synchronize)();
-                                return Ok(None);
-                            }
-                        }
-                    }
-
                     let rc = (self.api.cu_ctx_synchronize)();
                     if rc != 0 {
-                        return Err(format!("cuCtxSynchronize(codegen) failed rc={rc}"));
+                        return Err(format!("cuCtxSynchronize(e2e) failed rc={rc}"));
+                    }
+
+                    let mut fail_flag = 0u32;
+                    let rc = (self.api.cu_memcpy_dtoh)(
+                        &mut fail_flag as *mut u32 as *mut c_void,
+                        d_fail,
+                        fail_bytes,
+                    );
+                    if rc != 0 {
+                        return Err(format!("cuMemcpyDtoH(fail_flag) failed rc={rc}"));
+                    }
+                    if fail_flag != 0 {
+                        return Ok(None);
                     }
 
                     let mut metas = vec![CodegenFuncMeta::default(); nf];
@@ -1141,7 +1240,27 @@ impl GpuCompilerContext {
                     if rc != 0 {
                         return Err(format!("cuMemcpyDtoH(code) failed rc={rc}"));
                     }
-                    let cg_ms = t2.elapsed().as_secs_f64() * 1000.0;
+
+                    // Copy only fn_starts (4 bytes/fn) to extract function names
+                    let mut starts = vec![0u32; nf];
+                    let rc = (self.api.cu_memcpy_dtoh)(
+                        starts.as_mut_ptr() as *mut c_void,
+                        d_starts,
+                        nf * core::mem::size_of::<u32>(),
+                    );
+                    if rc != 0 {
+                        return Err(format!("cuMemcpyDtoH(fn_starts) failed rc={rc}"));
+                    }
+
+                    let mut func_names = Vec::with_capacity(nf);
+                    for &s in &starts {
+                        match extract_fn_name_from_start(src, s) {
+                            Some(name) => func_names.push(name),
+                            None => return Ok(None),
+                        }
+                    }
+
+                    let cg_ms = t1.elapsed().as_secs_f64() * 1000.0;
 
                     Ok(Some((
                         CodegenResult {
@@ -1151,7 +1270,7 @@ impl GpuCompilerContext {
                             code,
                         },
                         lex_ms,
-                        parse_ms,
+                        0.0,
                         cg_ms,
                     )))
                 })();
@@ -1433,5 +1552,56 @@ pub fn f_loop_carried(a: i64, b: i64) -> i64 {
         assert_eq!(jit_eval_i64(&res, 1, 10, 5), 60);
         assert_eq!(jit_eval_i64(&res, 1, 7, 0), 0);
         assert_eq!(jit_eval_i64(&res, 1, 3, 4), 18);
+    }
+
+    #[test]
+    fn gpu_ordered_spans_multiblock_e2e_preserves_order_and_executes() {
+        let fatbin = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("..\\..\\cuda\\gpurustc_kernels.fatbin");
+        let ctx = match GpuCompilerContext::try_new(&fatbin) {
+            Ok(c) => c,
+            Err(e) => {
+                eprintln!("skipping GPU test (no CUDA device / fatbin): {e}");
+                return;
+            }
+        };
+        assert!(ctx.k_fn_span_count_blocks.is_some(), "k_fn_span_count_blocks missing");
+        assert!(ctx.k_u32_scan_blocks.is_some(), "k_u32_scan_blocks missing");
+        assert!(ctx.k_find_fn_spans_ordered.is_some(), "k_find_fn_spans_ordered missing");
+
+        // Build a multi-block source (> 16 KB) with an empty comment-only block in the middle
+        // to exercise both multi-block prefix sums and the zero-count block quick-exit path.
+        let mut src = String::new();
+        let total_fns = 200usize;
+        for i in 0..total_fns {
+            if i == 100 {
+                // > 2048 bytes of pure comment padding (guarantees >= 1 empty 1024-byte block)
+                for _ in 0..40 {
+                    src.push_str("// padding comment block with fake fn ignored() { }\n");
+                }
+            }
+            src.push_str(&format!(
+                "pub fn f_{i:04}(a: i64, b: i64) -> i64 {{\n\
+                 \tlet mut x = a + {i};\n\
+                 \tx += b * 2;\n\
+                 \treturn x;\n\
+                 }}\n"
+            ));
+        }
+        assert!(src.len() > 16384);
+
+        let (res, _, _, _) = ctx
+            .compile_source_gpu_e2e(src.as_bytes(), TargetAbi::Win64)
+            .expect("compile_source_gpu_e2e error")
+            .expect("expected GPU E2E fast path to succeed");
+
+        assert_eq!(res.func_names.len(), total_fns);
+        for i in 0..total_fns {
+            assert_eq!(res.func_names[i], format!("f_{i:04}"));
+        }
+        // Spot-check first, middle (before & after padding), and last functions via JIT
+        for &idx in &[0usize, 1, 99, 100, 101, 199] {
+            assert_eq!(jit_eval_i64(&res, idx, 10, 7), 10 + (idx as i64) + 14);
+        }
     }
 }

@@ -1626,6 +1626,7 @@ pub fn jit_exec_i64(res: &CodegenResult, fn_name: &str, args: &[i64]) -> Result<
 }
 
 #[cfg(test)]
+#[allow(unused_variables)]
 mod tests {
     use super::*;
 
