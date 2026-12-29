@@ -1,5 +1,5 @@
 //! Zero-dependency dynamic CUDA Driver API (`nvcuda.dll` / `libcuda.so.1`) runner
-//! for `gpurustc_kernels.ptx`. Works identically on Native NVIDIA and GCL6 drivers.
+//! for `gpurustc_kernels.fatbin` / `gpurustc_kernels.ptx`. Works identically on Native NVIDIA and GCL6 drivers.
 
 use core::ffi::{c_char, c_int, c_uint, c_void};
 use std::ffi::CString;
@@ -83,18 +83,29 @@ pub struct GpuCompilerContext {
     k_dfa_block_scan: CuFunction,
     k_dfa_scan_blocks: CuFunction,
     k_dfa_apply_prefix: CuFunction,
+    k_token_stats: CuFunction,
     k_mir_x86: CuFunction,
     pub device_name: String,
 }
 
 impl GpuCompilerContext {
-    /// Initialize CUDA device 0 and load `gpurustc_kernels.ptx`.
+    /// Initialize CUDA device 0 and load a `.fatbin` (precompiled SASS + PTX fallback)
+    /// or `.ptx` kernel module.
     #[cfg(windows)]
-    pub fn try_new(ptx_path: &Path) -> Result<Self, String> {
-        let ptx_bytes = std::fs::read(ptx_path)
-            .map_err(|e| format!("failed to read PTX {}: {e}", ptx_path.display()))?;
-        let mut ptx_z = ptx_bytes;
-        ptx_z.push(0);
+    pub fn try_new(kernel_path: &Path) -> Result<Self, String> {
+        let mut kernel_bytes = std::fs::read(kernel_path)
+            .map_err(|e| format!("failed to read kernel module {}: {e}", kernel_path.display()))?;
+        let is_binary_module = kernel_path
+            .extension()
+            .and_then(|e| e.to_str())
+            .map(|e| e.eq_ignore_ascii_case("fatbin") || e.eq_ignore_ascii_case("cubin"))
+            .unwrap_or(false)
+            || kernel_bytes.starts_with(&[0x50, 0xED, 0x55, 0xBA]) // CUDA fatbin magic (0xBA55ED50 LE)
+            || kernel_bytes.starts_with(&[0x7F, b'E', b'L', b'F']); // ELF cubin
+        if !is_binary_module {
+            // Text PTX must be NUL-terminated for cuModuleLoadData.
+            kernel_bytes.push(0);
+        }
 
         unsafe {
             let api = load_cuda_api()?;
@@ -115,7 +126,7 @@ impl GpuCompilerContext {
             if rc != 0 { return Err(format!("cuCtxCreate_v2 failed (rc={rc})")); }
 
             let mut module = core::ptr::null_mut();
-            let rc = (api.cu_module_load_data)(&mut module, ptx_z.as_ptr() as *const c_void);
+            let rc = (api.cu_module_load_data)(&mut module, kernel_bytes.as_ptr() as *const c_void);
             if rc != 0 {
                 let _ = (api.cu_ctx_destroy)(ctx);
                 return Err(format!("cuModuleLoadData failed (rc={rc})"));
@@ -132,6 +143,7 @@ impl GpuCompilerContext {
                 k_dfa_block_scan: get_fn("k_dfa_block_scan")?,
                 k_dfa_scan_blocks: get_fn("k_dfa_scan_blocks")?,
                 k_dfa_apply_prefix: get_fn("k_dfa_apply_prefix")?,
+                k_token_stats: get_fn("k_token_stats_gpu")?,
                 k_mir_x86: get_fn("k_mir_to_x86_64")?,
                 api, ctx, module, device_name,
             })
@@ -217,6 +229,147 @@ impl GpuCompilerContext {
             let _ = (self.api.cu_mem_free)(d_buf);
             res
         }
+    }
+
+    /// Internal helper: runs 3-pass DFA lexing + `k_token_stats_gpu` in a single VRAM allocation
+    /// (zero extra H2D). Optionally skips D2H of the `states` buffer when only stats are needed.
+    fn run_dfa_and_stats_gpu(
+        &self,
+        src: &[u8],
+        copy_states_dtoh: bool,
+    ) -> Result<(Vec<u8>, [u64; 4]), String> {
+        let n = src.len();
+        if n == 0 {
+            return Ok((Vec::new(), [0u64; 4]));
+        }
+        let n_u32 = n as u32;
+        let num_blocks = (n_u32 + 1023) / 1024;
+
+        // Single contiguous device buffer: [src | states | block_totals | stats_out] (16-byte aligned)
+        let off_st = (n + 15) & !15;
+        let off_totals = (off_st + n + 15) & !15;
+        let totals_bytes = (num_blocks as usize) * 9;
+        let off_stats = (off_totals + totals_bytes + 15) & !15;
+        let stats_bytes = 4 * core::mem::size_of::<u64>();
+        let total_bytes = off_stats + stats_bytes;
+
+        unsafe {
+            let mut d_buf: CuDevicePtr = 0;
+            let rc = (self.api.cu_mem_alloc)(&mut d_buf, total_bytes);
+            if rc != 0 { return Err(format!("cuMemAlloc({total_bytes}) failed rc={rc}")); }
+
+            let mut d_src = d_buf;
+            let mut d_st = d_buf + off_st as u64;
+            let mut d_totals = d_buf + off_totals as u64;
+            let mut d_stats = d_buf + off_stats as u64;
+
+            let res = (|| -> Result<(Vec<u8>, [u64; 4]), String> {
+                let rc = (self.api.cu_memcpy_htod)(d_src, src.as_ptr() as *const c_void, n);
+                if rc != 0 { return Err(format!("cuMemcpyHtoD(src) failed rc={rc}")); }
+
+                let zero_stats = [0u64; 4];
+                let rc = (self.api.cu_memcpy_htod)(
+                    d_stats,
+                    zero_stats.as_ptr() as *const c_void,
+                    stats_bytes,
+                );
+                if rc != 0 { return Err(format!("cuMemcpyHtoD(stats_zero) failed rc={rc}")); }
+
+                // Pass 1: Block-level shared-memory reduction (1024 bytes/block, 256 threads)
+                let mut n_arg = n_u32;
+                let mut p_pass1: [*mut c_void; 3] = [
+                    &mut d_src as *mut _ as *mut c_void,
+                    &mut d_totals as *mut _ as *mut c_void,
+                    &mut n_arg as *mut _ as *mut c_void,
+                ];
+                let rc = (self.api.cu_launch_kernel)(
+                    self.k_dfa_block_scan, num_blocks, 1, 1, 256, 1, 1,
+                    0, core::ptr::null_mut(), p_pass1.as_mut_ptr(), core::ptr::null_mut(),
+                );
+                if rc != 0 { return Err(format!("k_dfa_block_scan failed rc={rc}")); }
+
+                // Pass 2: Single-block inclusive scan over block_totals
+                if num_blocks > 1 {
+                    let mut nb_arg = num_blocks;
+                    let mut p_pass2: [*mut c_void; 2] = [
+                        &mut d_totals as *mut _ as *mut c_void,
+                        &mut nb_arg as *mut _ as *mut c_void,
+                    ];
+                    let rc = (self.api.cu_launch_kernel)(
+                        self.k_dfa_scan_blocks, 1, 1, 1, 256, 1, 1,
+                        0, core::ptr::null_mut(), p_pass2.as_mut_ptr(), core::ptr::null_mut(),
+                    );
+                    if rc != 0 { return Err(format!("k_dfa_scan_blocks failed rc={rc}")); }
+                }
+
+                // Pass 3: Apply block prefix and emit final uint8_t states
+                let mut n_arg3 = n_u32;
+                let mut p_pass3: [*mut c_void; 4] = [
+                    &mut d_src as *mut _ as *mut c_void,
+                    &mut d_totals as *mut _ as *mut c_void,
+                    &mut d_st as *mut _ as *mut c_void,
+                    &mut n_arg3 as *mut _ as *mut c_void,
+                ];
+                let rc = (self.api.cu_launch_kernel)(
+                    self.k_dfa_apply_prefix, num_blocks, 1, 1, 256, 1, 1,
+                    0, core::ptr::null_mut(), p_pass3.as_mut_ptr(), core::ptr::null_mut(),
+                );
+                if rc != 0 { return Err(format!("k_dfa_apply_prefix failed rc={rc}")); }
+
+                // Pass 4: Parallel GPU token & keyword scanner directly on (d_src, d_st) in VRAM
+                let mut n_arg4 = n_u32;
+                let mut p_pass4: [*mut c_void; 4] = [
+                    &mut d_src as *mut _ as *mut c_void,
+                    &mut d_st as *mut _ as *mut c_void,
+                    &mut n_arg4 as *mut _ as *mut c_void,
+                    &mut d_stats as *mut _ as *mut c_void,
+                ];
+                let rc = (self.api.cu_launch_kernel)(
+                    self.k_token_stats, num_blocks, 1, 1, 256, 1, 1,
+                    0, core::ptr::null_mut(), p_pass4.as_mut_ptr(), core::ptr::null_mut(),
+                );
+                if rc != 0 { return Err(format!("k_token_stats_gpu failed rc={rc}")); }
+
+                let rc = (self.api.cu_ctx_synchronize)();
+                if rc != 0 { return Err(format!("cuCtxSynchronize failed rc={rc}")); }
+
+                let mut stats = [0u64; 4];
+                let rc = (self.api.cu_memcpy_dtoh)(
+                    stats.as_mut_ptr() as *mut c_void,
+                    d_stats,
+                    stats_bytes,
+                );
+                if rc != 0 { return Err(format!("cuMemcpyDtoH(stats) failed rc={rc}")); }
+
+                let states = if copy_states_dtoh {
+                    let mut out = vec![0u8; n];
+                    let rc = (self.api.cu_memcpy_dtoh)(out.as_mut_ptr() as *mut c_void, d_st, n);
+                    if rc != 0 { return Err(format!("cuMemcpyDtoH(states) failed rc={rc}")); }
+                    out
+                } else {
+                    Vec::new()
+                };
+
+                Ok((states, stats))
+            })();
+
+            let _ = (self.api.cu_mem_free)(d_buf);
+            res
+        }
+    }
+
+    /// Run 3-pass DFA lexing + GPU-side parallel token/keyword stats in one VRAM pass.
+    /// Returns `(states, [total_tokens, fn_count, struct_count, impl_count])`.
+    pub fn corpus_lex_and_count_gpu(&self, src: &[u8]) -> Result<(Vec<u8>, [u64; 4]), String> {
+        self.run_dfa_and_stats_gpu(src, true)
+    }
+
+    /// Run 3-pass DFA lexing + GPU-side parallel token/keyword stats without copying
+    /// the per-byte `states` array back to host memory.
+    /// Returns `[total_tokens, fn_count, struct_count, impl_count]`.
+    pub fn corpus_stats_only_gpu(&self, src: &[u8]) -> Result<[u64; 4], String> {
+        let (_, stats) = self.run_dfa_and_stats_gpu(src, false)?;
+        Ok(stats)
     }
 
     /// Compile all functions in a `MirModule` in parallel on CUDA cores (1 thread per function).

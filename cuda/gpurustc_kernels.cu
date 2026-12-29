@@ -199,6 +199,111 @@ __global__ void k_dfa_apply_prefix(
 }
 
 // ============================================================================
+// Phase 1b: GPU-side Parallel Token & Keyword Scanner
+// Runs directly on (src, states, n) already in VRAM after k_dfa_apply_prefix.
+// Reduces [total_tokens, fn_count, struct_count, impl_count] in shared memory
+// and accumulates into stats_out[4] via atomicAdd.
+// ============================================================================
+__global__ void k_token_stats_gpu(
+    const uint8_t *src,
+    const uint8_t *states,
+    uint32_t n,
+    uint64_t *stats_out
+) {
+    __shared__ uint32_t s_tok[256];
+    __shared__ uint32_t s_fn[256];
+    __shared__ uint32_t s_struct[256];
+    __shared__ uint32_t s_impl[256];
+
+    uint32_t tid = threadIdx.x;
+    uint32_t base = blockIdx.x * 1024u;
+
+    uint32_t local_tok = 0u;
+    uint32_t local_fn = 0u;
+    uint32_t local_struct = 0u;
+    uint32_t local_impl = 0u;
+
+    #pragma unroll
+    for (uint32_t k = 0; k < 4; ++k) {
+        uint32_t idx = base + tid + k * 256u;
+        if (idx < n) {
+            uint8_t st = states[idx];
+            uint8_t prev_st = (idx == 0u) ? 0u : states[idx - 1u];
+            uint8_t b = src[idx];
+
+            if (st == 1u) {
+                // ST_IDENT start
+                if (prev_st != 1u) {
+                    local_tok += 1u;
+                    if (b == 'f' && idx + 2u <= n && src[idx + 1u] == 'n'
+                        && (idx + 2u == n || states[idx + 2u] != 1u)) {
+                        local_fn += 1u;
+                    } else if (b == 's' && idx + 6u <= n
+                        && src[idx + 1u] == 't' && src[idx + 2u] == 'r'
+                        && src[idx + 3u] == 'u' && src[idx + 4u] == 'c'
+                        && src[idx + 5u] == 't'
+                        && (idx + 6u == n || states[idx + 6u] != 1u)) {
+                        local_struct += 1u;
+                    } else if (b == 'i' && idx + 4u <= n
+                        && src[idx + 1u] == 'm' && src[idx + 2u] == 'p'
+                        && src[idx + 3u] == 'l'
+                        && (idx + 4u == n || states[idx + 4u] != 1u)) {
+                        local_impl += 1u;
+                    }
+                }
+            } else if (st == 2u) {
+                // ST_NUMBER start
+                if (prev_st != 2u) {
+                    local_tok += 1u;
+                }
+            } else if (st == 3u) {
+                // ST_STRING start (opening '"')
+                if (prev_st != 3u && prev_st != 4u) {
+                    local_tok += 1u;
+                }
+            } else if (st == 5u) {
+                // ST_SLASH: count as punct only if not starting '//' or '/*'
+                if (idx + 1u >= n || (src[idx + 1u] != '/' && src[idx + 1u] != '*')) {
+                    local_tok += 1u;
+                }
+            } else if (st == 0u) {
+                // ST_NORMAL: punct if not whitespace, not closing '"', not closing '*/'
+                bool is_ws = (b == ' ' || b == '\t' || b == '\n' || b == '\r' || b == 0x0C);
+                bool is_str_close = (b == '"' && prev_st == 3u);
+                bool is_blk_close = (b == '/' && prev_st == 8u);
+                if (!is_ws && !is_str_close && !is_blk_close) {
+                    local_tok += 1u;
+                }
+            }
+        }
+    }
+
+    s_tok[tid] = local_tok;
+    s_fn[tid] = local_fn;
+    s_struct[tid] = local_struct;
+    s_impl[tid] = local_impl;
+    __syncthreads();
+
+    #pragma unroll
+    for (uint32_t stride = 128u; stride > 0u; stride >>= 1) {
+        if (tid < stride) {
+            s_tok[tid]    += s_tok[tid + stride];
+            s_fn[tid]     += s_fn[tid + stride];
+            s_struct[tid] += s_struct[tid + stride];
+            s_impl[tid]   += s_impl[tid + stride];
+        }
+        __syncthreads();
+    }
+
+    if (tid == 0u) {
+        if (s_tok[0])    atomicAdd((unsigned long long *)&stats_out[0], (unsigned long long)s_tok[0]);
+        if (s_fn[0])     atomicAdd((unsigned long long *)&stats_out[1], (unsigned long long)s_fn[0]);
+        if (s_struct[0]) atomicAdd((unsigned long long *)&stats_out[2], (unsigned long long)s_struct[0]);
+        if (s_impl[0])   atomicAdd((unsigned long long *)&stats_out[3], (unsigned long long)s_impl[0]);
+    }
+}
+
+// ============================================================================
 // Phase 3: Massively Parallel Per-Function x86-64 Codegen (1 thread / fn)
 // Matches gpurustc-ir & gpurustc-codegen byte-for-byte!
 // ============================================================================

@@ -2,14 +2,16 @@ mod mir_import;
 
 use std::path::{Path, PathBuf};
 use std::time::Instant;
-use gpurustc_codegen::{codegen_module_cpu, write_coff_x64, write_elf64_x86_64};
+use gpurustc_codegen::{codegen_module_cpu, optimize_mir_module, write_coff_x64, write_elf64_x86_64};
 use gpurustc_cuda::GpuCompilerContext;
 use gpurustc_frontend::Parser;
 use gpurustc_ir::{CodegenResult, MirModule, TargetAbi, TokenKind};
 use gpurustc_lexer::{dfa_monoid_scan_states, tokens_from_states};
 
-fn find_ptx() -> PathBuf {
+fn find_kernel_binary() -> PathBuf {
     let candidates = [
+        PathBuf::from("cuda/gpurustc_kernels.fatbin"),
+        PathBuf::from("gpurustc_kernels.fatbin"),
         PathBuf::from("cuda/gpurustc_kernels.ptx"),
         PathBuf::from("gpurustc_kernels.ptx"),
     ];
@@ -25,18 +27,9 @@ fn compile_bytes(
     src: &[u8],
     backend: &str,
     abi: TargetAbi,
+    optimize: bool,
 ) -> Result<(CodegenResult, String, f64, f64, f64), String> {
-    let gpu = if backend == "cpu" {
-        None
-    } else {
-        match GpuCompilerContext::try_new(&find_ptx()) {
-            Ok(ctx) => Some(ctx),
-            Err(e) if backend == "gpu" || backend == "verify" => {
-                return Err(format!("GPU requested but unavailable: {e}"));
-            }
-            Err(_) => None,
-        }
-    };
+    let gpu = init_gpu_for_backend(backend)?;
 
     let t0 = Instant::now();
     let states = if let Some(ref g) = gpu {
@@ -55,7 +48,10 @@ fn compile_bytes(
     let lex_ms = t0.elapsed().as_secs_f64() * 1000.0;
 
     let t1 = Instant::now();
-    let module = Parser::new(src, &toks).parse_module()?;
+    let mut module = Parser::new(src, &toks).parse_module()?;
+    if optimize {
+        optimize_mir_module(&mut module);
+    }
     let parse_ms = t1.elapsed().as_secs_f64() * 1000.0;
 
     let t2 = Instant::now();
@@ -180,7 +176,7 @@ fn init_gpu_for_backend(backend: &str) -> Result<Option<GpuCompilerContext>, Str
     if backend == "cpu" {
         Ok(None)
     } else {
-        match GpuCompilerContext::try_new(&find_ptx()) {
+        match GpuCompilerContext::try_new(&find_kernel_binary()) {
             Ok(ctx) => Ok(Some(ctx)),
             Err(e) if backend == "gpu" || backend == "verify" => {
                 Err(format!("GPU requested but unavailable: {e}"))
@@ -246,12 +242,12 @@ fn collect_rs_files(dir: &Path, out: &mut Vec<PathBuf>) -> Result<(), String> {
 fn print_usage() {
     eprintln!("gpurustc v0.1.0 — GPU-Accelerated Rust Compiler");
     eprintln!("Usage:");
-    eprintln!("  gpurustc compile <file.rs> -o <out.obj> [--emit coff|elf] [--backend auto|gpu|cpu|verify]");
-    eprintln!("  gpurustc run <file.rs> --fn <name> [--arg <i64> ...] [--backend auto|gpu|cpu|verify]");
-    eprintln!("  gpurustc bench-exec <file.rs> --fn <name> [--arg <i64> ...] [--iters 1000] [--backend auto|gpu|cpu|verify]");
-    eprintln!("  gpurustc bench [--funcs 10000] [--backend auto|gpu|cpu|verify] [--dump-src <path.rs>]");
+    eprintln!("  gpurustc compile <file.rs> -o <out.obj> [--emit coff|elf] [--backend auto|gpu|cpu|verify] [--no-opt]");
+    eprintln!("  gpurustc run <file.rs> --fn <name> [--arg <i64> ...] [--backend auto|gpu|cpu|verify] [--no-opt]");
+    eprintln!("  gpurustc bench-exec <file.rs> --fn <name> [--arg <i64> ...] [--iters 1000] [--backend auto|gpu|cpu|verify] [--no-opt]");
+    eprintln!("  gpurustc bench [--funcs 10000] [--backend auto|gpu|cpu|verify] [--dump-src <path.rs>] [--no-opt]");
     eprintln!("  gpurustc corpus <dir> [--backend auto|gpu|cpu|verify]");
-    eprintln!("  gpurustc mir-compile <file.mir> [--fn <name> --arg <i64> ...] [-o <out.obj>] [--emit coff|elf] [--backend auto|gpu|cpu|verify]");
+    eprintln!("  gpurustc mir-compile <file.mir> [--fn <name> --arg <i64> ...] [-o <out.obj>] [--emit coff|elf] [--backend auto|gpu|cpu|verify] [--no-opt]");
 }
 
 fn main() {
@@ -267,6 +263,7 @@ fn main() {
             backend = w[1].clone();
         }
     }
+    let optimize = !args.iter().any(|a| a == "--no-opt");
 
     match args[1].as_str() {
         "compile" => {
@@ -294,7 +291,7 @@ fn main() {
                 }
             };
             let src = std::fs::read(input).expect("read input");
-            let (res, label, lex_ms, parse_ms, cg_ms) = compile_bytes(&src, &backend, abi)
+            let (res, label, lex_ms, parse_ms, cg_ms) = compile_bytes(&src, &backend, abi, optimize)
                 .unwrap_or_else(|e| {
                     eprintln!("ERROR: {e}");
                     std::process::exit(1);
@@ -338,7 +335,7 @@ fn main() {
             }
             let src = std::fs::read(input).expect("read input");
             let (res, label, lex_ms, parse_ms, cg_ms) =
-                compile_bytes(&src, &backend, TargetAbi::host_default()).unwrap_or_else(|e| {
+                compile_bytes(&src, &backend, TargetAbi::host_default(), optimize).unwrap_or_else(|e| {
                     eprintln!("ERROR: {e}");
                     std::process::exit(1);
                 });
@@ -388,7 +385,7 @@ fn main() {
             }
             let src = std::fs::read(input).expect("read input");
             let (res, label, lex_ms, parse_ms, cg_ms) =
-                compile_bytes(&src, &backend, TargetAbi::host_default()).unwrap_or_else(|e| {
+                compile_bytes(&src, &backend, TargetAbi::host_default(), optimize).unwrap_or_else(|e| {
                     eprintln!("ERROR: {e}");
                     std::process::exit(1);
                 });
@@ -438,7 +435,7 @@ fn main() {
             let bytes = src.len();
             let mb = bytes as f64 / (1024.0 * 1024.0);
             let (res, label, lex_ms, parse_ms, cg_ms) =
-                compile_bytes(src.as_bytes(), &backend, TargetAbi::host_default())
+                compile_bytes(src.as_bytes(), &backend, TargetAbi::host_default(), optimize)
                     .unwrap_or_else(|e| {
                         eprintln!("ERROR: {e}");
                         std::process::exit(1);
@@ -651,10 +648,13 @@ fn main() {
             });
 
             let t_parse = Instant::now();
-            let module = mir_import::parse_rustc_mir(&mir_text).unwrap_or_else(|e| {
+            let mut module = mir_import::parse_rustc_mir(&mir_text).unwrap_or_else(|e| {
                 eprintln!("MIR PARSE ERROR: {e}");
                 std::process::exit(1);
             });
+            if optimize {
+                optimize_mir_module(&mut module);
+            }
             let parse_ms = t_parse.elapsed().as_secs_f64() * 1000.0;
 
             let (res, label, cg_ms) = codegen_mir_module(&module, &backend, abi)
