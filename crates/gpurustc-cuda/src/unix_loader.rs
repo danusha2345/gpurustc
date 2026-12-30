@@ -1,5 +1,5 @@
 #![cfg(unix)]
-//! Zero-dependency POSIX `dlopen` / `dlsym` / `dlclose` loader for the CUDA Driver API
+//! Zero-dependency POSIX `dlopen` / `dlsym` loader for the CUDA Driver API
 //! (`libcuda.so.1`) and AMD HIP runtime (`libamdhip64.so`) on Linux / Unix hosts.
 
 use core::ffi::{CStr, c_char, c_int, c_void};
@@ -7,12 +7,15 @@ use std::ffi::CString;
 
 const RTLD_NOW: c_int = 2;
 const RTLD_LOCAL: c_int = 0;
+#[cfg(target_os = "linux")]
+const RTLD_NODELETE: c_int = 0x1000;
+#[cfg(not(target_os = "linux"))]
+const RTLD_NODELETE: c_int = 0;
 
 #[cfg_attr(target_os = "linux", link(name = "dl"))]
 unsafe extern "C" {
     fn dlopen(filename: *const c_char, flags: c_int) -> *mut c_void;
     fn dlsym(handle: *mut c_void, symbol: *const c_char) -> *mut c_void;
-    fn dlclose(handle: *mut c_void) -> c_int;
     fn dlerror() -> *const c_char;
 }
 
@@ -45,7 +48,12 @@ impl DynLib {
 
         let mut last_err = String::new();
         for &cand in CANDIDATES {
-            let handle = unsafe { dlopen(cand.as_ptr() as *const c_char, RTLD_NOW | RTLD_LOCAL) };
+            let handle = unsafe {
+                dlopen(
+                    cand.as_ptr() as *const c_char,
+                    RTLD_NOW | RTLD_LOCAL | RTLD_NODELETE,
+                )
+            };
             if !handle.is_null() {
                 return Ok(Self(handle));
             }
@@ -68,6 +76,7 @@ impl DynLib {
             let base = rocm.trim_end_matches('/');
             if !base.is_empty() {
                 candidates.push(format!("{base}/lib/libamdhip64.so"));
+                candidates.push(format!("{base}/lib/libamdhip64.so.7"));
                 candidates.push(format!("{base}/lib/libamdhip64.so.6"));
             }
         }
@@ -75,13 +84,16 @@ impl DynLib {
             let base = hip.trim_end_matches('/');
             if !base.is_empty() {
                 candidates.push(format!("{base}/lib/libamdhip64.so"));
+                candidates.push(format!("{base}/lib/libamdhip64.so.7"));
             }
         }
         for fixed in [
             "libamdhip64.so",
+            "libamdhip64.so.7",
             "libamdhip64.so.6",
             "libamdhip64.so.5",
             "/opt/rocm/lib/libamdhip64.so",
+            "/opt/rocm/lib/libamdhip64.so.7",
             "/opt/rocm/lib/libamdhip64.so.6",
             "/opt/rocm/hip/lib/libamdhip64.so",
         ] {
@@ -91,7 +103,9 @@ impl DynLib {
         let mut last_err = String::new();
         for cand in &candidates {
             if let Ok(cname) = CString::new(cand.as_str()) {
-                let handle = unsafe { dlopen(cname.as_ptr(), RTLD_NOW | RTLD_LOCAL) };
+                let handle = unsafe {
+                    dlopen(cname.as_ptr(), RTLD_NOW | RTLD_LOCAL | RTLD_NODELETE)
+                };
                 if !handle.is_null() {
                     return Ok(Self(handle));
                 }
@@ -128,16 +142,12 @@ impl DynLib {
     }
 }
 
-impl Drop for DynLib {
-    fn drop(&mut self) {
-        if !self.0.is_null() {
-            unsafe {
-                let _ = dlclose(self.0);
-            }
-            self.0 = core::ptr::null_mut();
-        }
-    }
-}
+// Intentionally do NOT implement `Drop` / call `dlclose()` for `DynLib`.
+// GPU driver runtimes (`libcuda.so.1`, `libamdhip64.so`, `libhsa-runtime64.so`)
+// register process-global state, background threads, and `atexit`/TLS destructors
+// that segfault if unmapped via `dlclose()` before process exit (notably observed
+// on ROCm 7.2.4 + WSL2). Keeping handles resident via `RTLD_NODELETE` matches our
+// Windows `LoadLibraryA` behavior (no `FreeLibrary`).
 
 #[cfg(test)]
 mod tests {
