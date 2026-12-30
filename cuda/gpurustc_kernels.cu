@@ -14,101 +14,72 @@ extern "C" {
 
 // ============================================================================
 // Phase 1: 9-State DFA Monoid Parallel Rust Lexer (matches gpurustc-lexer)
+// 36-bit nibble-packed uint64_t monoid (9 states x 4 bits): zero array indexing,
+// zero AMDGPU scratch spills, clean 8-byte aligned 4 KiB LDS scan buffer.
 // ============================================================================
-struct DfaTrans {
-    uint8_t t[9];
-};
+typedef uint64_t DfaTrans;
 
-// 12-byte (3x32-bit) shared-memory layout to eliminate unaligned 9-byte LDS bank conflicts on AMD.
-// Global `block_totals` remains compact 9-byte `DfaTrans` for host ABI compatibility.
-struct DfaTransSmem {
-    uint8_t t[9];
-    uint8_t pad[3];
-};
-
-static __device__ __forceinline__ DfaTransSmem dfa_to_smem(DfaTrans a) {
-    DfaTransSmem s;
-    #pragma unroll
-    for (int i = 0; i < 9; ++i) s.t[i] = a.t[i];
-    s.pad[0] = 0u;
-    s.pad[1] = 0u;
-    s.pad[2] = 0u;
-    return s;
-}
-
-static __device__ __forceinline__ DfaTrans dfa_from_smem(DfaTransSmem s) {
-    DfaTrans a;
-    #pragma unroll
-    for (int i = 0; i < 9; ++i) a.t[i] = s.t[i];
-    return a;
+static __device__ __forceinline__ DfaTrans dfa_identity() {
+    return 0x0000000876543210ull;
 }
 
 static __device__ __forceinline__ DfaTrans dfa_for_byte(uint8_t b) {
     bool is_alpha = (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || b == '_';
     bool is_digit = (b >= '0' && b <= '9');
 
-    uint8_t normal_next = is_alpha ? 1 : (is_digit ? 2 : (b == '"' ? 3 : (b == '/' ? 5 : 0)));
-    uint8_t ident_next  = (is_alpha || is_digit) ? 1 : normal_next;
-    uint8_t num_next    = (is_digit || is_alpha) ? 2 : normal_next;
-    uint8_t str_next    = (b == '\\') ? 4 : (b == '"' ? 0 : 3);
-    uint8_t slash_next  = (b == '/') ? 6 : (b == '*' ? 7 : normal_next);
-    uint8_t line_next   = (b == '\n') ? 0 : 6;
-    uint8_t blk_next    = (b == '*') ? 8 : 7;
-    uint8_t star_next   = (b == '/') ? 0 : (b == '*' ? 8 : 7);
+    uint64_t normal_next = is_alpha ? 1ull : (is_digit ? 2ull : (b == '"' ? 3ull : (b == '/' ? 5ull : 0ull)));
+    uint64_t ident_next  = (is_alpha || is_digit) ? 1ull : normal_next;
+    uint64_t num_next    = (is_digit || is_alpha) ? 2ull : normal_next;
+    uint64_t str_next    = (b == '\\') ? 4ull : (b == '"' ? 0ull : 3ull);
+    uint64_t slash_next  = (b == '/') ? 6ull : (b == '*' ? 7ull : normal_next);
+    uint64_t line_next   = (b == '\n') ? 0ull : 6ull;
+    uint64_t blk_next    = (b == '*') ? 8ull : 7ull;
+    uint64_t star_next   = (b == '/') ? 0ull : (b == '*' ? 8ull : 7ull);
 
-    DfaTrans r;
-    r.t[0] = normal_next;
-    r.t[1] = ident_next;
-    r.t[2] = num_next;
-    r.t[3] = str_next;
-    r.t[4] = 3; // ST_STRING_ESC -> ST_STRING
-    r.t[5] = slash_next;
-    r.t[6] = line_next;
-    r.t[7] = blk_next;
-    r.t[8] = star_next;
-    return r;
-}
-
-static __device__ __forceinline__ DfaTrans dfa_identity() {
-    DfaTrans r;
-    #pragma unroll
-    for (int s = 0; s < 9; ++s) {
-        r.t[s] = (uint8_t)s;
-    }
-    return r;
+    return normal_next
+        | (ident_next << 4)
+        | (num_next   << 8)
+        | (str_next   << 12)
+        | (3ull       << 16) // ST_STRING_ESC -> ST_STRING
+        | (slash_next << 20)
+        | (line_next  << 24)
+        | (blk_next   << 28)
+        | (star_next  << 32);
 }
 
 static __device__ __forceinline__ DfaTrans dfa_compose(DfaTrans a, DfaTrans b) {
-    DfaTrans r;
+    DfaTrans r = 0ull;
     #pragma unroll
     for (int s = 0; s < 9; ++s) {
-        r.t[s] = b.t[a.t[s]];
+        uint32_t mid = (uint32_t)((a >> (s * 4)) & 0xFu);
+        uint64_t dst = (b >> (mid * 4u)) & 0xFull;
+        r |= (dst << (s * 4));
     }
     return r;
 }
 
-// 256-thread block inclusive prefix scan over DfaTrans in shared memory.
+// 256-thread block inclusive prefix scan over 64-bit packed DfaTrans in shared memory.
 // Preserves exact left-to-right non-commutative composition order.
 static __device__ __forceinline__ DfaTrans block_inclusive_scan_256(
     DfaTrans val,
-    DfaTransSmem s_buf[2][256],
+    DfaTrans s_buf[2][256],
     uint32_t tid
 ) {
     int cur = 0;
-    s_buf[0][tid] = dfa_to_smem(val);
+    s_buf[0][tid] = val;
     __syncthreads();
     #pragma unroll
     for (uint32_t offset = 1; offset < 256; offset <<= 1) {
         int nxt = cur ^ 1;
-        DfaTrans v = dfa_from_smem(s_buf[cur][tid]);
+        DfaTrans v = s_buf[cur][tid];
         if (tid >= offset) {
-            v = dfa_compose(dfa_from_smem(s_buf[cur][tid - offset]), v);
+            v = dfa_compose(s_buf[cur][tid - offset], v);
         }
-        s_buf[nxt][tid] = dfa_to_smem(v);
+        s_buf[nxt][tid] = v;
         __syncthreads();
         cur = nxt;
     }
-    return dfa_from_smem(s_buf[cur][tid]);
+    return s_buf[cur][tid];
 }
 
 // Pass 1: Each 256-thread block loads 1024 bytes coalesced (4 bytes/thread),
@@ -120,7 +91,7 @@ __global__ void k_dfa_block_scan(
     uint32_t n
 ) {
     __shared__ uint8_t s_src[1024];
-    __shared__ DfaTransSmem s_buf[2][256];
+    __shared__ DfaTrans s_buf[2][256];
 
     uint32_t tid = threadIdx.x;
     uint32_t base = blockIdx.x * 1024u;
@@ -155,7 +126,7 @@ __global__ void k_dfa_scan_blocks(
     DfaTrans *block_totals,
     uint32_t num_blocks
 ) {
-    __shared__ DfaTransSmem s_buf[2][256];
+    __shared__ DfaTrans s_buf[2][256];
 
     uint32_t tid = threadIdx.x;
     uint32_t chunk = (num_blocks + 255u) / 256u;
@@ -172,7 +143,7 @@ __global__ void k_dfa_scan_blocks(
     block_inclusive_scan_256(acc, s_buf, tid);
 
     if (tid > 0 && start < end) {
-        DfaTrans prefix = dfa_from_smem(s_buf[0][tid - 1]);
+        DfaTrans prefix = s_buf[0][tid - 1];
         for (uint32_t i = start; i < end; ++i) {
             block_totals[i] = dfa_compose(prefix, block_totals[i]);
         }
@@ -189,7 +160,7 @@ __global__ void k_dfa_apply_prefix(
 ) {
     __shared__ uint8_t s_src[1024];
     __shared__ uint8_t s_out[1024];
-    __shared__ DfaTransSmem s_buf[2][256];
+    __shared__ DfaTrans s_buf[2][256];
 
     uint32_t tid = threadIdx.x;
     uint32_t base = blockIdx.x * 1024u;
@@ -212,13 +183,13 @@ __global__ void k_dfa_apply_prefix(
     DfaTrans acc = dfa_compose(dfa_compose(t0, t1), dfa_compose(t2, t3));
     block_inclusive_scan_256(acc, s_buf, tid);
 
-    uint8_t init_state = (blockIdx.x == 0) ? 0u : block_totals[blockIdx.x - 1].t[0];
-    uint8_t st = (tid == 0) ? init_state : s_buf[0][tid - 1].t[init_state];
+    uint8_t init_state = (blockIdx.x == 0u) ? 0u : (uint8_t)(block_totals[blockIdx.x - 1u] & 0xFull);
+    uint8_t st = (tid == 0u) ? init_state : (uint8_t)((s_buf[0][tid - 1u] >> (init_state * 4u)) & 0xFull);
 
-    st = t0.t[st]; s_out[local_off + 0] = st;
-    st = t1.t[st]; s_out[local_off + 1] = st;
-    st = t2.t[st]; s_out[local_off + 2] = st;
-    st = t3.t[st]; s_out[local_off + 3] = st;
+    st = (uint8_t)((t0 >> (st * 4u)) & 0xFull); s_out[local_off + 0] = st;
+    st = (uint8_t)((t1 >> (st * 4u)) & 0xFull); s_out[local_off + 1] = st;
+    st = (uint8_t)((t2 >> (st * 4u)) & 0xFull); s_out[local_off + 2] = st;
+    st = (uint8_t)((t3 >> (st * 4u)) & 0xFull); s_out[local_off + 3] = st;
     __syncthreads();
 
     // Coalesced store of 1024 final states
@@ -229,6 +200,91 @@ __global__ void k_dfa_apply_prefix(
         if (idx < n) {
             states[idx] = s_out[off];
         }
+    }
+}
+
+// Fused Pass 3+4: Applies block_totals prefix -> states[i] AND reduces net brace delta
+// (+1 '{', -1 '}' when state == 0) into block_deltas[blockIdx.x] while src & states
+// are already hot in registers / LDS (eliminates Pass 4 global VRAM read + launch).
+__global__ void k_dfa_apply_and_brace_scan(
+    const uint8_t *src,
+    const DfaTrans *block_totals,
+    uint8_t *states,
+    int32_t *block_deltas,
+    uint32_t n
+) {
+    __shared__ uint8_t s_src[1024];
+    __shared__ uint8_t s_out[1024];
+    __shared__ DfaTrans s_buf[2][256];
+
+    uint32_t tid = threadIdx.x;
+    uint32_t base = blockIdx.x * 1024u;
+
+    #pragma unroll
+    for (uint32_t k = 0; k < 4; ++k) {
+        uint32_t off = tid + k * 256u;
+        uint32_t idx = base + off;
+        s_src[off] = (idx < n) ? src[idx] : 0;
+    }
+    __syncthreads();
+
+    uint32_t local_off = tid * 4u;
+    uint8_t b0 = s_src[local_off + 0];
+    uint8_t b1 = s_src[local_off + 1];
+    uint8_t b2 = s_src[local_off + 2];
+    uint8_t b3 = s_src[local_off + 3];
+
+    DfaTrans t0 = (base + local_off + 0 < n) ? dfa_for_byte(b0) : dfa_identity();
+    DfaTrans t1 = (base + local_off + 1 < n) ? dfa_for_byte(b1) : dfa_identity();
+    DfaTrans t2 = (base + local_off + 2 < n) ? dfa_for_byte(b2) : dfa_identity();
+    DfaTrans t3 = (base + local_off + 3 < n) ? dfa_for_byte(b3) : dfa_identity();
+
+    DfaTrans acc = dfa_compose(dfa_compose(t0, t1), dfa_compose(t2, t3));
+    block_inclusive_scan_256(acc, s_buf, tid);
+
+    uint8_t init_state = (blockIdx.x == 0u) ? 0u : (uint8_t)(block_totals[blockIdx.x - 1u] & 0xFull);
+    uint8_t st = (tid == 0u) ? init_state : (uint8_t)((s_buf[0][tid - 1u] >> (init_state * 4u)) & 0xFull);
+    int32_t local_delta = 0;
+
+    st = (uint8_t)((t0 >> (st * 4u)) & 0xFull); s_out[local_off + 0] = st;
+    if (base + local_off + 0 < n && st == 0u) local_delta += (b0 == '{') ? 1 : ((b0 == '}') ? -1 : 0);
+
+    st = (uint8_t)((t1 >> (st * 4u)) & 0xFull); s_out[local_off + 1] = st;
+    if (base + local_off + 1 < n && st == 0u) local_delta += (b1 == '{') ? 1 : ((b1 == '}') ? -1 : 0);
+
+    st = (uint8_t)((t2 >> (st * 4u)) & 0xFull); s_out[local_off + 2] = st;
+    if (base + local_off + 2 < n && st == 0u) local_delta += (b2 == '{') ? 1 : ((b2 == '}') ? -1 : 0);
+
+    st = (uint8_t)((t3 >> (st * 4u)) & 0xFull); s_out[local_off + 3] = st;
+    if (base + local_off + 3 < n && st == 0u) local_delta += (b3 == '{') ? 1 : ((b3 == '}') ? -1 : 0);
+
+    __syncthreads();
+
+    // Coalesced store of 1024 final states
+    #pragma unroll
+    for (uint32_t k = 0; k < 4; ++k) {
+        uint32_t off = tid + k * 256u;
+        uint32_t idx = base + off;
+        if (idx < n) {
+            states[idx] = s_out[off];
+        }
+    }
+
+    // Reuse s_buf[0] (2 KiB) for 256-thread brace-delta reduction
+    int32_t *s_delta = (int32_t *)s_buf[0];
+    s_delta[tid] = local_delta;
+    __syncthreads();
+
+    #pragma unroll
+    for (uint32_t stride = 128u; stride > 0u; stride >>= 1) {
+        if (tid < stride) {
+            s_delta[tid] += s_delta[tid + stride];
+        }
+        __syncthreads();
+    }
+
+    if (tid == 0u) {
+        block_deltas[blockIdx.x] = s_delta[0];
     }
 }
 

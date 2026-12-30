@@ -143,6 +143,8 @@ struct HipApi {
     hip_module_get_function: unsafe extern "C" fn(*mut CuFunction, CuModule, *const c_char) -> c_int,
     hip_malloc: unsafe extern "C" fn(*mut *mut c_void, usize) -> c_int,
     hip_free: unsafe extern "C" fn(*mut c_void) -> c_int,
+    hip_host_malloc: Option<unsafe extern "C" fn(*mut *mut c_void, usize, c_uint) -> c_int>,
+    hip_host_free: Option<unsafe extern "C" fn(*mut c_void) -> c_int>,
     hip_memcpy: unsafe extern "C" fn(*mut c_void, *const c_void, usize, c_int) -> c_int,
     hip_module_launch_kernel: unsafe extern "C" fn(
         CuFunction, c_uint, c_uint, c_uint, c_uint, c_uint, c_uint,
@@ -232,6 +234,35 @@ impl GpuApi {
                 } else {
                     Ok(raw as usize as CuDevicePtr)
                 }
+            }
+        }
+    }
+
+    #[inline]
+    unsafe fn host_alloc_pinned(&self, bytes: usize) -> Option<usize> {
+        match self {
+            Self::Cuda(_) => None,
+            Self::Hip(api) => {
+                let f = api.hip_host_malloc?;
+                let mut raw: *mut c_void = core::ptr::null_mut();
+                let rc = unsafe { f(&mut raw, bytes, 0) };
+                if rc == 0 && !raw.is_null() {
+                    Some(raw as usize)
+                } else {
+                    None
+                }
+            }
+        }
+    }
+
+    #[inline]
+    unsafe fn host_free_pinned(&self, ptr: usize) {
+        if ptr == 0 {
+            return;
+        }
+        if let Self::Hip(api) = self {
+            if let Some(f) = api.hip_host_free {
+                let _ = unsafe { f(ptr as *mut c_void) };
             }
         }
     }
@@ -534,6 +565,8 @@ unsafe fn load_hip_api() -> Result<HipApi, String> {
         hip_module_get_function: sym!("hipModuleGetFunction"),
         hip_malloc: sym!("hipMalloc"),
         hip_free: sym!("hipFree"),
+        hip_host_malloc: sym_opt!("hipHostMalloc"),
+        hip_host_free: sym_opt!("hipHostFree"),
         hip_memcpy: sym!("hipMemcpy"),
         hip_module_launch_kernel: sym!("hipModuleLaunchKernel"),
         hip_device_synchronize: sym!("hipDeviceSynchronize"),
@@ -569,6 +602,8 @@ unsafe fn load_hip_api() -> Result<HipApi, String> {
         hip_module_get_function: sym!("hipModuleGetFunction"),
         hip_malloc: sym!("hipMalloc"),
         hip_free: sym!("hipFree"),
+        hip_host_malloc: sym_opt!("hipHostMalloc"),
+        hip_host_free: sym_opt!("hipHostFree"),
         hip_memcpy: sym!("hipMemcpy"),
         hip_module_launch_kernel: sym!("hipModuleLaunchKernel"),
         hip_device_synchronize: sym!("hipDeviceSynchronize"),
@@ -588,6 +623,20 @@ struct VramScratchCache {
     lex_cap: usize,
     cg_ptr: CuDevicePtr,
     cg_cap: usize,
+    host_ptr: usize,
+    host_cap: usize,
+}
+
+#[inline]
+fn resolve_pinned_host_enabled(backend: ActiveGpuBackend, env_override: Option<&str>) -> bool {
+    if let Some(raw) = env_override {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "0" | "false" | "no" | "off" => return false,
+            "1" | "true" | "yes" | "on" => return true,
+            _ => {}
+        }
+    }
+    matches!(backend, ActiveGpuBackend::Hip)
 }
 
 #[inline]
@@ -622,6 +671,7 @@ pub struct GpuCompilerContext {
     k_dfa_block_scan: CuFunction,
     k_dfa_scan_blocks: CuFunction,
     k_dfa_apply_prefix: CuFunction,
+    k_dfa_apply_and_brace_scan: Option<CuFunction>,
     k_token_stats: CuFunction,
     k_brace_block_scan: Option<CuFunction>,
     k_brace_scan_blocks: Option<CuFunction>,
@@ -893,6 +943,7 @@ impl GpuCompilerContext {
                 get_fn("k_dfa_block_scan")?,
                 get_fn("k_dfa_scan_blocks")?,
                 get_fn("k_dfa_apply_prefix")?,
+                get_fn("k_dfa_apply_and_brace_scan").ok(),
                 get_fn("k_token_stats_gpu")?,
                 get_fn("k_brace_block_scan").ok(),
                 get_fn("k_brace_scan_blocks").ok(),
@@ -915,6 +966,7 @@ impl GpuCompilerContext {
                 k_dfa_block_scan,
                 k_dfa_scan_blocks,
                 k_dfa_apply_prefix,
+                k_dfa_apply_and_brace_scan,
                 k_token_stats,
                 k_brace_block_scan,
                 k_brace_scan_blocks,
@@ -935,6 +987,7 @@ impl GpuCompilerContext {
                     k_dfa_block_scan,
                     k_dfa_scan_blocks,
                     k_dfa_apply_prefix,
+                    k_dfa_apply_and_brace_scan,
                     k_token_stats,
                     k_brace_block_scan,
                     k_brace_scan_blocks,
@@ -974,6 +1027,33 @@ impl GpuCompilerContext {
     fn e2e_chunk_bytes(&self) -> usize {
         let raw = std::env::var("GPURUSTC_CHUNK_MB").ok();
         resolve_e2e_chunk_bytes(self.backend, raw.as_deref())
+    }
+
+    fn pinned_host_enabled(&self) -> bool {
+        let raw = std::env::var("GPURUSTC_PINNED_HOST").ok();
+        resolve_pinned_host_enabled(self.backend, raw.as_deref())
+    }
+
+    unsafe fn ensure_pinned_host(
+        &self,
+        cur_ptr: &mut usize,
+        cur_cap: &mut usize,
+        needed: usize,
+    ) -> Option<*mut u8> {
+        if needed < 262_144 || !self.pinned_host_enabled() {
+            return None;
+        }
+        if *cur_ptr != 0 && *cur_cap >= needed {
+            return Some(*cur_ptr as *mut u8);
+        }
+        let alloc_sz = needed.max(4096).next_multiple_of(4096);
+        let new_ptr = unsafe { self.api.host_alloc_pinned(alloc_sz)? };
+        if *cur_ptr != 0 {
+            unsafe { self.api.host_free_pinned(*cur_ptr) };
+        }
+        *cur_ptr = new_ptr;
+        *cur_cap = alloc_sz;
+        Some(new_ptr as *mut u8)
     }
 
     unsafe fn ensure_scratch_buf(
@@ -1324,36 +1404,54 @@ impl GpuCompilerContext {
                     }
                 }
 
-                // Pass 3: DFA apply prefix -> d_st
-                let mut n_arg3 = n_u32;
-                let mut p_pass3: [*mut c_void; 4] = [
-                    &mut d_src as *mut _ as *mut c_void,
-                    &mut d_totals as *mut _ as *mut c_void,
-                    &mut d_st as *mut _ as *mut c_void,
-                    &mut n_arg3 as *mut _ as *mut c_void,
-                ];
-                let rc = self.api.launch_kernel(
-                    self.k_dfa_apply_prefix, num_blocks, 1, 1, 256, 1, 1,
-                    0, core::ptr::null_mut(), p_pass3.as_mut_ptr(), core::ptr::null_mut(),
-                );
-                if rc != 0 {
-                    return Err(format!("k_dfa_apply_prefix failed {}", self.api.fmt_rc(rc)));
-                }
+                // Pass 3+4: Fused DFA apply prefix + brace block net delta scan when available
+                if let Some(k_fused) = self.k_dfa_apply_and_brace_scan {
+                    let mut n_arg34 = n_u32;
+                    let mut p_pass34: [*mut c_void; 5] = [
+                        &mut d_src as *mut _ as *mut c_void,
+                        &mut d_totals as *mut _ as *mut c_void,
+                        &mut d_st as *mut _ as *mut c_void,
+                        &mut d_bdeltas as *mut _ as *mut c_void,
+                        &mut n_arg34 as *mut _ as *mut c_void,
+                    ];
+                    let rc = self.api.launch_kernel(
+                        k_fused, num_blocks, 1, 1, 256, 1, 1,
+                        0, core::ptr::null_mut(), p_pass34.as_mut_ptr(), core::ptr::null_mut(),
+                    );
+                    if rc != 0 {
+                        return Err(format!("k_dfa_apply_and_brace_scan failed {}", self.api.fmt_rc(rc)));
+                    }
+                } else {
+                    // Fallback for legacy precompiled fatbin without fused kernel
+                    let mut n_arg3 = n_u32;
+                    let mut p_pass3: [*mut c_void; 4] = [
+                        &mut d_src as *mut _ as *mut c_void,
+                        &mut d_totals as *mut _ as *mut c_void,
+                        &mut d_st as *mut _ as *mut c_void,
+                        &mut n_arg3 as *mut _ as *mut c_void,
+                    ];
+                    let rc = self.api.launch_kernel(
+                        self.k_dfa_apply_prefix, num_blocks, 1, 1, 256, 1, 1,
+                        0, core::ptr::null_mut(), p_pass3.as_mut_ptr(), core::ptr::null_mut(),
+                    );
+                    if rc != 0 {
+                        return Err(format!("k_dfa_apply_prefix failed {}", self.api.fmt_rc(rc)));
+                    }
 
-                // Pass 4: Brace block net delta scan
-                let mut n_arg4 = n_u32;
-                let mut p_pass4: [*mut c_void; 4] = [
-                    &mut d_src as *mut _ as *mut c_void,
-                    &mut d_st as *mut _ as *mut c_void,
-                    &mut d_bdeltas as *mut _ as *mut c_void,
-                    &mut n_arg4 as *mut _ as *mut c_void,
-                ];
-                let rc = self.api.launch_kernel(
-                    k_brace_block_scan, num_blocks, 1, 1, 256, 1, 1,
-                    0, core::ptr::null_mut(), p_pass4.as_mut_ptr(), core::ptr::null_mut(),
-                );
-                if rc != 0 {
-                    return Err(format!("k_brace_block_scan failed {}", self.api.fmt_rc(rc)));
+                    let mut n_arg4 = n_u32;
+                    let mut p_pass4: [*mut c_void; 4] = [
+                        &mut d_src as *mut _ as *mut c_void,
+                        &mut d_st as *mut _ as *mut c_void,
+                        &mut d_bdeltas as *mut _ as *mut c_void,
+                        &mut n_arg4 as *mut _ as *mut c_void,
+                    ];
+                    let rc = self.api.launch_kernel(
+                        k_brace_block_scan, num_blocks, 1, 1, 256, 1, 1,
+                        0, core::ptr::null_mut(), p_pass4.as_mut_ptr(), core::ptr::null_mut(),
+                    );
+                    if rc != 0 {
+                        return Err(format!("k_brace_block_scan failed {}", self.api.fmt_rc(rc)));
+                    }
                 }
 
                 // Pass 5: Brace block prefix sum
@@ -1715,7 +1813,12 @@ impl GpuCompilerContext {
             let mut d_ends = d_lex_buf + off_ends as u64;
 
             let t_h2d1 = std::time::Instant::now();
-            self.api.memcpy_htod(d_src, src.as_ptr() as *const c_void, n).map_err(|e| format!("cuMemcpyHtoD(src): {e}"))?;
+            if let Some(hbuf) = self.ensure_pinned_host(&mut scratch.host_ptr, &mut scratch.host_cap, n) {
+                core::ptr::copy_nonoverlapping(src.as_ptr(), hbuf, n);
+                self.api.memcpy_htod(d_src, hbuf as *const c_void, n).map_err(|e| format!("cuMemcpyHtoD(src_pinned): {e}"))?;
+            } else {
+                self.api.memcpy_htod(d_src, src.as_ptr() as *const c_void, n).map_err(|e| format!("cuMemcpyHtoD(src): {e}"))?;
+            }
             let mut h2d_ms = t_h2d1.elapsed().as_secs_f64() * 1000.0;
 
             let t_lex_k = std::time::Instant::now();
@@ -1751,36 +1854,54 @@ impl GpuCompilerContext {
                     }
                 }
 
-                // Pass 3: DFA apply prefix -> d_st
-                let mut n_arg3 = n_u32;
-                let mut p_pass3: [*mut c_void; 4] = [
-                    &mut d_src as *mut _ as *mut c_void,
-                    &mut d_totals as *mut _ as *mut c_void,
-                    &mut d_st as *mut _ as *mut c_void,
-                    &mut n_arg3 as *mut _ as *mut c_void,
-                ];
-                let rc = self.api.launch_kernel(
-                    self.k_dfa_apply_prefix, num_blocks, 1, 1, 256, 1, 1,
-                    0, core::ptr::null_mut(), p_pass3.as_mut_ptr(), core::ptr::null_mut(),
-                );
-                if rc != 0 {
-                    return Err(format!("k_dfa_apply_prefix failed {}", self.api.fmt_rc(rc)));
-                }
+                // Pass 3+4: Fused DFA apply prefix + brace block net delta scan when available
+                if let Some(k_fused) = self.k_dfa_apply_and_brace_scan {
+                    let mut n_arg34 = n_u32;
+                    let mut p_pass34: [*mut c_void; 5] = [
+                        &mut d_src as *mut _ as *mut c_void,
+                        &mut d_totals as *mut _ as *mut c_void,
+                        &mut d_st as *mut _ as *mut c_void,
+                        &mut d_bdeltas as *mut _ as *mut c_void,
+                        &mut n_arg34 as *mut _ as *mut c_void,
+                    ];
+                    let rc = self.api.launch_kernel(
+                        k_fused, num_blocks, 1, 1, 256, 1, 1,
+                        0, core::ptr::null_mut(), p_pass34.as_mut_ptr(), core::ptr::null_mut(),
+                    );
+                    if rc != 0 {
+                        return Err(format!("k_dfa_apply_and_brace_scan failed {}", self.api.fmt_rc(rc)));
+                    }
+                } else {
+                    // Fallback for legacy precompiled fatbin without fused kernel
+                    let mut n_arg3 = n_u32;
+                    let mut p_pass3: [*mut c_void; 4] = [
+                        &mut d_src as *mut _ as *mut c_void,
+                        &mut d_totals as *mut _ as *mut c_void,
+                        &mut d_st as *mut _ as *mut c_void,
+                        &mut n_arg3 as *mut _ as *mut c_void,
+                    ];
+                    let rc = self.api.launch_kernel(
+                        self.k_dfa_apply_prefix, num_blocks, 1, 1, 256, 1, 1,
+                        0, core::ptr::null_mut(), p_pass3.as_mut_ptr(), core::ptr::null_mut(),
+                    );
+                    if rc != 0 {
+                        return Err(format!("k_dfa_apply_prefix failed {}", self.api.fmt_rc(rc)));
+                    }
 
-                // Pass 4: Brace block net delta scan
-                let mut n_arg4 = n_u32;
-                let mut p_pass4: [*mut c_void; 4] = [
-                    &mut d_src as *mut _ as *mut c_void,
-                    &mut d_st as *mut _ as *mut c_void,
-                    &mut d_bdeltas as *mut _ as *mut c_void,
-                    &mut n_arg4 as *mut _ as *mut c_void,
-                ];
-                let rc = self.api.launch_kernel(
-                    k_brace_block_scan, num_blocks, 1, 1, 256, 1, 1,
-                    0, core::ptr::null_mut(), p_pass4.as_mut_ptr(), core::ptr::null_mut(),
-                );
-                if rc != 0 {
-                    return Err(format!("k_brace_block_scan failed {}", self.api.fmt_rc(rc)));
+                    let mut n_arg4 = n_u32;
+                    let mut p_pass4: [*mut c_void; 4] = [
+                        &mut d_src as *mut _ as *mut c_void,
+                        &mut d_st as *mut _ as *mut c_void,
+                        &mut d_bdeltas as *mut _ as *mut c_void,
+                        &mut n_arg4 as *mut _ as *mut c_void,
+                    ];
+                    let rc = self.api.launch_kernel(
+                        k_brace_block_scan, num_blocks, 1, 1, 256, 1, 1,
+                        0, core::ptr::null_mut(), p_pass4.as_mut_ptr(), core::ptr::null_mut(),
+                    );
+                    if rc != 0 {
+                        return Err(format!("k_brace_block_scan failed {}", self.api.fmt_rc(rc)));
+                    }
                 }
 
                 // Pass 5: Brace block prefix sum
@@ -2093,7 +2214,12 @@ impl GpuCompilerContext {
                         }
                         let mut buf = vec![0u8; compact_len];
                         if compact_len > 0 {
-                            self.api.memcpy_dtoh(buf.as_mut_ptr() as *mut c_void, d_dst_code, compact_len).map_err(|e| format!("cuMemcpyDtoH(compact_code): {e}"))?;
+                            if let Some(hbuf) = self.ensure_pinned_host(&mut scratch.host_ptr, &mut scratch.host_cap, compact_len) {
+                                self.api.memcpy_dtoh(hbuf as *mut c_void, d_dst_code, compact_len).map_err(|e| format!("cuMemcpyDtoH(compact_pinned): {e}"))?;
+                                core::ptr::copy_nonoverlapping(hbuf, buf.as_mut_ptr(), compact_len);
+                            } else {
+                                self.api.memcpy_dtoh(buf.as_mut_ptr() as *mut c_void, d_dst_code, compact_len).map_err(|e| format!("cuMemcpyDtoH(compact_code): {e}"))?;
+                            }
                         }
                         buf
                     } else {
@@ -2197,6 +2323,11 @@ impl Drop for GpuCompilerContext {
                     self.api.mem_free(scratch.cg_ptr);
                     scratch.cg_ptr = 0;
                     scratch.cg_cap = 0;
+                }
+                if scratch.host_ptr != 0 {
+                    self.api.host_free_pinned(scratch.host_ptr);
+                    scratch.host_ptr = 0;
+                    scratch.host_cap = 0;
                 }
             }
             self.api.unload_and_destroy(self.ctx, self.module, self.device_index);
@@ -2763,6 +2894,16 @@ mod pool_tests {
         assert!(is_binary_kernel_module(Path::new("k.bin"), b"__CLANG_OFFLOAD_BUNDLE__"));
         assert!(is_binary_kernel_module(Path::new("k.bin"), b"CCOB\x01\x00"));
         assert!(!is_binary_kernel_module(Path::new("k.ptx"), b".version 8.0\n"));
+    }
+
+    #[test]
+    fn pinned_host_enabled_defaults_and_overrides() {
+        assert!(resolve_pinned_host_enabled(ActiveGpuBackend::Hip, None));
+        assert!(!resolve_pinned_host_enabled(ActiveGpuBackend::Cuda, None));
+        assert!(!resolve_pinned_host_enabled(ActiveGpuBackend::Hip, Some("0")));
+        assert!(!resolve_pinned_host_enabled(ActiveGpuBackend::Hip, Some("false")));
+        assert!(resolve_pinned_host_enabled(ActiveGpuBackend::Cuda, Some("1")));
+        assert!(resolve_pinned_host_enabled(ActiveGpuBackend::Hip, Some("invalid")));
     }
 
     #[test]
