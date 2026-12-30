@@ -1,22 +1,71 @@
 # AMD HIP / ROCm Backend (`feat/amd-hip`)
 
-![AMD HIP RX 7900 XTX Wave 3 Benchmarks](benchmarks_amd_hip.png)
+![AMD HIP & Multi-GPU Wave 4 Benchmarks](benchmarks_amd_hip.png)
 
 `gpurustc` supports **both NVIDIA CUDA and AMD HIP/ROCm** from the exact same codebase and the exact same GPU kernel source ([`cuda/gpurustc_kernels.cu`](../cuda/gpurustc_kernels.cu)):
 
 - **Zero compile-time SDK dependencies:** dynamically loads `libamdhip64.so` on Linux (honoring `ROCM_PATH` / `HIP_PATH`) and `amdhip64_6.dll` / `amdhip64.dll` on Windows.
-- **ABI-stable across ROCm 5/6/7:** uses only stable driver-level symbols (`hipInit`, `hipGetDeviceCount`, `hipDeviceGet`, `hipDeviceGetName`, `hipSetDevice`, `hipModuleLoadData`, `hipModuleUnload`, `hipModuleGetFunction`, `hipMalloc`, `hipFree`, `hipMemcpy`, `hipModuleLaunchKernel`, `hipDeviceSynchronize`, optional `hipHostMalloc`, `hipHostFree`, `hipGetErrorString`). Avoids `hipGetDeviceProperties` (whose struct layout changes across ROCm releases) and deprecated `hipCtxCreate`.
-- **Single-file dual kernels (64-bit nibble DFA + fused scan):** `cuda/gpurustc_kernels.cu` has zero inline PTX and zero warp-32 intrinsics (`__shfl`/`__ballot`/`__syncwarp`), so `hipcc --genco -O3 -x hip -D__HIP_PLATFORM_AMD__` compiles it directly to `cuda/gpurustc_kernels.hsaco` (`1,277,576 B` on `gfx1100`). Wave 3 (`4d49abb`) packs the DFA monoid into a 36-bit nibble-encoded `uint64_t` (`0` scratch spills, `18`/`32` VGPRs) and fuses Pass 3+4 into `k_dfa_apply_and_brace_scan` while keeping legacy entry points for existing CUDA `fatbin` compatibility.
+- **ABI-stable across ROCm 5/6/7:** uses only stable driver-level symbols (`hipInit`, `hipGetDeviceCount`, `hipDeviceGet`, `hipDeviceGetName`, `hipSetDevice`, `hipModuleLoadData`, `hipModuleUnload`, `hipModuleGetFunction`, `hipMalloc`, `hipFree`, `hipMemcpy`, `hipModuleLaunchKernel`, `hipDeviceSynchronize`, plus optional `hipHostMalloc`/`hipHostFree`, `hipStreamCreate`/`Destroy`/`Synchronize`, `hipMemcpyAsync`, `hipMemsetAsync`, `hipGetErrorString`). Avoids `hipGetDeviceProperties` (whose struct layout changes across ROCm releases) and deprecated `hipCtxCreate`.
+- **Single-file dual kernels (32-bit coalesced 64-bit DFA + fused scans + AMDGPU LDS):** `cuda/gpurustc_kernels.cu` has zero inline PTX and zero warp-32 intrinsics (`__shfl`/`__ballot`/`__syncwarp`), so `hipcc --genco -O3 -x hip -D__HIP_PLATFORM_AMD__` compiles it directly to `cuda/gpurustc_kernels.hsaco` (`1,292,344 B` on RDNA 3 `gfx1100`/`gfx1101`, `1,424,184 B` on RDNA 4 `gfx1201`). Wave 4 (`1f0c7d0`) adds 32-bit coalesced DFA loads/stores, fused `k_dfa_apply_and_token_stats` (zero global `states` buffer = **50% less corpus VRAM**), and bank-conflict-free transposed LDS in `k_optimize_mir_gpu` (`141 → 32 VGPR, 0 B scratch!`) & `k_mir_to_x86_64_small` (`117 → 37 VGPR` on RDNA 3).
 - **Resident POSIX loader (`RTLD_NODELETE`, no `dlclose`):** `unix_loader.rs` keeps `dlopen`'d driver libraries (`libcuda.so.1`, `libamdhip64.so` / `.so.7` / `.so.6` / `.so.5`) resident until process exit so ROCm/HSA/WSL2 `atexit` and TLS destructors do not segfault after `hipInit(0)` (matching Windows `LoadLibraryA`).
-- **Infinity-Cache chunking, VRAM scratch cache & pinned host staging:** On AMD HIP, `compile_source_gpu_e2e` defaults to `16 MiB` function-boundary chunks (`GPURUSTC_CHUNK_MB`, `0` on CUDA) reusing a single cached `(lex_ptr, cg_ptr)` VRAM buffer (`VramScratchCache`) and optional cached `hipHostMalloc` pinned host staging (`GPURUSTC_PINNED_HOST`, default `true` on HIP / `false` on CUDA, threshold `>= 262_144 B`) — cutting **500K-func RX 7900 XTX compile time by `17.4×`** (`2,062.19 ms` → **`118.45 ms`**, **`37.99M LOC/s`**!).
+- **Async streams, batched D2H, Infinity-Cache chunking & parallel CPU overlap:** On AMD HIP, `compile_source_gpu_e2e` defaults to `24 MiB` chunks (`GPURUSTC_CHUNK_MB`, running `100K` in 1 single shot and `500K` in 4 chunks), reuses cached VRAM + pinned host buffers (`VramScratchCache`, `GPURUSTC_PINNED_HOST`), batches `[fail_flag, compact_total, metas, starts]` onto a single async stream sync, and overlaps `compact_code` D2H DMA with multi-threaded CPU function-name extraction.
 - **Native Linux SysV x86-64 W^X JIT:** `jit_exec_i64` (`mmap` RW → `mprotect` RX → `munmap`, zero external crates) enables live runtime execution parity in `gpurustc doctor`, `bench --verify-exec`, `run`, `bench-exec`, `mir-compile`, and all 21 real `rustc --emit=mir` unit tests on Linux x64.
-- **Multi-GPU ready:** `GpuCompilerPool` and `RUSTC_WRAPPER` crate-hash GPU routing work identically across multiple AMD GPUs (`--gpus all`, `--gpus 0,1`, `GPURUSTC_GPUS`).
+- **Multi-GPU ready:** `GpuCompilerPool` and `RUSTC_WRAPPER` crate-hash GPU routing work identically across multiple AMD or NVIDIA GPUs (`--gpus all`, `--gpus 0,1`, `GPURUSTC_GPUS`).
 
-> **Status (`feat/amd-hip`, commit `4d49abb`):** Verified live end-to-end (`RC=0`, `97 s`, live SysV x86-64 JIT `fib(20) == 6765` + `8/8` + `sha256_mix` + `dct_sad_4x4` + all **9 CUDA repos + `Mega 9×`** byte/token-exact + `RUSTC_WRAPPER cargo check ripgrep` offload of **72 real functions**) on **AMD Radeon RX 7900 XTX (`gfx1100`, 24 GB)** with **ROCm/HIP 7.2.4** on SaladCloud (WSL2), alongside NVIDIA CUDA (`2× RTX 3090`, no regression — new bests: `100K` **`14.90 ms`** / `60.41M LOC/s`, `500K` **`75.71 ms`** / `59.44M LOC/s`), Windows x64 (`67/67`), and Linux x64 (`63/63`).
+> **Status (`feat/amd-hip`, commit `1f0c7d0` — Wave 4):** Verified live end-to-end (`RC=0`, `64/64` Linux tests, `68/68` Windows tests, live SysV x86-64 JIT `fib(20) == 6765` + `8/8` + `sha256_mix` + `dct_sad_4x4` + **100% exact token parity across all 9 CUDA repos + `Mega 9×`** + `RUSTC_WRAPPER cargo check ripgrep` offload of **72 real functions / 7 crates**) across **5 distinct GPUs & 4 architectures**:
+> - **AMD Radeon RX 7800 XT (`gfx1101`, RDNA 3, 16 GB)** — `20K` `16.18 ms` (`148.6×` vs `rustc -O3`), `100K` `38.35 ms`, `500K` **`95.54 ms`** (`47.10M LOC/s`, **`32.2×`** vs Ryzen 7 7700X), beats CPU on **9/10** repos (`Mega 9×` `11.78×`).
+> - **AMD Radeon RX 9070 XT (`gfx1201`, RDNA 4, 16 GB)** — `20K` `19.83 ms` (`113.6×` vs `-O3`), `100K` **`37.49 ms`** warm, `500K` **`93.36 ms`** (`48.20M LOC/s`, **`33.5×`** vs Ryzen 7 7700), beats CPU on **9/10** repos (`ruff` `10.60×`, `ripgrep` `1.54×`, `serde` `1.38×`).
+> - **AMD Radeon RX 7900 XTX (`gfx1100`, RDNA 3, 24 GB)** — Wave 4 verified on `gfx1100` (`20K` `26.98 ms` = `144.4×` vs `-O3`, `500K` warm `128.72 ms` = `46.2×` vs 24T Ryzen 9 3900X; Wave 3 on i5-14600K: `500K` `116.59 ms`, `Mega 9×` `54.81 ms` / `15.97×`).
+> - **NVIDIA GeForce RTX 5090 (`sm_120`, Blackwell, 32 GB)** — native `sm_120` fatbin: `20K` **`4.95 ms`** (`949.8×` vs `-O3`, `1,913.4×` vs `-O0`), `100K` **`21.42 ms`**, `500K` **`90.11 ms`** warm (`lk=2.2 ms, ck=14.2 ms`), **`Mega 9×` `23.27 ms` (`144.22 MLOC/s`, `65.71×` vs CPU!)**, beats CPU on **10/10** repos.
+> - **2× NVIDIA GeForce RTX 3090 (`sm_86`, bare-metal Windows EPYC)** — new all-time records with Wave 4 PTX: `100K` **`13.76 ms`** (**`65.39M LOC/s`**), `500K` **`59.14 ms`** (**`76.09M LOC/s`**, `1,384.45 MB/s`!) + zero regression on legacy `.fatbin` (`500K` `64.54 ms`).
 
 ---
 
-## Live Verification Results — AMD Radeon RX 7900 XTX (ROCm/HIP 7.2.4)
+## Live Verification Results — Wave 4 (`1f0c7d0`, 5 GPUs Across RDNA 3/4, Ampere & Blackwell)
+
+### Cross-GPU E2E Compile Summary (`1f0c7d0`, Cold / Warm Cache, `8/8 PASS` on All GPUs)
+
+| GPU (Arch / Env) | Host CPU | `20K` Cold (ms / vs `-O3`) | `100K` (ms / MLOC/s) | `500K` (ms / MLOC/s / vs CPU) | `500K` Kernel Compute (`lk + ck`) |
+| --- | --- | ---: | ---: | ---: | ---: |
+| **AMD RX 7800 XT** (`gfx1101`, WSL2) | Ryzen 7 7700X (16T) | **16.18 ms** (`148.6×`) | **38.35 ms** (`23.47`) | **95.54 ms** (`47.10` / **`32.2×`**) | `11.4 + 21.9 = 33.3 ms` (`4ch`) |
+| **AMD RX 9070 XT** (`gfx1201`, WSL2) | Ryzen 7 7700 (16T) | **19.83 ms** (`113.6×`) | **37.49 ms** warm (`24.01`) | **93.36 ms** (`48.20` / **`33.5×`**) | `9.7 + 19.0 = 28.7 ms` (`4ch`) |
+| **AMD RX 7900 XTX** (`gfx1100`, WSL2 W4)* | Ryzen 9 3900X (24T) | **26.98 ms** (`144.4×`) | **56.13 ms** warm (`16.04`) | **128.72 ms** warm (`34.96` / **`46.2×`**) | `14.7 + 24.1 = 38.8 ms` (`4ch`) |
+| **NVIDIA RTX 5090** (`sm_120`, WSL2) | Core i7-6700K (8T) | **4.95 ms** (**`949.8×`**) | **21.42 ms** warm (`42.02`) | **90.11 ms** warm (`49.94` / **`66.3×`**) | `2.2 + 14.2 = 16.4 ms` (`1ch`) |
+| **2× NVIDIA RTX 3090** (`sm_86`, bare-metal) | EPYC Windows | — | **13.76 ms** (**`65.39`**) | **59.14 ms** (**`76.09`**) | `lex=12.00 ms, cg=47.14 ms` |
+
+*\*Note: SaladCloud nodes have varying host CPUs & PCIe generations — RX 7900 XTX W4 landed on a Zen 2 Ryzen 9 3900X host (higher WSL2/PCIe H2D+D2H overhead than the Zen 4 Ryzen 7 7700/7700X hosts used by RX 9070 XT & RX 7800 XT; on `i5-14600K` in Wave 3, RX 7900 XTX ran `500K` in `116.59 ms` warm and `Mega 9×` in `54.81 ms`).*
+
+### Wave 4 AMDGPU Kernel Resources (ROCm 7.2.4, `-Rpass-analysis=kernel-resource-usage`)
+
+| Kernel | `gfx1100`/`gfx1101` (RDNA 3) | `gfx1201` (RDNA 4) | Wave 3 → Wave 4 Win |
+| --- | --- | --- | --- |
+| `k_dfa_block_scan` | `SGPR=23 VGPR=33 Scratch=0 LDS=4096 Spill=0` | `SGPR=22 VGPR=34 Scratch=0 LDS=4096 Spill=0` | 32-bit word loads, LDS `5120 → 4096 B` |
+| `k_dfa_apply_and_brace_scan` | `SGPR=25 VGPR=31 Scratch=0 LDS=4096 Spill=0` | `SGPR=25 VGPR=33 Scratch=0 LDS=4096 Spill=0` | 32-bit loads+stores, LDS `6144 → 4096 B` |
+| `k_dfa_apply_and_token_stats` | `SGPR=30 VGPR=31 Scratch=0 LDS=5120 Spill=0` | `SGPR=30 VGPR=30 Scratch=0 LDS=5120 Spill=0` | **New fused corpus kernel**, 0 global `states`! |
+| `k_optimize_mir_gpu` | `SGPR=29 VGPR=32 Scratch=0 LDS=20480 Spill=0` | `SGPR=29 VGPR=34 Scratch=0 LDS=20480 Spill=0` | **`VGPR 141 → 32`, `Scratch 272 B → 0 B`!** |
+| `k_mir_to_x86_64_small` | `SGPR=56 VGPR=37 Scratch=464 LDS=20480 Spill=0` | `SGPR=56 VGPR=92 Scratch=464 LDS=20480 Spill=0` | **`VGPR 117 → 37` (RDNA3), `Scratch 628 → 464 B`!** |
+| `k_parse_fns_gpu` | `SGPR=86 VGPR=77 Scratch=128 LDS=2048 Spill=0` | `SGPR=84 VGPR=86 Scratch=128 LDS=2048 Spill=0` | Unchanged (`Spill=0`) |
+
+### Wave 4 — All 9 Real Rust Repos + `Mega 9×` Across 4 SaladCloud GPUs (100.00% Exact Token Parity `GPU == CPU`)
+
+| Repository (Size / Tokens) | `RX 7800 XT` (vs 7700X) | `RX 9070 XT` (vs 7700) | `RX 7900 XTX` W4 (vs 3900X) | `RTX 5090` (vs 6700K) |
+| --- | ---: | ---: | ---: | ---: |
+| **`mega_9x`** (`108.68 MB`, `15,600,951t`) | **76.76 ms** (`43.72 ML/s`, **`11.78×`**) | **79.27 ms** (`42.34 ML/s`, **`10.80×`**) | **115.74 ms** (`28.99 ML/s`, **`12.71×`**) | **23.27 ms** (**`144.22 ML/s`**, **`65.71×`**) |
+| **`ruff`** (`29.64 MB`, `3,443,903t`) | **22.40 ms** (`39.45 ML/s`, **`10.71×`**) | **21.85 ms** (`40.44 ML/s`, **`10.60×`**) | **60.02 ms** (`14.72 ML/s`, **`6.43×`**) | **7.16 ms** (`123.44 ML/s`, **`56.15×`**) |
+| **`bevy`** (`26.53 MB`, `4,089,708t`) | **20.56 ms** (`37.78 ML/s`, **`10.65×`**) | **30.00 ms** (`25.89 ML/s`, **`7.07×`**) | **43.23 ms** (`17.97 ML/s`, **`8.23×`**) | **5.69 ms** (`136.56 ML/s`, **`65.67×`**) |
+| **`rust-analyzer`** (`17.02 MB`, `2,617,497t`) | **15.91 ms** (`37.65 ML/s`, **`8.90×`**) | **16.66 ms** (`35.94 ML/s`, **`8.15×`**) | **23.75 ms** (`25.22 ML/s`, **`9.73×`**) | **3.94 ms** (**`152.09 ML/s`**, **`60.06×`**) |
+| **`nushell`** (`19.80 MB`, `3,005,771t`) | **23.70 ms** (`25.07 ML/s`, **`6.88×`**) | **17.52 ms** (`33.91 ML/s`, **`8.94×`**) | **25.79 ms** (`23.03 ML/s`, **`10.34×`**) | **4.21 ms** (`140.95 ML/s`, **`63.24×`**) |
+| **`tokio`** (`6.02 MB`, `946,981t`) | **11.74 ms** (`16.90 ML/s`, **`4.23×`**) | **17.96 ms** (`11.05 ML/s`, **`2.66×`**) | **19.85 ms** (`10.00 ML/s`, **`4.13×`**) | **1.91 ms** (`103.87 ML/s`, **`45.91×`**) |
+| **`regex`** (`5.34 MB`, `992,329t`) | **10.93 ms** (`14.85 ML/s`, **`3.94×`**) | **16.16 ms** (`10.04 ML/s`, **`2.51×`**) | **16.97 ms** (`9.56 ML/s`, **`4.06×`**) | **1.69 ms** (`95.77 ML/s`, **`44.30×`**) |
+| **`ripgrep`** (`1.90 MB`, `288,137t`) | **12.25 ms** (`4.78 ML/s`, **`1.33×`**) | **9.79 ms** (`5.98 ML/s`, **`1.54×`**) | **18.04 ms** (`3.24 ML/s`, **`1.40×`**) | **0.93 ms** (`62.63 ML/s`, **`28.12×`**) |
+| **`serde`** (`1.65 MB`, `309,843t`) | **12.83 ms** (`4.51 ML/s`, **`1.11×`**) | **9.53 ms** (`6.07 ML/s`, **`1.38×`**) | **17.75 ms** (`3.26 ML/s`, **`1.28×`**) | **1.10 ms** (`52.42 ML/s`, **`20.95×`**) |
+| `hashbrown` (`0.79 MB`, `102,701t`) | 12.34 ms (`0.53×` *WSL2*) | 9.38 ms (`0.69×` *WSL2*) | 16.75 ms (`0.62×` *WSL2*) | **0.68 ms** (`37.44 ML/s`, **`19.50×`**) |
+
+> **Wave 4 WSL2 launch floor breakthrough:** With fused `k_dfa_apply_and_token_stats`, pinned host transfers, and async streams, the AMD WSL2 corpus launch floor dropped from **`~26 ms` → `~9.4 ms` on RX 9070 XT** and **`~12 ms` on RX 7800 XT**, flipping `ripgrep` (`1.90 MB`) and `serde` (`1.65 MB`) from `0.54×`/`0.52×` in Wave 3 to **`1.54×`/`1.38×`** — beating modern 16-thread Ryzen 7 CPUs on **9 out of 10** repositories!
+
+---
+
+## Prior Verification History — AMD Radeon RX 7900 XTX (Wave 3 / Run 4 / Run 3)
 
 ### Wave 3 (`4d49abb` — 64-bit Nibble DFA Monoid + Fused `k_dfa_apply_and_brace_scan` + Pinned Host Staging)
 
@@ -129,6 +178,7 @@ Tested on **SaladCloud** (`rocm/dev-ubuntu-24.04:7.2.4`, node `87376480-03a0-365
 2. **`6bc3b84` — `dlclose()` exit `SIGSEGV`:** Calling `dlclose()` on `libamdhip64.so` in `DynLib::drop` after `hipInit(0)` caused `gpurustc-cuda` tests to pass `7/7` and then crash with `SIGSEGV` (signal 11) on process exit under ROCm 7.2.4 + WSL2. Added `RTLD_NODELETE` (`0x1000` on Linux), removed `Drop`/`dlclose()`, and added `libamdhip64.so.7` candidate paths.
 3. **`2f26cad` — `500K` VRAM/cache cliff & Linux JIT parity:** Added reusable `VramScratchCache`, `16 MiB` default HIP chunking (`GPURUSTC_CHUNK_MB`), `DfaTransSmem` 12-byte LDS padding, `GPURUSTC_PROFILE=1`, `build_hip_kernels.sh --report-regs`, native Linux SysV x86-64 W^X `mmap`/`mprotect` JIT, and `--full-cuda-suite` (9 repos + `Mega 9×`).
 4. **`4d49abb` — 64-bit nibble DFA monoid & fused Pass 3+4:** Replaced `DfaTrans`/`DfaTransSmem` structs with a 36-bit nibble-packed `uint64_t` monoid (eliminating all AMDGPU scratch spills on `k_dfa_block_scan` and `k_dfa_apply_and_brace_scan`), fused Pass 3+4 into `k_dfa_apply_and_brace_scan` (cutting `500K` `lex_k` **`29.4×`**: `179.35 ms → 6.1 ms`), added cached `hipHostMalloc` pinned staging (`GPURUSTC_PINNED_HOST`), and added locally tested [`scripts/summarize_amd_log.py`](../scripts/summarize_amd_log.py).
+5. **`1f0c7d0` — Wave 4 (32-bit DFA + fused corpus stats + AMDGPU LDS + async streams):** Added 32-bit coalesced loads/stores in DFA kernels (`LDS 6144 → 4096 B`), fused `k_dfa_apply_and_token_stats` (zero global `states` buffer = 50% less corpus VRAM), bank-conflict-free transposed LDS in `k_optimize_mir_gpu` (`141 → 32 VGPR, 0 B scratch`) & `k_mir_to_x86_64_small` (`117 → 37 VGPR` on RDNA 3), async streams + `memset_zero_async` + batched D2H overlapped with parallel CPU function-name extraction, `24 MiB` HIP default chunking (`100K` in 1 shot), and [`scripts/vast_cuda_test.sh`](../scripts/vast_cuda_test.sh).
 
 ---
 
@@ -189,7 +239,7 @@ cargo check
 | `GPURUSTC_HIP_KERNEL_PATH` | `/path/to/gpurustc_kernels.hsaco` | Override AMD HIP `.hsaco` path |
 | `GPURUSTC_KERNEL_PATH` | `/path/to/gpurustc_kernels.fatbin` | Override NVIDIA CUDA `.fatbin`/`.ptx` path |
 | `GPURUSTC_GPUS` | `auto`, `all`, `0`, `0,1` | Select GPU device indices |
-| `GPURUSTC_CHUNK_MB` | `16` (HIP default), `0` (CUDA default) | Function-boundary chunk size in MiB for VRAM scratch reuse |
+| `GPURUSTC_CHUNK_MB` | `24` (HIP default), `0` (CUDA default) | Function-boundary chunk size in MiB for VRAM scratch reuse |
 | `GPURUSTC_PINNED_HOST` | `1`/`0` (default `1` on HIP, `0` on CUDA) | Use cached `hipHostMalloc` pinned host staging (`>= 262,144 B`) |
 | `GPURUSTC_PROFILE` | `0`, `1` | Print per-stage `alloc`/`h2d`/`lex_k`/`cg_k`/`d2h` timings |
 | `ROCM_PATH` / `HIP_PATH` | `/opt/rocm` | Optional custom ROCm/HIP install prefix |
