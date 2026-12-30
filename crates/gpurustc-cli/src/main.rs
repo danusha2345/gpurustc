@@ -5,16 +5,16 @@ mod wrapper;
 use std::path::{Path, PathBuf};
 use std::time::Instant;
 use gpurustc_codegen::{codegen_module_cpu, optimize_mir_module, write_coff_x64, write_elf64_x86_64};
-use gpurustc_cuda::GpuCompilerPool;
+use gpurustc_cuda::{ActiveGpuBackend, GpuBackend, GpuCompilerPool};
 use gpurustc_frontend::Parser;
 use gpurustc_ir::{CodegenResult, MirModule, TargetAbi, TokenKind};
 use gpurustc_lexer::{dfa_monoid_scan_states, tokens_from_states};
 
-pub(crate) fn find_kernel_binary() -> PathBuf {
+pub(crate) fn find_cuda_kernel_binary() -> Option<PathBuf> {
     if let Ok(env_path) = std::env::var("GPURUSTC_KERNEL_PATH") {
         let p = PathBuf::from(env_path);
         if p.exists() {
-            return p;
+            return Some(p);
         }
     }
     let rel_candidates = [
@@ -26,7 +26,7 @@ pub(crate) fn find_kernel_binary() -> PathBuf {
     for rel in &rel_candidates {
         let p = PathBuf::from(rel);
         if p.exists() {
-            return p;
+            return Some(p);
         }
     }
     if let Ok(exe) = std::env::current_exe() {
@@ -34,12 +34,90 @@ pub(crate) fn find_kernel_binary() -> PathBuf {
             for rel in &rel_candidates {
                 let p = anc.join(rel);
                 if p.exists() {
-                    return p;
+                    return Some(p);
                 }
             }
         }
     }
-    PathBuf::from("cuda/gpurustc_kernels.ptx")
+    None
+}
+
+pub(crate) fn find_hip_kernel_binary() -> Option<PathBuf> {
+    if let Ok(env_path) = std::env::var("GPURUSTC_HIP_KERNEL_PATH") {
+        let p = PathBuf::from(env_path);
+        if p.exists() {
+            return Some(p);
+        }
+    }
+    let rel_candidates = [
+        "cuda/gpurustc_kernels.hsaco",
+        "gpurustc_kernels.hsaco",
+        "hip/gpurustc_kernels.hsaco",
+        "cuda/gpurustc_kernels.co",
+        "gpurustc_kernels.co",
+    ];
+    for rel in &rel_candidates {
+        let p = PathBuf::from(rel);
+        if p.exists() {
+            return Some(p);
+        }
+    }
+    if let Ok(exe) = std::env::current_exe() {
+        for anc in exe.ancestors().skip(1).take(4) {
+            for rel in &rel_candidates {
+                let p = anc.join(rel);
+                if p.exists() {
+                    return Some(p);
+                }
+            }
+        }
+    }
+    None
+}
+
+pub(crate) fn format_gpu_label(pool: &GpuCompilerPool) -> String {
+    match pool.backend() {
+        ActiveGpuBackend::Cuda => format!("GPU ({})", pool.label()),
+        ActiveGpuBackend::Hip => format!("GPU [AMD HIP] ({})", pool.label()),
+    }
+}
+
+pub(crate) fn resolve_requested_gpu_backend(backend: &str, gpu_backend_override: &str) -> Result<Option<GpuBackend>, String> {
+    match backend.trim().to_ascii_lowercase().as_str() {
+        "cpu" => Ok(None),
+        "cuda" | "nvidia" => Ok(Some(GpuBackend::Cuda)),
+        "hip" | "amd" | "rocm" => Ok(Some(GpuBackend::Hip)),
+        "auto" | "gpu" | "verify" => Ok(Some(GpuBackend::parse(gpu_backend_override)?)),
+        other => Err(format!(
+            "unsupported --backend {other:?} (expected auto, gpu, cuda, hip, amd, rocm, cpu, or verify)"
+        )),
+    }
+}
+
+pub(crate) fn is_forced_gpu_backend(backend: &str) -> bool {
+    matches!(
+        backend.trim().to_ascii_lowercase().as_str(),
+        "gpu" | "cuda" | "nvidia" | "hip" | "amd" | "rocm" | "verify"
+    )
+}
+
+pub(crate) fn init_gpu_for_backend(
+    backend: &str,
+    gpu_spec: &str,
+    gpu_backend_override: &str,
+) -> Result<Option<GpuCompilerPool>, String> {
+    let Some(pref) = resolve_requested_gpu_backend(backend, gpu_backend_override)? else {
+        return Ok(None);
+    };
+    let cuda_bin = find_cuda_kernel_binary();
+    let hip_bin = find_hip_kernel_binary();
+    match GpuCompilerPool::try_new_auto(cuda_bin.as_deref(), hip_bin.as_deref(), gpu_spec, pref) {
+        Ok(pool) => Ok(Some(pool)),
+        Err(e) if is_forced_gpu_backend(backend) => {
+            Err(format!("GPU requested but unavailable: {e}"))
+        }
+        Err(_) => Ok(None),
+    }
 }
 
 pub(crate) fn verify_gpu_vs_cpu_codegen(
@@ -86,7 +164,7 @@ fn compile_bytes_with_pool(
             if let Ok(Some((res, lex_ms, parse_ms, cg_ms))) =
                 p.compile_source_multi_gpu_e2e(src, abi)
             {
-                let label = format!("GPU ({}) [100% VRAM E2E]", p.label());
+                let label = format!("{} [100% VRAM E2E]", format_gpu_label(p));
                 return Ok((res, label, lex_ms, parse_ms, cg_ms));
             }
         }
@@ -177,7 +255,7 @@ fn compile_bytes_with_pool(
     let cg_ms = t2.elapsed().as_secs_f64() * 1000.0;
 
     let label = match pool {
-        Some(p) => format!("GPU ({})", p.label()),
+        Some(p) => format_gpu_label(p),
         None => "CPU-oracle".to_string(),
     };
     Ok((res, label, lex_ms, parse_ms, cg_ms))
@@ -187,10 +265,11 @@ fn compile_bytes(
     src: &[u8],
     backend: &str,
     gpu_spec: &str,
+    gpu_backend: &str,
     abi: TargetAbi,
     optimize: bool,
 ) -> Result<(CodegenResult, String, f64, f64, f64), String> {
-    let pool = init_gpu_for_backend(backend, gpu_spec)?;
+    let pool = init_gpu_for_backend(backend, gpu_spec, gpu_backend)?;
     compile_bytes_with_pool(src, backend, pool.as_ref(), abi, optimize)
 }
 
@@ -527,27 +606,14 @@ fn jit_bench_i64(
     }
 }
 
-fn init_gpu_for_backend(backend: &str, gpu_spec: &str) -> Result<Option<GpuCompilerPool>, String> {
-    if backend == "cpu" {
-        Ok(None)
-    } else {
-        match GpuCompilerPool::try_new(&find_kernel_binary(), gpu_spec) {
-            Ok(pool) => Ok(Some(pool)),
-            Err(e) if backend == "gpu" || backend == "verify" => {
-                Err(format!("GPU requested but unavailable: {e}"))
-            }
-            Err(_) => Ok(None),
-        }
-    }
-}
-
 pub(crate) fn codegen_mir_module(
     module: &MirModule,
     backend: &str,
     gpu_spec: &str,
+    gpu_backend: &str,
     abi: TargetAbi,
 ) -> Result<(CodegenResult, String, f64), String> {
-    let pool = init_gpu_for_backend(backend, gpu_spec)?;
+    let pool = init_gpu_for_backend(backend, gpu_spec, gpu_backend)?;
     let t0 = Instant::now();
     let res = if let Some(ref p) = pool {
         let gres = p.codegen_module_multi_gpu(module, abi)?;
@@ -560,7 +626,7 @@ pub(crate) fn codegen_mir_module(
     };
     let cg_ms = t0.elapsed().as_secs_f64() * 1000.0;
     let label = match pool {
-        Some(ref p) => format!("GPU ({})", p.label()),
+        Some(ref p) => format_gpu_label(p),
         None => "CPU-oracle".to_string(),
     };
     Ok((res, label, cg_ms))
@@ -608,14 +674,14 @@ fn collect_rs_files(dir: &Path, out: &mut Vec<PathBuf>) -> Result<(), String> {
 }
 
 fn print_usage() {
-    eprintln!("gpurustc v1.1.0 — GPU-Accelerated Rust Compiler");
+    eprintln!("gpurustc v1.1.0 — GPU-Accelerated Rust Compiler (NVIDIA CUDA + AMD HIP)");
     eprintln!("Usage:");
-    eprintln!("  gpurustc compile <file.rs> -o <out.obj> [--emit coff|elf] [--backend auto|gpu|cpu|verify] [--gpus auto|all|0|0,1] [--no-opt]");
-    eprintln!("  gpurustc run <file.rs> --fn <name> [--arg <i64> ...] [--backend auto|gpu|cpu|verify] [--gpus auto|all|0|0,1] [--no-opt]");
-    eprintln!("  gpurustc bench-exec <file.rs> --fn <name> [--arg <i64> ...] [--iters 1000] [--backend auto|gpu|cpu|verify] [--gpus auto|all|0|0,1] [--no-opt]");
-    eprintln!("  gpurustc bench [--funcs 10000] [--backend auto|gpu|cpu|verify] [--gpus auto|all|0|0,1] [--dump-src <path.rs>] [--compare-rustc] [--verify-exec] [--no-opt]");
-    eprintln!("  gpurustc corpus <dir> [--backend auto|gpu|cpu|verify] [--gpus auto|all|0|0,1]");
-    eprintln!("  gpurustc mir-compile <file.mir> [--fn <name> --arg <i64> ...] [-o <out.obj>] [--emit coff|elf] [--backend auto|gpu|cpu|verify] [--gpus auto|all|0|0,1] [--no-opt]");
+    eprintln!("  gpurustc compile <file.rs> -o <out.obj> [--emit coff|elf] [--backend auto|gpu|cuda|hip|cpu|verify] [--gpu-backend auto|cuda|hip] [--gpus auto|all|0|0,1] [--no-opt]");
+    eprintln!("  gpurustc run <file.rs> --fn <name> [--arg <i64> ...] [--backend auto|gpu|cuda|hip|cpu|verify] [--gpu-backend auto|cuda|hip] [--gpus auto|all|0|0,1] [--no-opt]");
+    eprintln!("  gpurustc bench-exec <file.rs> --fn <name> [--arg <i64> ...] [--iters 1000] [--backend auto|gpu|cuda|hip|cpu|verify] [--gpu-backend auto|cuda|hip] [--gpus auto|all|0|0,1] [--no-opt]");
+    eprintln!("  gpurustc bench [--funcs 10000] [--backend auto|gpu|cuda|hip|cpu|verify] [--gpu-backend auto|cuda|hip] [--gpus auto|all|0|0,1] [--dump-src <path.rs>] [--compare-rustc] [--verify-exec] [--no-opt]");
+    eprintln!("  gpurustc corpus <dir> [--backend auto|gpu|cuda|hip|cpu|verify] [--gpu-backend auto|cuda|hip] [--gpus auto|all|0|0,1]");
+    eprintln!("  gpurustc mir-compile <file.mir> [--fn <name> --arg <i64> ...] [-o <out.obj>] [--emit coff|elf] [--backend auto|gpu|cuda|hip|cpu|verify] [--gpu-backend auto|cuda|hip] [--gpus auto|all|0|0,1] [--no-opt]");
     eprintln!("  gpurustc doctor");
     eprintln!("  gpurustc cargo-stats <summary.ndjson>");
     eprintln!("  gpurustc wrap <rustc> <rustc-args...>   (or set RUSTC_WRAPPER=gpurustc)");
@@ -642,6 +708,11 @@ fn main() {
     }
 
     let mut backend = "auto".to_string();
+    let mut gpu_backend = std::env::var("GPURUSTC_GPU_BACKEND")
+        .ok()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| "auto".to_string());
     let mut gpu_spec = std::env::var("GPURUSTC_GPUS")
         .ok()
         .map(|s| s.trim().to_string())
@@ -654,6 +725,12 @@ fn main() {
             gi += 2;
         } else if let Some(rest) = args[gi].strip_prefix("--backend=") {
             backend = rest.to_string();
+            gi += 1;
+        } else if args[gi] == "--gpu-backend" && gi + 1 < args.len() {
+            gpu_backend = args[gi + 1].clone();
+            gi += 2;
+        } else if let Some(rest) = args[gi].strip_prefix("--gpu-backend=") {
+            gpu_backend = rest.to_string();
             gi += 1;
         } else if args[gi] == "--gpus" && gi + 1 < args.len() {
             gpu_spec = args[gi + 1].clone();
@@ -708,7 +785,7 @@ fn main() {
             };
             let src = std::fs::read(input).expect("read input");
             let (res, label, lex_ms, parse_ms, cg_ms) =
-                compile_bytes(&src, &backend, &gpu_spec, abi, optimize).unwrap_or_else(|e| {
+                compile_bytes(&src, &backend, &gpu_spec, &gpu_backend, abi, optimize).unwrap_or_else(|e| {
                     eprintln!("ERROR: {e}");
                     std::process::exit(1);
                 });
@@ -743,10 +820,11 @@ fn main() {
                 } else if args[i] == "--arg" && i + 1 < args.len() {
                     fn_args.push(args[i + 1].parse().expect("i64 arg"));
                     i += 2;
-                } else if args[i] == "--backend" || args[i] == "--gpus" {
+                } else if args[i] == "--backend" || args[i] == "--gpu-backend" || args[i] == "--gpus" {
                     i += 2;
                 } else if args[i] == "--verify-exec"
                     || args[i].starts_with("--backend=")
+                    || args[i].starts_with("--gpu-backend=")
                     || args[i].starts_with("--gpus=")
                 {
                     i += 1;
@@ -756,7 +834,7 @@ fn main() {
             }
             let src = std::fs::read(input).expect("read input");
             let (res, label, lex_ms, parse_ms, cg_ms) =
-                compile_bytes(&src, &backend, &gpu_spec, TargetAbi::host_default(), optimize)
+                compile_bytes(&src, &backend, &gpu_spec, &gpu_backend, TargetAbi::host_default(), optimize)
                     .unwrap_or_else(|e| {
                         eprintln!("ERROR: {e}");
                         std::process::exit(1);
@@ -799,10 +877,11 @@ fn main() {
                 } else if args[i] == "--iters" && i + 1 < args.len() {
                     iters = args[i + 1].parse().expect("usize iters");
                     i += 2;
-                } else if args[i] == "--backend" || args[i] == "--gpus" {
+                } else if args[i] == "--backend" || args[i] == "--gpu-backend" || args[i] == "--gpus" {
                     i += 2;
                 } else if args[i] == "--verify-exec"
                     || args[i].starts_with("--backend=")
+                    || args[i].starts_with("--gpu-backend=")
                     || args[i].starts_with("--gpus=")
                 {
                     i += 1;
@@ -812,7 +891,7 @@ fn main() {
             }
             let src = std::fs::read(input).expect("read input");
             let (res, label, lex_ms, parse_ms, cg_ms) =
-                compile_bytes(&src, &backend, &gpu_spec, TargetAbi::host_default(), optimize)
+                compile_bytes(&src, &backend, &gpu_spec, &gpu_backend, TargetAbi::host_default(), optimize)
                     .unwrap_or_else(|e| {
                         eprintln!("ERROR: {e}");
                         std::process::exit(1);
@@ -864,7 +943,7 @@ fn main() {
             let lines = src.lines().count();
             let bytes = src.len();
             let mb = bytes as f64 / (1024.0 * 1024.0);
-            let pool = init_gpu_for_backend(&backend, &gpu_spec).unwrap_or_else(|e| {
+            let pool = init_gpu_for_backend(&backend, &gpu_spec, &gpu_backend).unwrap_or_else(|e| {
                 eprintln!("ERROR: {e}");
                 std::process::exit(1);
             });
@@ -977,7 +1056,7 @@ fn main() {
                 std::process::exit(1);
             }
 
-            let pool = init_gpu_for_backend(&backend, &gpu_spec).unwrap_or_else(|e| {
+            let pool = init_gpu_for_backend(&backend, &gpu_spec, &gpu_backend).unwrap_or_else(|e| {
                 eprintln!("ERROR: {e}");
                 std::process::exit(1);
             });
@@ -1277,10 +1356,11 @@ fn main() {
                 } else if args[i] == "--emit" && i + 1 < args.len() {
                     emit_fmt = args[i + 1].to_lowercase();
                     i += 2;
-                } else if args[i] == "--backend" || args[i] == "--gpus" {
+                } else if args[i] == "--backend" || args[i] == "--gpu-backend" || args[i] == "--gpus" {
                     i += 2;
                 } else if args[i] == "--verify-exec"
                     || args[i].starts_with("--backend=")
+                    || args[i].starts_with("--gpu-backend=")
                     || args[i].starts_with("--gpus=")
                 {
                     i += 1;
@@ -1317,7 +1397,8 @@ fn main() {
             }
             let parse_ms = t_parse.elapsed().as_secs_f64() * 1000.0;
 
-            let (res, label, cg_ms) = codegen_mir_module(&module, &backend, &gpu_spec, abi)
+            let (res, label, cg_ms) =
+                codegen_mir_module(&module, &backend, &gpu_spec, &gpu_backend, abi)
                 .unwrap_or_else(|e| {
                     eprintln!("CODEGEN ERROR: {e}");
                     std::process::exit(1);
@@ -1479,7 +1560,7 @@ mod tests {
         let num_funcs = 16usize;
         let src = generate_bench_source(num_funcs);
         let (res, label, _, _, _) =
-            compile_bytes(src.as_bytes(), "cpu", "auto", TargetAbi::host_default(), true)
+            compile_bytes(src.as_bytes(), "cpu", "auto", "auto", TargetAbi::host_default(), true)
                 .expect("CPU compile of bench source");
         assert_eq!(label, "CPU-oracle");
         verify_bench_execution(&res, num_funcs, 0).expect("bench exec oracle verify");

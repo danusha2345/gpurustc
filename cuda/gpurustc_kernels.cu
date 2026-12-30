@@ -1,5 +1,12 @@
 #include <stdint.h>
 
+#ifdef __HIP_PLATFORM_AMD__
+#include <hip/hip_runtime.h>
+#define GPURUSTC_LAUNCH_BOUNDS_64 __launch_bounds__(64, 4)
+#else
+#define GPURUSTC_LAUNCH_BOUNDS_64 __launch_bounds__(64, 8)
+#endif
+
 extern "C" {
 
 // ============================================================================
@@ -1842,7 +1849,7 @@ extern "C" {
 
 // Fast-path specialized kernel for functions with <= 64 vregs and stride <= 65535 bytes
 // (~6x smaller per-thread local memory stack frame).
-__global__ __launch_bounds__(64, 8) void k_mir_to_x86_64_small(
+__global__ GPURUSTC_LAUNCH_BOUNDS_64 void k_mir_to_x86_64_small(
     const GpuMirFunc *funcs,
     const GpuMirInst *insts,
     uint32_t num_funcs,
@@ -1855,7 +1862,7 @@ __global__ __launch_bounds__(64, 8) void k_mir_to_x86_64_small(
 }
 
 // Full-range kernel supporting up to 256 tracked vregs and >64 KiB per-function stride.
-__global__ __launch_bounds__(64, 8) void k_mir_to_x86_64(
+__global__ GPURUSTC_LAUNCH_BOUNDS_64 void k_mir_to_x86_64(
     const GpuMirFunc *funcs,
     const GpuMirInst *insts,
     uint32_t num_funcs,
@@ -2350,7 +2357,7 @@ struct GpuCfFrame {
 
 extern "C" {
 
-__global__ __launch_bounds__(64, 8) void k_parse_fns_gpu(
+__global__ GPURUSTC_LAUNCH_BOUNDS_64 void k_parse_fns_gpu(
     const uint8_t *src,
     const uint32_t *fn_starts,
     const uint32_t *fn_ends,
@@ -2667,6 +2674,14 @@ __global__ __launch_bounds__(64, 8) void k_parse_fns_gpu(
 // fixed-point DCE, and in-place compaction. Resets state at Label/Jmp/BrIfZero/
 // Ret/Call/Store barriers so loop-carried variables are never mis-folded.
 // ============================================================================
+static __device__ __forceinline__ int gpurustc_ctz64(uint64_t m) {
+#ifdef __HIP_PLATFORM_AMD__
+    return __ffsll((unsigned long long)m) - 1;
+#else
+    return __ffsll((long long)m) - 1;
+#endif
+}
+
 static __device__ __forceinline__ void opt_invalidate_reg(
     uint16_t r,
     uint64_t &has_const_mask,
@@ -2680,7 +2695,7 @@ static __device__ __forceinline__ void opt_invalidate_reg(
     }
     uint64_t m = has_copy_mask;
     while (m != 0ull) {
-        int j = __ffsll((long long)m) - 1;
+        int j = gpurustc_ctz64(m);
         m &= (m - 1ull);
         if ((uint16_t)copy_of[j] == r) {
             has_copy_mask &= ~(1ull << j);
@@ -2688,7 +2703,7 @@ static __device__ __forceinline__ void opt_invalidate_reg(
     }
 }
 
-__global__ __launch_bounds__(64, 8) void k_optimize_mir_gpu(
+__global__ GPURUSTC_LAUNCH_BOUNDS_64 void k_optimize_mir_gpu(
     GpuMirFunc *funcs,
     GpuMirInst *insts,
     uint32_t num_funcs,

@@ -1,10 +1,12 @@
-//! Zero-dependency dynamic CUDA Driver API (`nvcuda.dll` / `libcuda.so.1`) runner
-//! for `gpurustc_kernels.fatbin` / `gpurustc_kernels.ptx`. Works identically on Native NVIDIA and GCL6 drivers.
+//! Zero-dependency dynamic CUDA Driver API (`nvcuda.dll` / `libcuda.so.1`) and
+//! AMD HIP runtime (`amdhip64_6.dll` / `amdhip64.dll` / `libamdhip64.so`) runner
+//! for `gpurustc_kernels.fatbin`, `gpurustc_kernels.ptx`, and `gpurustc_kernels.hsaco`.
+//! Works identically on Native NVIDIA, GCL6, and AMD ROCm / HIP drivers.
 
 #[cfg(unix)]
 mod unix_loader;
 
-use core::ffi::{c_char, c_int, c_uint, c_void};
+use core::ffi::{CStr, c_char, c_int, c_uint, c_void};
 use std::ffi::CString;
 use std::path::Path;
 use gpurustc_ir::{CodegenFuncMeta, CodegenResult, MirFuncHeader, MirInst, MirModule, TargetAbi};
@@ -15,6 +17,81 @@ type CuContext = *mut c_void;
 type CuModule = *mut c_void;
 type CuFunction = *mut c_void;
 type CuDevicePtr = u64;
+
+const HIP_MEMCPY_HOST_TO_DEVICE: c_int = 1;
+const HIP_MEMCPY_DEVICE_TO_HOST: c_int = 2;
+
+/// Requested GPU runtime vendor preference.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum GpuBackend {
+    /// Prefer NVIDIA CUDA if available, otherwise fall back to AMD HIP.
+    Auto,
+    /// Require NVIDIA CUDA (`nvcuda.dll` / `libcuda.so.1`).
+    Cuda,
+    /// Require AMD HIP (`amdhip64_6.dll` / `amdhip64.dll` / `libamdhip64.so`).
+    Hip,
+}
+
+impl GpuBackend {
+    /// Parse a backend string (`"auto"|"gpu"`, `"cuda"|"nvidia"`, `"hip"|"amd"|"rocm"`).
+    pub fn parse(s: &str) -> Result<Self, String> {
+        let lower = s.trim().to_ascii_lowercase();
+        match lower.as_str() {
+            "" | "auto" | "gpu" => Ok(Self::Auto),
+            "cuda" | "nvidia" => Ok(Self::Cuda),
+            "hip" | "amd" | "rocm" => Ok(Self::Hip),
+            other => Err(format!(
+                "invalid GPU backend {other:?} (expected auto, cuda, or hip)"
+            )),
+        }
+    }
+}
+
+/// Active GPU runtime vendor bound to a `GpuCompilerContext` / `GpuCompilerPool`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ActiveGpuBackend {
+    Cuda,
+    Hip,
+}
+
+impl ActiveGpuBackend {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Cuda => "CUDA",
+            Self::Hip => "AMD HIP",
+        }
+    }
+
+    pub fn driver_lib_name(self) -> &'static str {
+        match (self, cfg!(windows)) {
+            (Self::Cuda, true) => "nvcuda.dll",
+            (Self::Cuda, false) => "libcuda.so.1",
+            (Self::Hip, true) => "amdhip64_6.dll / amdhip64.dll",
+            (Self::Hip, false) => "libamdhip64.so",
+        }
+    }
+}
+
+/// Check whether `kernel_bytes` (or its file extension) represents a precompiled binary
+/// kernel bundle (CUDA `.fatbin`/`.cubin`, AMD HIP `.hsaco`/`.co`/`.hipfb`, Clang offload
+/// bundle, or raw ELF) rather than NUL-terminated text PTX.
+pub(crate) fn is_binary_kernel_module(kernel_path: &Path, kernel_bytes: &[u8]) -> bool {
+    let ext_is_binary = kernel_path
+        .extension()
+        .and_then(|e| e.to_str())
+        .map(|e| {
+            matches!(
+                e.to_ascii_lowercase().as_str(),
+                "fatbin" | "cubin" | "hsaco" | "co" | "hipfb"
+            )
+        })
+        .unwrap_or(false);
+    ext_is_binary
+        || kernel_bytes.starts_with(&[0x50, 0xED, 0x55, 0xBA]) // CUDA fatbin magic (0xBA55ED50 LE)
+        || kernel_bytes.starts_with(&[0x7F, b'E', b'L', b'F']) // ELF cubin / HSACO
+        || kernel_bytes.starts_with(b"__CLANG_OFFLOAD_BUNDLE__") // HIP fatbin / offload bundle
+        || kernel_bytes.starts_with(b"CCOB") // Compressed Clang offload bundle
+}
 
 #[cfg(windows)]
 unsafe extern "system" {
@@ -48,6 +125,255 @@ struct CudaApi {
         c_uint, *mut c_void, *mut *mut c_void, *mut *mut c_void
     ) -> CuResult,
     cu_ctx_synchronize: unsafe extern "C" fn() -> CuResult,
+}
+
+/// ABI-stable AMD HIP runtime API table (avoids `hipGetDeviceProperties` whose
+/// `hipDeviceProp_t` struct layout changes across ROCm 5/6/7 releases, and avoids
+/// deprecated `hipCtxCreate`).
+struct HipApi {
+    #[cfg(unix)]
+    _lib: unix_loader::DynLib,
+    hip_init: unsafe extern "C" fn(c_uint) -> c_int,
+    hip_get_device_count: unsafe extern "C" fn(*mut c_int) -> c_int,
+    hip_device_get: unsafe extern "C" fn(*mut c_int, c_int) -> c_int,
+    hip_device_get_name: unsafe extern "C" fn(*mut c_char, c_int, c_int) -> c_int,
+    hip_set_device: unsafe extern "C" fn(c_int) -> c_int,
+    hip_module_load_data: unsafe extern "C" fn(*mut CuModule, *const c_void) -> c_int,
+    hip_module_unload: unsafe extern "C" fn(CuModule) -> c_int,
+    hip_module_get_function: unsafe extern "C" fn(*mut CuFunction, CuModule, *const c_char) -> c_int,
+    hip_malloc: unsafe extern "C" fn(*mut *mut c_void, usize) -> c_int,
+    hip_free: unsafe extern "C" fn(*mut c_void) -> c_int,
+    hip_memcpy: unsafe extern "C" fn(*mut c_void, *const c_void, usize, c_int) -> c_int,
+    hip_module_launch_kernel: unsafe extern "C" fn(
+        CuFunction, c_uint, c_uint, c_uint, c_uint, c_uint, c_uint,
+        c_uint, *mut c_void, *mut *mut c_void, *mut *mut c_void
+    ) -> c_int,
+    hip_device_synchronize: unsafe extern "C" fn() -> c_int,
+    hip_get_error_string: Option<unsafe extern "C" fn(c_int) -> *const c_char>,
+}
+
+impl HipApi {
+    fn fmt_rc(&self, rc: c_int) -> String {
+        if let Some(f) = self.hip_get_error_string {
+            let p = unsafe { f(rc) };
+            if !p.is_null() {
+                let s = unsafe { CStr::from_ptr(p).to_string_lossy() };
+                return format!("rc={rc} ({s})");
+            }
+        }
+        format!("rc={rc}")
+    }
+}
+
+enum GpuApi {
+    Cuda(CudaApi),
+    Hip(HipApi),
+}
+
+impl GpuApi {
+    #[inline]
+    fn active_backend(&self) -> ActiveGpuBackend {
+        match self {
+            Self::Cuda(_) => ActiveGpuBackend::Cuda,
+            Self::Hip(_) => ActiveGpuBackend::Hip,
+        }
+    }
+
+    #[inline]
+    fn fmt_rc(&self, rc: c_int) -> String {
+        match self {
+            Self::Cuda(_) => format!("rc={rc}"),
+            Self::Hip(hip) => hip.fmt_rc(rc),
+        }
+    }
+
+    #[inline]
+    fn bind_device(&self, ctx: CuContext, device_index: i32) -> Result<(), String> {
+        match self {
+            Self::Cuda(api) => {
+                let rc = unsafe { (api.cu_ctx_set_current)(ctx) };
+                if rc != 0 {
+                    return Err(format!(
+                        "cuCtxSetCurrent(device {device_index}) failed (rc={rc})"
+                    ));
+                }
+                Ok(())
+            }
+            Self::Hip(api) => {
+                let rc = unsafe { (api.hip_set_device)(device_index) };
+                if rc != 0 {
+                    return Err(format!(
+                        "hipSetDevice({device_index}) failed ({})",
+                        api.fmt_rc(rc)
+                    ));
+                }
+                Ok(())
+            }
+        }
+    }
+
+    #[inline]
+    unsafe fn mem_alloc(&self, bytes: usize) -> Result<CuDevicePtr, String> {
+        match self {
+            Self::Cuda(api) => {
+                let mut d_ptr: CuDevicePtr = 0;
+                let rc = unsafe { (api.cu_mem_alloc)(&mut d_ptr, bytes) };
+                if rc != 0 {
+                    Err(format!("cuMemAlloc({bytes}) failed rc={rc}"))
+                } else {
+                    Ok(d_ptr)
+                }
+            }
+            Self::Hip(api) => {
+                let mut raw: *mut c_void = core::ptr::null_mut();
+                let rc = unsafe { (api.hip_malloc)(&mut raw, bytes) };
+                if rc != 0 {
+                    Err(format!("hipMalloc({bytes}) failed {}", api.fmt_rc(rc)))
+                } else {
+                    Ok(raw as usize as CuDevicePtr)
+                }
+            }
+        }
+    }
+
+    #[inline]
+    unsafe fn mem_free(&self, d_ptr: CuDevicePtr) {
+        match self {
+            Self::Cuda(api) => {
+                let _ = unsafe { (api.cu_mem_free)(d_ptr) };
+            }
+            Self::Hip(api) => {
+                let _ = unsafe { (api.hip_free)(d_ptr as usize as *mut c_void) };
+            }
+        }
+    }
+
+    #[inline]
+    unsafe fn memcpy_htod(&self, dst: CuDevicePtr, src: *const c_void, bytes: usize) -> Result<(), String> {
+        match self {
+            Self::Cuda(api) => {
+                let rc = unsafe { (api.cu_memcpy_htod)(dst, src, bytes) };
+                if rc != 0 {
+                    Err(format!("cuMemcpyHtoD failed rc={rc}"))
+                } else {
+                    Ok(())
+                }
+            }
+            Self::Hip(api) => {
+                let rc = unsafe {
+                    (api.hip_memcpy)(
+                        dst as usize as *mut c_void,
+                        src,
+                        bytes,
+                        HIP_MEMCPY_HOST_TO_DEVICE,
+                    )
+                };
+                if rc != 0 {
+                    Err(format!("hipMemcpyHtoD failed {}", api.fmt_rc(rc)))
+                } else {
+                    Ok(())
+                }
+            }
+        }
+    }
+
+    #[inline]
+    unsafe fn memcpy_dtoh(&self, dst: *mut c_void, src: CuDevicePtr, bytes: usize) -> Result<(), String> {
+        match self {
+            Self::Cuda(api) => {
+                let rc = unsafe { (api.cu_memcpy_dtoh)(dst, src, bytes) };
+                if rc != 0 {
+                    Err(format!("cuMemcpyDtoH failed rc={rc}"))
+                } else {
+                    Ok(())
+                }
+            }
+            Self::Hip(api) => {
+                let rc = unsafe {
+                    (api.hip_memcpy)(
+                        dst,
+                        src as usize as *const c_void,
+                        bytes,
+                        HIP_MEMCPY_DEVICE_TO_HOST,
+                    )
+                };
+                if rc != 0 {
+                    Err(format!("hipMemcpyDtoH failed {}", api.fmt_rc(rc)))
+                } else {
+                    Ok(())
+                }
+            }
+        }
+    }
+
+    #[inline]
+    #[allow(clippy::too_many_arguments)]
+    unsafe fn launch_kernel(
+        &self,
+        func: CuFunction,
+        grid_x: c_uint,
+        grid_y: c_uint,
+        grid_z: c_uint,
+        block_x: c_uint,
+        block_y: c_uint,
+        block_z: c_uint,
+        shared_mem_bytes: c_uint,
+        stream: *mut c_void,
+        kernel_params: *mut *mut c_void,
+        extra: *mut *mut c_void,
+    ) -> c_int {
+        match self {
+            Self::Cuda(api) => unsafe {
+                (api.cu_launch_kernel)(
+                    func, grid_x, grid_y, grid_z, block_x, block_y, block_z,
+                    shared_mem_bytes, stream, kernel_params, extra,
+                )
+            },
+            Self::Hip(api) => unsafe {
+                (api.hip_module_launch_kernel)(
+                    func, grid_x, grid_y, grid_z, block_x, block_y, block_z,
+                    shared_mem_bytes, stream, kernel_params, extra,
+                )
+            },
+        }
+    }
+
+    #[inline]
+    unsafe fn synchronize(&self) -> Result<(), String> {
+        match self {
+            Self::Cuda(api) => {
+                let rc = unsafe { (api.cu_ctx_synchronize)() };
+                if rc != 0 {
+                    Err(format!("cuCtxSynchronize failed rc={rc}"))
+                } else {
+                    Ok(())
+                }
+            }
+            Self::Hip(api) => {
+                let rc = unsafe { (api.hip_device_synchronize)() };
+                if rc != 0 {
+                    Err(format!("hipDeviceSynchronize failed {}", api.fmt_rc(rc)))
+                } else {
+                    Ok(())
+                }
+            }
+        }
+    }
+
+    #[inline]
+    unsafe fn unload_and_destroy(&self, ctx: CuContext, module: CuModule, device_index: i32) {
+        match self {
+            Self::Cuda(api) => unsafe {
+                let _ = (api.cu_ctx_set_current)(ctx);
+                let _ = (api.cu_module_unload)(module);
+                let _ = (api.cu_ctx_destroy)(ctx);
+            },
+            Self::Hip(api) => unsafe {
+                let _ = (api.hip_set_device)(device_index);
+                let _ = (api.hip_module_unload)(module);
+            },
+        }
+    }
 }
 
 #[cfg(windows)]
@@ -145,8 +471,119 @@ unsafe fn load_cuda_api() -> Result<CudaApi, String> {
     Err("CUDA Driver API dynamic loading is supported on Windows and Unix".into())
 }
 
+#[cfg(windows)]
+unsafe fn load_hip_api() -> Result<HipApi, String> {
+    let mut candidates: Vec<String> = Vec::new();
+    if let Ok(hip_path) = std::env::var("HIP_PATH") {
+        let base = hip_path.trim_end_matches(['\\', '/']);
+        if !base.is_empty() {
+            candidates.push(format!("{base}\\bin\\amdhip64_6.dll"));
+            candidates.push(format!("{base}\\bin\\amdhip64.dll"));
+        }
+    }
+    candidates.push("amdhip64_6.dll".into());
+    candidates.push("amdhip64.dll".into());
+
+    let mut handle: *mut c_void = core::ptr::null_mut();
+    for cand in &candidates {
+        if let Ok(cname) = CString::new(cand.as_str()) {
+            let h = unsafe { LoadLibraryA(cname.as_ptr()) };
+            if !h.is_null() {
+                handle = h;
+                break;
+            }
+        }
+    }
+    if handle.is_null() {
+        return Err(format!(
+            "AMD HIP runtime not found (tried {})",
+            candidates.join(", ")
+        ));
+    }
+
+    macro_rules! sym {
+        ($name:literal) => {{
+            let cname = CString::new($name).unwrap();
+            let p = unsafe { GetProcAddress(handle, cname.as_ptr()) };
+            if p.is_null() {
+                return Err(format!("missing AMD HIP symbol {}", $name));
+            }
+            unsafe { core::mem::transmute(p) }
+        }};
+    }
+    macro_rules! sym_opt {
+        ($name:literal) => {{
+            let cname = CString::new($name).unwrap();
+            let p = unsafe { GetProcAddress(handle, cname.as_ptr()) };
+            if p.is_null() {
+                None
+            } else {
+                Some(unsafe { core::mem::transmute(p) })
+            }
+        }};
+    }
+
+    Ok(HipApi {
+        hip_init: sym!("hipInit"),
+        hip_get_device_count: sym!("hipGetDeviceCount"),
+        hip_device_get: sym!("hipDeviceGet"),
+        hip_device_get_name: sym!("hipDeviceGetName"),
+        hip_set_device: sym!("hipSetDevice"),
+        hip_module_load_data: sym!("hipModuleLoadData"),
+        hip_module_unload: sym!("hipModuleUnload"),
+        hip_module_get_function: sym!("hipModuleGetFunction"),
+        hip_malloc: sym!("hipMalloc"),
+        hip_free: sym!("hipFree"),
+        hip_memcpy: sym!("hipMemcpy"),
+        hip_module_launch_kernel: sym!("hipModuleLaunchKernel"),
+        hip_device_synchronize: sym!("hipDeviceSynchronize"),
+        hip_get_error_string: sym_opt!("hipGetErrorString"),
+    })
+}
+
+#[cfg(unix)]
+unsafe fn load_hip_api() -> Result<HipApi, String> {
+    let lib = unix_loader::DynLib::open_hip()?;
+    macro_rules! sym {
+        ($name:literal) => {{
+            let p = unsafe { lib.symbol(concat!($name, "\0").as_bytes())? };
+            unsafe { core::mem::transmute(p) }
+        }};
+    }
+    macro_rules! sym_opt {
+        ($name:literal) => {{
+            match unsafe { lib.symbol(concat!($name, "\0").as_bytes()) } {
+                Ok(p) => Some(unsafe { core::mem::transmute(p) }),
+                Err(_) => None,
+            }
+        }};
+    }
+    Ok(HipApi {
+        hip_init: sym!("hipInit"),
+        hip_get_device_count: sym!("hipGetDeviceCount"),
+        hip_device_get: sym!("hipDeviceGet"),
+        hip_device_get_name: sym!("hipDeviceGetName"),
+        hip_set_device: sym!("hipSetDevice"),
+        hip_module_load_data: sym!("hipModuleLoadData"),
+        hip_module_unload: sym!("hipModuleUnload"),
+        hip_module_get_function: sym!("hipModuleGetFunction"),
+        hip_malloc: sym!("hipMalloc"),
+        hip_free: sym!("hipFree"),
+        hip_memcpy: sym!("hipMemcpy"),
+        hip_module_launch_kernel: sym!("hipModuleLaunchKernel"),
+        hip_device_synchronize: sym!("hipDeviceSynchronize"),
+        hip_get_error_string: sym_opt!("hipGetErrorString"),
+        _lib: lib,
+    })
+}
+
+#[cfg(not(any(windows, unix)))]
+unsafe fn load_hip_api() -> Result<HipApi, String> {
+    Err("AMD HIP dynamic loading is supported on Windows and Unix".into())
+}
+
 pub struct GpuCompilerContext {
-    api: CudaApi,
+    api: GpuApi,
     ctx: CuContext,
     module: CuModule,
     k_dfa_block_scan: CuFunction,
@@ -166,13 +603,14 @@ pub struct GpuCompilerContext {
     k_compact_code_copy: Option<CuFunction>,
     k_mir_x86: CuFunction,
     k_mir_x86_small: CuFunction,
+    pub backend: ActiveGpuBackend,
     pub device_index: i32,
     pub device_name: String,
 }
 
-// SAFETY: A CUDA context is not permanently bound to its creating host thread.
-// Moving `GpuCompilerContext` across threads is safe because every CUDA method
-// and `Drop` explicitly calls `bind_current()` (`cuCtxSetCurrent(self.ctx)`).
+// SAFETY: Moving `GpuCompilerContext` across threads is safe because every GPU method
+// and `Drop` explicitly calls `bind_current()` (`cuCtxSetCurrent(self.ctx)` on CUDA,
+// `hipSetDevice(self.device_index)` on AMD HIP).
 // `GpuCompilerContext` intentionally remains `!Sync`: never share a single
 // `&GpuCompilerContext` concurrently across multiple threads.
 unsafe impl Send for GpuCompilerContext {}
@@ -180,6 +618,10 @@ unsafe impl Send for GpuCompilerContext {}
 impl GpuCompilerContext {
     /// Query the number of visible CUDA devices via `cuInit(0)` and `cuDeviceGetCount`.
     pub fn device_count() -> Result<i32, String> {
+        Self::device_count_cuda()
+    }
+
+    fn device_count_cuda() -> Result<i32, String> {
         unsafe {
             let api = load_cuda_api()?;
             let rc = (api.cu_init)(0);
@@ -195,6 +637,48 @@ impl GpuCompilerContext {
         }
     }
 
+    fn device_count_hip() -> Result<i32, String> {
+        unsafe {
+            let api = load_hip_api()?;
+            let rc = (api.hip_init)(0);
+            if rc != 0 {
+                return Err(format!("hipInit failed ({})", api.fmt_rc(rc)));
+            }
+            let mut count = 0;
+            let rc = (api.hip_get_device_count)(&mut count);
+            if rc != 0 {
+                return Err(format!("hipGetDeviceCount failed ({})", api.fmt_rc(rc)));
+            }
+            Ok(count)
+        }
+    }
+
+    /// Query the active GPU backend and visible device count for `backend`
+    /// (`Auto` checks CUDA first, then AMD HIP).
+    pub fn device_count_for(backend: GpuBackend) -> Result<(ActiveGpuBackend, i32), String> {
+        match backend {
+            GpuBackend::Cuda => Ok((ActiveGpuBackend::Cuda, Self::device_count_cuda()?)),
+            GpuBackend::Hip => Ok((ActiveGpuBackend::Hip, Self::device_count_hip()?)),
+            GpuBackend::Auto => match Self::device_count_cuda() {
+                Ok(n) if n > 0 => Ok((ActiveGpuBackend::Cuda, n)),
+                cuda_res => match Self::device_count_hip() {
+                    Ok(n) if n > 0 => Ok((ActiveGpuBackend::Hip, n)),
+                    hip_res => Err(format!(
+                        "no CUDA or AMD HIP GPU available (cuda: {}; hip: {})",
+                        match cuda_res {
+                            Ok(n) => format!("{n} devices"),
+                            Err(e) => e,
+                        },
+                        match hip_res {
+                            Ok(n) => format!("{n} devices"),
+                            Err(e) => e,
+                        }
+                    )),
+                },
+            },
+        }
+    }
+
     /// Initialize CUDA device 0 and load a `.fatbin` (precompiled SASS + PTX fallback)
     /// or `.ptx` kernel module.
     pub fn try_new(kernel_path: &Path) -> Result<Self, String> {
@@ -204,20 +688,40 @@ impl GpuCompilerContext {
     /// Initialize a specific CUDA device index and load a `.fatbin` (precompiled SASS +
     /// PTX fallback) or `.ptx` kernel module.
     pub fn try_new_on_device(kernel_path: &Path, device_index: i32) -> Result<Self, String> {
+        Self::try_new_on_device_with_backend(kernel_path, device_index, GpuBackend::Cuda)
+    }
+
+    /// Initialize a specific device index using either NVIDIA CUDA, AMD HIP, or `Auto`.
+    pub fn try_new_on_device_with_backend(
+        kernel_path: &Path,
+        device_index: i32,
+        backend: GpuBackend,
+    ) -> Result<Self, String> {
         let mut kernel_bytes = std::fs::read(kernel_path)
             .map_err(|e| format!("failed to read kernel module {}: {e}", kernel_path.display()))?;
-        let is_binary_module = kernel_path
-            .extension()
-            .and_then(|e| e.to_str())
-            .map(|e| e.eq_ignore_ascii_case("fatbin") || e.eq_ignore_ascii_case("cubin"))
-            .unwrap_or(false)
-            || kernel_bytes.starts_with(&[0x50, 0xED, 0x55, 0xBA]) // CUDA fatbin magic (0xBA55ED50 LE)
-            || kernel_bytes.starts_with(&[0x7F, b'E', b'L', b'F']); // ELF cubin
-        if !is_binary_module {
+        if !is_binary_kernel_module(kernel_path, &kernel_bytes) {
             // Text PTX must be NUL-terminated for cuModuleLoadData.
             kernel_bytes.push(0);
         }
 
+        let target = match backend {
+            GpuBackend::Cuda => ActiveGpuBackend::Cuda,
+            GpuBackend::Hip => ActiveGpuBackend::Hip,
+            GpuBackend::Auto => match Self::device_count_cuda() {
+                Ok(n) if n > 0 => ActiveGpuBackend::Cuda,
+                _ => ActiveGpuBackend::Hip,
+            },
+        };
+
+        unsafe {
+            match target {
+                ActiveGpuBackend::Cuda => Self::init_cuda_context(&kernel_bytes, device_index),
+                ActiveGpuBackend::Hip => Self::init_hip_context(&kernel_bytes, device_index),
+            }
+        }
+    }
+
+    unsafe fn init_cuda_context(kernel_bytes: &[u8], device_index: i32) -> Result<Self, String> {
         unsafe {
             let api = load_cuda_api()?;
             let rc = (api.cu_init)(0);
@@ -249,48 +753,188 @@ impl GpuCompilerContext {
                 return Err(format!("cuModuleLoadData failed (rc={rc})"));
             }
 
-            let get_fn = |name: &str| -> Result<CuFunction, String> {
-                let c = CString::new(name).unwrap();
-                let mut f = core::ptr::null_mut();
-                let r = (api.cu_module_get_function)(&mut f, module, c.as_ptr());
-                if r != 0 { Err(format!("cuModuleGetFunction({name}) failed (rc={r})")) } else { Ok(f) }
+            Self::finish_init(GpuApi::Cuda(api), ctx, module, device_index, device_name)
+        }
+    }
+
+    unsafe fn init_hip_context(kernel_bytes: &[u8], device_index: i32) -> Result<Self, String> {
+        unsafe {
+            let api = load_hip_api()?;
+            let rc = (api.hip_init)(0);
+            if rc != 0 {
+                return Err(format!("hipInit failed ({})", api.fmt_rc(rc)));
+            }
+            let mut count = 0;
+            let rc = (api.hip_get_device_count)(&mut count);
+            if rc != 0 || count <= 0 {
+                return Err(format!(
+                    "no AMD HIP GPU available ({}, count={count})",
+                    api.fmt_rc(rc)
+                ));
+            }
+            if device_index < 0 || device_index >= count {
+                return Err(format!(
+                    "AMD HIP device index {device_index} out of range (available: 0..{count})"
+                ));
+            }
+            let mut dev = 0;
+            let rc = (api.hip_device_get)(&mut dev, device_index);
+            if rc != 0 {
+                return Err(format!(
+                    "hipDeviceGet({device_index}) failed ({})",
+                    api.fmt_rc(rc)
+                ));
+            }
+            let mut name_buf = [0u8; 128];
+            let _ = (api.hip_device_get_name)(name_buf.as_mut_ptr() as *mut c_char, 128, dev);
+            let nul = name_buf.iter().position(|&b| b == 0).unwrap_or(128);
+            let raw_name = String::from_utf8_lossy(&name_buf[..nul]).trim().to_string();
+            let device_name = if raw_name.is_empty() {
+                format!("AMD HIP GPU {device_index}")
+            } else {
+                raw_name
             };
 
+            let rc = (api.hip_set_device)(device_index);
+            if rc != 0 {
+                return Err(format!(
+                    "hipSetDevice({device_index}) failed ({})",
+                    api.fmt_rc(rc)
+                ));
+            }
+
+            let mut module = core::ptr::null_mut();
+            let rc = (api.hip_module_load_data)(&mut module, kernel_bytes.as_ptr() as *const c_void);
+            if rc != 0 {
+                return Err(format!(
+                    "hipModuleLoadData failed ({})",
+                    api.fmt_rc(rc)
+                ));
+            }
+
+            Self::finish_init(
+                GpuApi::Hip(api),
+                core::ptr::null_mut(),
+                module,
+                device_index,
+                device_name,
+            )
+        }
+    }
+
+    fn module_get_function(api: &GpuApi, module: CuModule, name: &str) -> Result<CuFunction, String> {
+        let c = CString::new(name).unwrap();
+        let mut f = core::ptr::null_mut();
+        match api {
+            GpuApi::Cuda(capi) => {
+                let r = unsafe { (capi.cu_module_get_function)(&mut f, module, c.as_ptr()) };
+                if r != 0 {
+                    Err(format!("cuModuleGetFunction({name}) failed (rc={r})"))
+                } else {
+                    Ok(f)
+                }
+            }
+            GpuApi::Hip(hapi) => {
+                let r = unsafe { (hapi.hip_module_get_function)(&mut f, module, c.as_ptr()) };
+                if r != 0 {
+                    Err(format!("hipModuleGetFunction({name}) failed ({})", hapi.fmt_rc(r)))
+                } else {
+                    Ok(f)
+                }
+            }
+        }
+    }
+
+    fn finish_init(
+        api: GpuApi,
+        ctx: CuContext,
+        module: CuModule,
+        device_index: i32,
+        device_name: String,
+    ) -> Result<Self, String> {
+        let get_fn = |name: &str| Self::module_get_function(&api, module, name);
+        let loaded = (|| -> Result<_, String> {
             let k_mir_x86 = get_fn("k_mir_to_x86_64")?;
             let k_mir_x86_small = get_fn("k_mir_to_x86_64_small").unwrap_or(k_mir_x86);
-
-            Ok(Self {
-                k_dfa_block_scan: get_fn("k_dfa_block_scan")?,
-                k_dfa_scan_blocks: get_fn("k_dfa_scan_blocks")?,
-                k_dfa_apply_prefix: get_fn("k_dfa_apply_prefix")?,
-                k_token_stats: get_fn("k_token_stats_gpu")?,
-                k_brace_block_scan: get_fn("k_brace_block_scan").ok(),
-                k_brace_scan_blocks: get_fn("k_brace_scan_blocks").ok(),
-                k_fn_span_count_blocks: get_fn("k_fn_span_count_blocks").ok(),
-                k_u32_scan_blocks: get_fn("k_u32_scan_blocks").ok(),
-                k_find_fn_spans_ordered: get_fn("k_find_fn_spans_ordered").ok(),
-                k_find_fn_spans: get_fn("k_find_fn_spans").ok(),
-                k_parse_fns_gpu: get_fn("k_parse_fns_gpu").ok(),
-                k_optimize_mir_gpu: get_fn("k_optimize_mir_gpu").ok(),
-                k_compact_code_block_sums: get_fn("k_compact_code_block_sums").ok(),
-                k_compact_code_scan_blocks: get_fn("k_compact_code_scan_blocks").ok(),
-                k_compact_code_copy: get_fn("k_compact_code_copy").ok(),
+            Ok((
+                get_fn("k_dfa_block_scan")?,
+                get_fn("k_dfa_scan_blocks")?,
+                get_fn("k_dfa_apply_prefix")?,
+                get_fn("k_token_stats_gpu")?,
+                get_fn("k_brace_block_scan").ok(),
+                get_fn("k_brace_scan_blocks").ok(),
+                get_fn("k_fn_span_count_blocks").ok(),
+                get_fn("k_u32_scan_blocks").ok(),
+                get_fn("k_find_fn_spans_ordered").ok(),
+                get_fn("k_find_fn_spans").ok(),
+                get_fn("k_parse_fns_gpu").ok(),
+                get_fn("k_optimize_mir_gpu").ok(),
+                get_fn("k_compact_code_block_sums").ok(),
+                get_fn("k_compact_code_scan_blocks").ok(),
+                get_fn("k_compact_code_copy").ok(),
                 k_mir_x86,
                 k_mir_x86_small,
-                api, ctx, module, device_index, device_name,
-            })
+            ))
+        })();
+
+        match loaded {
+            Ok((
+                k_dfa_block_scan,
+                k_dfa_scan_blocks,
+                k_dfa_apply_prefix,
+                k_token_stats,
+                k_brace_block_scan,
+                k_brace_scan_blocks,
+                k_fn_span_count_blocks,
+                k_u32_scan_blocks,
+                k_find_fn_spans_ordered,
+                k_find_fn_spans,
+                k_parse_fns_gpu,
+                k_optimize_mir_gpu,
+                k_compact_code_block_sums,
+                k_compact_code_scan_blocks,
+                k_compact_code_copy,
+                k_mir_x86,
+                k_mir_x86_small,
+            )) => {
+                let backend = api.active_backend();
+                Ok(Self {
+                    k_dfa_block_scan,
+                    k_dfa_scan_blocks,
+                    k_dfa_apply_prefix,
+                    k_token_stats,
+                    k_brace_block_scan,
+                    k_brace_scan_blocks,
+                    k_fn_span_count_blocks,
+                    k_u32_scan_blocks,
+                    k_find_fn_spans_ordered,
+                    k_find_fn_spans,
+                    k_parse_fns_gpu,
+                    k_optimize_mir_gpu,
+                    k_compact_code_block_sums,
+                    k_compact_code_scan_blocks,
+                    k_compact_code_copy,
+                    k_mir_x86,
+                    k_mir_x86_small,
+                    backend,
+                    api,
+                    ctx,
+                    module,
+                    device_index,
+                    device_name,
+                })
+            }
+            Err(err) => {
+                unsafe {
+                    api.unload_and_destroy(ctx, module, device_index);
+                }
+                Err(err)
+            }
         }
     }
 
     fn bind_current(&self) -> Result<(), String> {
-        let rc = unsafe { (self.api.cu_ctx_set_current)(self.ctx) };
-        if rc != 0 {
-            return Err(format!(
-                "cuCtxSetCurrent(device {}) failed (rc={rc})",
-                self.device_index
-            ));
-        }
-        Ok(())
+        self.api.bind_device(self.ctx, self.device_index)
     }
 
     /// Run the 3-pass block-level shared-memory 9-state DFA monoid lexer on CUDA cores.
@@ -308,17 +952,14 @@ impl GpuCompilerContext {
         let total_bytes = off_totals + totals_bytes;
 
         unsafe {
-            let mut d_buf: CuDevicePtr = 0;
-            let rc = (self.api.cu_mem_alloc)(&mut d_buf, total_bytes);
-            if rc != 0 { return Err(format!("cuMemAlloc({total_bytes}) failed rc={rc}")); }
+            let d_buf: CuDevicePtr = self.api.mem_alloc(total_bytes)?;
 
             let mut d_src = d_buf;
             let mut d_st = d_buf + off_st as u64;
             let mut d_totals = d_buf + off_totals as u64;
 
             let res = (|| -> Result<Vec<u8>, String> {
-                let rc = (self.api.cu_memcpy_htod)(d_src, src.as_ptr() as *const c_void, n);
-                if rc != 0 { return Err(format!("cuMemcpyHtoD(src) failed rc={rc}")); }
+                self.api.memcpy_htod(d_src, src.as_ptr() as *const c_void, n).map_err(|e| format!("cuMemcpyHtoD(src): {e}"))?;
 
                 // Pass 1: Block-level shared-memory reduction (1024 bytes/block, 256 threads)
                 let mut n_arg = n_u32;
@@ -327,11 +968,11 @@ impl GpuCompilerContext {
                     &mut d_totals as *mut _ as *mut c_void,
                     &mut n_arg as *mut _ as *mut c_void,
                 ];
-                let rc = (self.api.cu_launch_kernel)(
+                let rc = self.api.launch_kernel(
                     self.k_dfa_block_scan, num_blocks, 1, 1, 256, 1, 1,
                     0, core::ptr::null_mut(), p_pass1.as_mut_ptr(), core::ptr::null_mut(),
                 );
-                if rc != 0 { return Err(format!("k_dfa_block_scan failed rc={rc}")); }
+                if rc != 0 { return Err(format!("k_dfa_block_scan failed {}", self.api.fmt_rc(rc))); }
 
                 // Pass 2: Single-block inclusive scan over block_totals
                 if num_blocks > 1 {
@@ -340,11 +981,11 @@ impl GpuCompilerContext {
                         &mut d_totals as *mut _ as *mut c_void,
                         &mut nb_arg as *mut _ as *mut c_void,
                     ];
-                    let rc = (self.api.cu_launch_kernel)(
+                    let rc = self.api.launch_kernel(
                         self.k_dfa_scan_blocks, 1, 1, 1, 256, 1, 1,
                         0, core::ptr::null_mut(), p_pass2.as_mut_ptr(), core::ptr::null_mut(),
                     );
-                    if rc != 0 { return Err(format!("k_dfa_scan_blocks failed rc={rc}")); }
+                    if rc != 0 { return Err(format!("k_dfa_scan_blocks failed {}", self.api.fmt_rc(rc))); }
                 }
 
                 // Pass 3: Apply block prefix and emit final uint8_t states
@@ -355,22 +996,20 @@ impl GpuCompilerContext {
                     &mut d_st as *mut _ as *mut c_void,
                     &mut n_arg3 as *mut _ as *mut c_void,
                 ];
-                let rc = (self.api.cu_launch_kernel)(
+                let rc = self.api.launch_kernel(
                     self.k_dfa_apply_prefix, num_blocks, 1, 1, 256, 1, 1,
                     0, core::ptr::null_mut(), p_pass3.as_mut_ptr(), core::ptr::null_mut(),
                 );
-                if rc != 0 { return Err(format!("k_dfa_apply_prefix failed rc={rc}")); }
+                if rc != 0 { return Err(format!("k_dfa_apply_prefix failed {}", self.api.fmt_rc(rc))); }
 
-                let rc = (self.api.cu_ctx_synchronize)();
-                if rc != 0 { return Err(format!("cuCtxSynchronize failed rc={rc}")); }
+                self.api.synchronize().map_err(|e| format!("cuCtxSynchronize: {e}"))?;
 
                 let mut out = vec![0u8; n];
-                let rc = (self.api.cu_memcpy_dtoh)(out.as_mut_ptr() as *mut c_void, d_st, n);
-                if rc != 0 { return Err(format!("cuMemcpyDtoH(states) failed rc={rc}")); }
+                self.api.memcpy_dtoh(out.as_mut_ptr() as *mut c_void, d_st, n).map_err(|e| format!("cuMemcpyDtoH(states): {e}"))?;
                 Ok(out)
             })();
 
-            let _ = (self.api.cu_mem_free)(d_buf);
+            self.api.mem_free(d_buf);
             res
         }
     }
@@ -399,9 +1038,7 @@ impl GpuCompilerContext {
         let total_bytes = off_stats + stats_bytes;
 
         unsafe {
-            let mut d_buf: CuDevicePtr = 0;
-            let rc = (self.api.cu_mem_alloc)(&mut d_buf, total_bytes);
-            if rc != 0 { return Err(format!("cuMemAlloc({total_bytes}) failed rc={rc}")); }
+            let d_buf: CuDevicePtr = self.api.mem_alloc(total_bytes)?;
 
             let mut d_src = d_buf;
             let mut d_st = d_buf + off_st as u64;
@@ -409,16 +1046,10 @@ impl GpuCompilerContext {
             let mut d_stats = d_buf + off_stats as u64;
 
             let res = (|| -> Result<(Vec<u8>, [u64; 4]), String> {
-                let rc = (self.api.cu_memcpy_htod)(d_src, src.as_ptr() as *const c_void, n);
-                if rc != 0 { return Err(format!("cuMemcpyHtoD(src) failed rc={rc}")); }
+                self.api.memcpy_htod(d_src, src.as_ptr() as *const c_void, n).map_err(|e| format!("cuMemcpyHtoD(src): {e}"))?;
 
                 let zero_stats = [0u64; 4];
-                let rc = (self.api.cu_memcpy_htod)(
-                    d_stats,
-                    zero_stats.as_ptr() as *const c_void,
-                    stats_bytes,
-                );
-                if rc != 0 { return Err(format!("cuMemcpyHtoD(stats_zero) failed rc={rc}")); }
+                self.api.memcpy_htod(d_stats, zero_stats.as_ptr() as *const c_void, stats_bytes).map_err(|e| format!("cuMemcpyHtoD(stats_zero): {e}"))?;
 
                 // Pass 1: Block-level shared-memory reduction (1024 bytes/block, 256 threads)
                 let mut n_arg = n_u32;
@@ -427,11 +1058,11 @@ impl GpuCompilerContext {
                     &mut d_totals as *mut _ as *mut c_void,
                     &mut n_arg as *mut _ as *mut c_void,
                 ];
-                let rc = (self.api.cu_launch_kernel)(
+                let rc = self.api.launch_kernel(
                     self.k_dfa_block_scan, num_blocks, 1, 1, 256, 1, 1,
                     0, core::ptr::null_mut(), p_pass1.as_mut_ptr(), core::ptr::null_mut(),
                 );
-                if rc != 0 { return Err(format!("k_dfa_block_scan failed rc={rc}")); }
+                if rc != 0 { return Err(format!("k_dfa_block_scan failed {}", self.api.fmt_rc(rc))); }
 
                 // Pass 2: Single-block inclusive scan over block_totals
                 if num_blocks > 1 {
@@ -440,11 +1071,11 @@ impl GpuCompilerContext {
                         &mut d_totals as *mut _ as *mut c_void,
                         &mut nb_arg as *mut _ as *mut c_void,
                     ];
-                    let rc = (self.api.cu_launch_kernel)(
+                    let rc = self.api.launch_kernel(
                         self.k_dfa_scan_blocks, 1, 1, 1, 256, 1, 1,
                         0, core::ptr::null_mut(), p_pass2.as_mut_ptr(), core::ptr::null_mut(),
                     );
-                    if rc != 0 { return Err(format!("k_dfa_scan_blocks failed rc={rc}")); }
+                    if rc != 0 { return Err(format!("k_dfa_scan_blocks failed {}", self.api.fmt_rc(rc))); }
                 }
 
                 // Pass 3: Apply block prefix and emit final uint8_t states
@@ -455,11 +1086,11 @@ impl GpuCompilerContext {
                     &mut d_st as *mut _ as *mut c_void,
                     &mut n_arg3 as *mut _ as *mut c_void,
                 ];
-                let rc = (self.api.cu_launch_kernel)(
+                let rc = self.api.launch_kernel(
                     self.k_dfa_apply_prefix, num_blocks, 1, 1, 256, 1, 1,
                     0, core::ptr::null_mut(), p_pass3.as_mut_ptr(), core::ptr::null_mut(),
                 );
-                if rc != 0 { return Err(format!("k_dfa_apply_prefix failed rc={rc}")); }
+                if rc != 0 { return Err(format!("k_dfa_apply_prefix failed {}", self.api.fmt_rc(rc))); }
 
                 // Pass 4: Parallel GPU token & keyword scanner directly on (d_src, d_st) in VRAM
                 let mut n_arg4 = n_u32;
@@ -469,27 +1100,20 @@ impl GpuCompilerContext {
                     &mut n_arg4 as *mut _ as *mut c_void,
                     &mut d_stats as *mut _ as *mut c_void,
                 ];
-                let rc = (self.api.cu_launch_kernel)(
+                let rc = self.api.launch_kernel(
                     self.k_token_stats, num_blocks, 1, 1, 256, 1, 1,
                     0, core::ptr::null_mut(), p_pass4.as_mut_ptr(), core::ptr::null_mut(),
                 );
-                if rc != 0 { return Err(format!("k_token_stats_gpu failed rc={rc}")); }
+                if rc != 0 { return Err(format!("k_token_stats_gpu failed {}", self.api.fmt_rc(rc))); }
 
-                let rc = (self.api.cu_ctx_synchronize)();
-                if rc != 0 { return Err(format!("cuCtxSynchronize failed rc={rc}")); }
+                self.api.synchronize().map_err(|e| format!("cuCtxSynchronize: {e}"))?;
 
                 let mut stats = [0u64; 4];
-                let rc = (self.api.cu_memcpy_dtoh)(
-                    stats.as_mut_ptr() as *mut c_void,
-                    d_stats,
-                    stats_bytes,
-                );
-                if rc != 0 { return Err(format!("cuMemcpyDtoH(stats) failed rc={rc}")); }
+                self.api.memcpy_dtoh(stats.as_mut_ptr() as *mut c_void, d_stats, stats_bytes).map_err(|e| format!("cuMemcpyDtoH(stats): {e}"))?;
 
                 let states = if copy_states_dtoh {
                     let mut out = vec![0u8; n];
-                    let rc = (self.api.cu_memcpy_dtoh)(out.as_mut_ptr() as *mut c_void, d_st, n);
-                    if rc != 0 { return Err(format!("cuMemcpyDtoH(states) failed rc={rc}")); }
+                    self.api.memcpy_dtoh(out.as_mut_ptr() as *mut c_void, d_st, n).map_err(|e| format!("cuMemcpyDtoH(states): {e}"))?;
                     out
                 } else {
                     Vec::new()
@@ -498,7 +1122,7 @@ impl GpuCompilerContext {
                 Ok((states, stats))
             })();
 
-            let _ = (self.api.cu_mem_free)(d_buf);
+            self.api.mem_free(d_buf);
             res
         }
     }
@@ -578,11 +1202,7 @@ impl GpuCompilerContext {
         let total_bytes = off_ends + spans_bytes;
 
         unsafe {
-            let mut d_buf: CuDevicePtr = 0;
-            let rc = (self.api.cu_mem_alloc)(&mut d_buf, total_bytes);
-            if rc != 0 {
-                return Err(format!("cuMemAlloc({total_bytes}) failed rc={rc}"));
-            }
+            let d_buf: CuDevicePtr = self.api.mem_alloc(total_bytes)?;
 
             let mut d_src = d_buf;
             let mut d_st = d_buf + off_st as u64;
@@ -595,20 +1215,10 @@ impl GpuCompilerContext {
             let mut d_ends = d_buf + off_ends as u64;
 
             let res = (|| -> Result<Vec<(u32, u32)>, String> {
-                let rc = (self.api.cu_memcpy_htod)(d_src, src.as_ptr() as *const c_void, n);
-                if rc != 0 {
-                    return Err(format!("cuMemcpyHtoD(src) failed rc={rc}"));
-                }
+                self.api.memcpy_htod(d_src, src.as_ptr() as *const c_void, n).map_err(|e| format!("cuMemcpyHtoD(src): {e}"))?;
                 if ordered_kernels.is_none() {
                     let zero_counts = [0u32; 2];
-                    let rc = (self.api.cu_memcpy_htod)(
-                        d_counts,
-                        zero_counts.as_ptr() as *const c_void,
-                        counts_bytes,
-                    );
-                    if rc != 0 {
-                        return Err(format!("cuMemcpyHtoD(counts_zero) failed rc={rc}"));
-                    }
+                    self.api.memcpy_htod(d_counts, zero_counts.as_ptr() as *const c_void, counts_bytes).map_err(|e| format!("cuMemcpyHtoD(counts_zero): {e}"))?;
                 }
 
                 // Pass 1: DFA block scan
@@ -618,12 +1228,12 @@ impl GpuCompilerContext {
                     &mut d_totals as *mut _ as *mut c_void,
                     &mut n_arg1 as *mut _ as *mut c_void,
                 ];
-                let rc = (self.api.cu_launch_kernel)(
+                let rc = self.api.launch_kernel(
                     self.k_dfa_block_scan, num_blocks, 1, 1, 256, 1, 1,
                     0, core::ptr::null_mut(), p_pass1.as_mut_ptr(), core::ptr::null_mut(),
                 );
                 if rc != 0 {
-                    return Err(format!("k_dfa_block_scan failed rc={rc}"));
+                    return Err(format!("k_dfa_block_scan failed {}", self.api.fmt_rc(rc)));
                 }
 
                 // Pass 2: DFA block prefix scan
@@ -633,12 +1243,12 @@ impl GpuCompilerContext {
                         &mut d_totals as *mut _ as *mut c_void,
                         &mut nb_arg as *mut _ as *mut c_void,
                     ];
-                    let rc = (self.api.cu_launch_kernel)(
+                    let rc = self.api.launch_kernel(
                         self.k_dfa_scan_blocks, 1, 1, 1, 256, 1, 1,
                         0, core::ptr::null_mut(), p_pass2.as_mut_ptr(), core::ptr::null_mut(),
                     );
                     if rc != 0 {
-                        return Err(format!("k_dfa_scan_blocks failed rc={rc}"));
+                        return Err(format!("k_dfa_scan_blocks failed {}", self.api.fmt_rc(rc)));
                     }
                 }
 
@@ -650,12 +1260,12 @@ impl GpuCompilerContext {
                     &mut d_st as *mut _ as *mut c_void,
                     &mut n_arg3 as *mut _ as *mut c_void,
                 ];
-                let rc = (self.api.cu_launch_kernel)(
+                let rc = self.api.launch_kernel(
                     self.k_dfa_apply_prefix, num_blocks, 1, 1, 256, 1, 1,
                     0, core::ptr::null_mut(), p_pass3.as_mut_ptr(), core::ptr::null_mut(),
                 );
                 if rc != 0 {
-                    return Err(format!("k_dfa_apply_prefix failed rc={rc}"));
+                    return Err(format!("k_dfa_apply_prefix failed {}", self.api.fmt_rc(rc)));
                 }
 
                 // Pass 4: Brace block net delta scan
@@ -666,12 +1276,12 @@ impl GpuCompilerContext {
                     &mut d_bdeltas as *mut _ as *mut c_void,
                     &mut n_arg4 as *mut _ as *mut c_void,
                 ];
-                let rc = (self.api.cu_launch_kernel)(
+                let rc = self.api.launch_kernel(
                     k_brace_block_scan, num_blocks, 1, 1, 256, 1, 1,
                     0, core::ptr::null_mut(), p_pass4.as_mut_ptr(), core::ptr::null_mut(),
                 );
                 if rc != 0 {
-                    return Err(format!("k_brace_block_scan failed rc={rc}"));
+                    return Err(format!("k_brace_block_scan failed {}", self.api.fmt_rc(rc)));
                 }
 
                 // Pass 5: Brace block prefix sum
@@ -681,12 +1291,12 @@ impl GpuCompilerContext {
                         &mut d_bdeltas as *mut _ as *mut c_void,
                         &mut nb_arg5 as *mut _ as *mut c_void,
                     ];
-                    let rc = (self.api.cu_launch_kernel)(
+                    let rc = self.api.launch_kernel(
                         k_brace_scan_blocks, 1, 1, 1, 256, 1, 1,
                         0, core::ptr::null_mut(), p_pass5.as_mut_ptr(), core::ptr::null_mut(),
                     );
                     if rc != 0 {
-                        return Err(format!("k_brace_scan_blocks failed rc={rc}"));
+                        return Err(format!("k_brace_scan_blocks failed {}", self.api.fmt_rc(rc)));
                     }
                 }
 
@@ -701,12 +1311,12 @@ impl GpuCompilerContext {
                         &mut d_blk_starts as *mut _ as *mut c_void,
                         &mut d_blk_ends as *mut _ as *mut c_void,
                     ];
-                    let rc = (self.api.cu_launch_kernel)(
+                    let rc = self.api.launch_kernel(
                         k_count_blocks, num_blocks, 1, 1, 256, 1, 1,
                         0, core::ptr::null_mut(), p_pass6a.as_mut_ptr(), core::ptr::null_mut(),
                     );
                     if rc != 0 {
-                        return Err(format!("k_fn_span_count_blocks failed rc={rc}"));
+                        return Err(format!("k_fn_span_count_blocks failed {}", self.api.fmt_rc(rc)));
                     }
 
                     let mut nb_arg6b = num_blocks;
@@ -716,12 +1326,12 @@ impl GpuCompilerContext {
                         &mut nb_arg6b as *mut _ as *mut c_void,
                         &mut d_counts as *mut _ as *mut c_void,
                     ];
-                    let rc = (self.api.cu_launch_kernel)(
+                    let rc = self.api.launch_kernel(
                         k_u32_scan, 1, 1, 1, 256, 1, 1,
                         0, core::ptr::null_mut(), p_pass6b.as_mut_ptr(), core::ptr::null_mut(),
                     );
                     if rc != 0 {
-                        return Err(format!("k_u32_scan_blocks failed rc={rc}"));
+                        return Err(format!("k_u32_scan_blocks failed {}", self.api.fmt_rc(rc)));
                     }
 
                     let mut n_arg6c = n_u32;
@@ -737,12 +1347,12 @@ impl GpuCompilerContext {
                         &mut d_ends as *mut _ as *mut c_void,
                         &mut max_fns_arg as *mut _ as *mut c_void,
                     ];
-                    let rc = (self.api.cu_launch_kernel)(
+                    let rc = self.api.launch_kernel(
                         k_find_ordered, num_blocks, 1, 1, 256, 1, 1,
                         0, core::ptr::null_mut(), p_pass6c.as_mut_ptr(), core::ptr::null_mut(),
                     );
                     if rc != 0 {
-                        return Err(format!("k_find_fn_spans_ordered failed rc={rc}"));
+                        return Err(format!("k_find_fn_spans_ordered failed {}", self.api.fmt_rc(rc)));
                     }
                 } else {
                     let mut n_arg6 = n_u32;
@@ -757,29 +1367,19 @@ impl GpuCompilerContext {
                         &mut d_counts as *mut _ as *mut c_void,
                         &mut max_fns_arg as *mut _ as *mut c_void,
                     ];
-                    let rc = (self.api.cu_launch_kernel)(
+                    let rc = self.api.launch_kernel(
                         k_find_fn_spans_legacy.unwrap(), num_blocks, 1, 1, 256, 1, 1,
                         0, core::ptr::null_mut(), p_pass6.as_mut_ptr(), core::ptr::null_mut(),
                     );
                     if rc != 0 {
-                        return Err(format!("k_find_fn_spans failed rc={rc}"));
+                        return Err(format!("k_find_fn_spans failed {}", self.api.fmt_rc(rc)));
                     }
                 }
 
-                let rc = (self.api.cu_ctx_synchronize)();
-                if rc != 0 {
-                    return Err(format!("cuCtxSynchronize failed rc={rc}"));
-                }
+                self.api.synchronize().map_err(|e| format!("cuCtxSynchronize: {e}"))?;
 
                 let mut counts = [0u32; 2];
-                let rc = (self.api.cu_memcpy_dtoh)(
-                    counts.as_mut_ptr() as *mut c_void,
-                    d_counts,
-                    counts_bytes,
-                );
-                if rc != 0 {
-                    return Err(format!("cuMemcpyDtoH(counts) failed rc={rc}"));
-                }
+                self.api.memcpy_dtoh(counts.as_mut_ptr() as *mut c_void, d_counts, counts_bytes).map_err(|e| format!("cuMemcpyDtoH(counts): {e}"))?;
                 let start_count = counts[0];
                 let end_count = counts[1];
                 if start_count > max_fns || end_count > max_fns {
@@ -793,23 +1393,21 @@ impl GpuCompilerContext {
 
                 let mut starts = vec![0u32; start_count as usize];
                 let mut ends = vec![0u32; end_count as usize];
-                let rc = (self.api.cu_memcpy_dtoh)(
-                    starts.as_mut_ptr() as *mut c_void,
-                    d_starts,
-                    (start_count as usize) * core::mem::size_of::<u32>(),
-                );
-                if rc != 0 {
-                    return Err(format!("cuMemcpyDtoH(fn_starts) failed rc={rc}"));
-                }
+                self.api
+                    .memcpy_dtoh(
+                        starts.as_mut_ptr() as *mut c_void,
+                        d_starts,
+                        (start_count as usize) * core::mem::size_of::<u32>(),
+                    )
+                    .map_err(|e| format!("memcpyDtoH(fn_starts): {e}"))?;
                 if end_count > 0 {
-                    let rc = (self.api.cu_memcpy_dtoh)(
-                        ends.as_mut_ptr() as *mut c_void,
-                        d_ends,
-                        (end_count as usize) * core::mem::size_of::<u32>(),
-                    );
-                    if rc != 0 {
-                        return Err(format!("cuMemcpyDtoH(fn_ends) failed rc={rc}"));
-                    }
+                    self.api
+                        .memcpy_dtoh(
+                            ends.as_mut_ptr() as *mut c_void,
+                            d_ends,
+                            (end_count as usize) * core::mem::size_of::<u32>(),
+                        )
+                        .map_err(|e| format!("memcpyDtoH(fn_ends): {e}"))?;
                 }
 
                 if ordered_kernels.is_none() {
@@ -840,7 +1438,7 @@ impl GpuCompilerContext {
                 Ok(spans)
             })();
 
-            let _ = (self.api.cu_mem_free)(d_buf);
+            self.api.mem_free(d_buf);
             res
         }
     }
@@ -868,9 +1466,7 @@ impl GpuCompilerContext {
         let total_bytes = off_meta + metas_bytes;
 
         unsafe {
-            let mut d_buf: CuDevicePtr = 0;
-            let rc = (self.api.cu_mem_alloc)(&mut d_buf, total_bytes);
-            if rc != 0 { return Err(format!("cuMemAlloc({total_bytes}) failed rc={rc}")); }
+            let d_buf: CuDevicePtr = self.api.mem_alloc(total_bytes)?;
 
             let mut d_funcs = d_buf;
             let mut d_insts = d_buf + off_insts as u64;
@@ -878,11 +1474,9 @@ impl GpuCompilerContext {
             let mut d_meta = d_buf + off_meta as u64;
 
             let res = (|| -> Result<CodegenResult, String> {
-                let rc = (self.api.cu_memcpy_htod)(d_funcs, module.funcs.as_ptr() as *const c_void, funcs_bytes);
-                if rc != 0 { return Err(format!("cuMemcpyHtoD(funcs) failed rc={rc}")); }
+                self.api.memcpy_htod(d_funcs, module.funcs.as_ptr() as *const c_void, funcs_bytes).map_err(|e| format!("cuMemcpyHtoD(funcs): {e}"))?;
                 if !module.insts.is_empty() {
-                    let rc = (self.api.cu_memcpy_htod)(d_insts, module.insts.as_ptr() as *const c_void, insts_bytes);
-                    if rc != 0 { return Err(format!("cuMemcpyHtoD(insts) failed rc={rc}")); }
+                    self.api.memcpy_htod(d_insts, module.insts.as_ptr() as *const c_void, insts_bytes).map_err(|e| format!("cuMemcpyHtoD(insts): {e}"))?;
                 }
 
                 let mut nf_u32 = nf as u32;
@@ -900,28 +1494,25 @@ impl GpuCompilerContext {
                     &mut d_code as *mut _ as *mut c_void,
                     &mut d_meta as *mut _ as *mut c_void,
                 ];
-                let rc = (self.api.cu_launch_kernel)(
+                let rc = self.api.launch_kernel(
                     kernel, blocks, 1, 1, block_dim, 1, 1,
                     0, core::ptr::null_mut(), params.as_mut_ptr(), core::ptr::null_mut(),
                 );
                 if rc != 0 {
                     let kname = if use_small_kernel { "k_mir_to_x86_64_small" } else { "k_mir_to_x86_64" };
-                    return Err(format!("{kname} failed rc={rc}"));
+                    return Err(format!("{kname} failed {}", self.api.fmt_rc(rc)));
                 }
-                let rc = (self.api.cu_ctx_synchronize)();
-                if rc != 0 { return Err(format!("cuCtxSynchronize failed rc={rc}")); }
+                self.api.synchronize().map_err(|e| format!("cuCtxSynchronize: {e}"))?;
 
                 let mut code = vec![0u8; code_bytes];
                 let mut metas = vec![CodegenFuncMeta::default(); nf];
-                let rc = (self.api.cu_memcpy_dtoh)(code.as_mut_ptr() as *mut c_void, d_code, code_bytes);
-                if rc != 0 { return Err(format!("cuMemcpyDtoH(code) failed rc={rc}")); }
-                let rc = (self.api.cu_memcpy_dtoh)(metas.as_mut_ptr() as *mut c_void, d_meta, metas_bytes);
-                if rc != 0 { return Err(format!("cuMemcpyDtoH(metas) failed rc={rc}")); }
+                self.api.memcpy_dtoh(code.as_mut_ptr() as *mut c_void, d_code, code_bytes).map_err(|e| format!("cuMemcpyDtoH(code): {e}"))?;
+                self.api.memcpy_dtoh(metas.as_mut_ptr() as *mut c_void, d_meta, metas_bytes).map_err(|e| format!("cuMemcpyDtoH(metas): {e}"))?;
 
                 Ok(CodegenResult { abi, func_names: module.func_names.clone(), metas, code })
             })();
 
-            let _ = (self.api.cu_mem_free)(d_buf);
+            self.api.mem_free(d_buf);
             res
         }
     }
@@ -997,11 +1588,7 @@ impl GpuCompilerContext {
         let lex_total_bytes = off_ends + spans_bytes;
 
         unsafe {
-            let mut d_lex_buf: CuDevicePtr = 0;
-            let rc = (self.api.cu_mem_alloc)(&mut d_lex_buf, lex_total_bytes);
-            if rc != 0 {
-                return Err(format!("cuMemAlloc({lex_total_bytes}) failed rc={rc}"));
-            }
+            let d_lex_buf: CuDevicePtr = self.api.mem_alloc(lex_total_bytes)?;
 
             let mut d_src = d_lex_buf;
             let mut d_st = d_lex_buf + off_st as u64;
@@ -1014,10 +1601,7 @@ impl GpuCompilerContext {
             let mut d_ends = d_lex_buf + off_ends as u64;
 
             let res = (|| -> Result<Option<(CodegenResult, f64, f64, f64)>, String> {
-                let rc = (self.api.cu_memcpy_htod)(d_src, src.as_ptr() as *const c_void, n);
-                if rc != 0 {
-                    return Err(format!("cuMemcpyHtoD(src) failed rc={rc}"));
-                }
+                self.api.memcpy_htod(d_src, src.as_ptr() as *const c_void, n).map_err(|e| format!("cuMemcpyHtoD(src): {e}"))?;
 
                 // Pass 1: DFA block scan
                 let mut n_arg1 = n_u32;
@@ -1026,12 +1610,12 @@ impl GpuCompilerContext {
                     &mut d_totals as *mut _ as *mut c_void,
                     &mut n_arg1 as *mut _ as *mut c_void,
                 ];
-                let rc = (self.api.cu_launch_kernel)(
+                let rc = self.api.launch_kernel(
                     self.k_dfa_block_scan, num_blocks, 1, 1, 256, 1, 1,
                     0, core::ptr::null_mut(), p_pass1.as_mut_ptr(), core::ptr::null_mut(),
                 );
                 if rc != 0 {
-                    return Err(format!("k_dfa_block_scan failed rc={rc}"));
+                    return Err(format!("k_dfa_block_scan failed {}", self.api.fmt_rc(rc)));
                 }
 
                 // Pass 2: DFA block prefix scan
@@ -1041,12 +1625,12 @@ impl GpuCompilerContext {
                         &mut d_totals as *mut _ as *mut c_void,
                         &mut nb_arg as *mut _ as *mut c_void,
                     ];
-                    let rc = (self.api.cu_launch_kernel)(
+                    let rc = self.api.launch_kernel(
                         self.k_dfa_scan_blocks, 1, 1, 1, 256, 1, 1,
                         0, core::ptr::null_mut(), p_pass2.as_mut_ptr(), core::ptr::null_mut(),
                     );
                     if rc != 0 {
-                        return Err(format!("k_dfa_scan_blocks failed rc={rc}"));
+                        return Err(format!("k_dfa_scan_blocks failed {}", self.api.fmt_rc(rc)));
                     }
                 }
 
@@ -1058,12 +1642,12 @@ impl GpuCompilerContext {
                     &mut d_st as *mut _ as *mut c_void,
                     &mut n_arg3 as *mut _ as *mut c_void,
                 ];
-                let rc = (self.api.cu_launch_kernel)(
+                let rc = self.api.launch_kernel(
                     self.k_dfa_apply_prefix, num_blocks, 1, 1, 256, 1, 1,
                     0, core::ptr::null_mut(), p_pass3.as_mut_ptr(), core::ptr::null_mut(),
                 );
                 if rc != 0 {
-                    return Err(format!("k_dfa_apply_prefix failed rc={rc}"));
+                    return Err(format!("k_dfa_apply_prefix failed {}", self.api.fmt_rc(rc)));
                 }
 
                 // Pass 4: Brace block net delta scan
@@ -1074,12 +1658,12 @@ impl GpuCompilerContext {
                     &mut d_bdeltas as *mut _ as *mut c_void,
                     &mut n_arg4 as *mut _ as *mut c_void,
                 ];
-                let rc = (self.api.cu_launch_kernel)(
+                let rc = self.api.launch_kernel(
                     k_brace_block_scan, num_blocks, 1, 1, 256, 1, 1,
                     0, core::ptr::null_mut(), p_pass4.as_mut_ptr(), core::ptr::null_mut(),
                 );
                 if rc != 0 {
-                    return Err(format!("k_brace_block_scan failed rc={rc}"));
+                    return Err(format!("k_brace_block_scan failed {}", self.api.fmt_rc(rc)));
                 }
 
                 // Pass 5: Brace block prefix sum
@@ -1089,12 +1673,12 @@ impl GpuCompilerContext {
                         &mut d_bdeltas as *mut _ as *mut c_void,
                         &mut nb_arg5 as *mut _ as *mut c_void,
                     ];
-                    let rc = (self.api.cu_launch_kernel)(
+                    let rc = self.api.launch_kernel(
                         k_brace_scan_blocks, 1, 1, 1, 256, 1, 1,
                         0, core::ptr::null_mut(), p_pass5.as_mut_ptr(), core::ptr::null_mut(),
                     );
                     if rc != 0 {
-                        return Err(format!("k_brace_scan_blocks failed rc={rc}"));
+                        return Err(format!("k_brace_scan_blocks failed {}", self.api.fmt_rc(rc)));
                     }
                 }
 
@@ -1108,12 +1692,12 @@ impl GpuCompilerContext {
                     &mut d_blk_starts as *mut _ as *mut c_void,
                     &mut d_blk_ends as *mut _ as *mut c_void,
                 ];
-                let rc = (self.api.cu_launch_kernel)(
+                let rc = self.api.launch_kernel(
                     k_fn_span_count_blocks, num_blocks, 1, 1, 256, 1, 1,
                     0, core::ptr::null_mut(), p_pass6a.as_mut_ptr(), core::ptr::null_mut(),
                 );
                 if rc != 0 {
-                    return Err(format!("k_fn_span_count_blocks failed rc={rc}"));
+                    return Err(format!("k_fn_span_count_blocks failed {}", self.api.fmt_rc(rc)));
                 }
 
                 // Pass 6b: Single-block inclusive prefix sum of block counts -> d_counts[0..2]
@@ -1124,12 +1708,12 @@ impl GpuCompilerContext {
                     &mut nb_arg6b as *mut _ as *mut c_void,
                     &mut d_counts as *mut _ as *mut c_void,
                 ];
-                let rc = (self.api.cu_launch_kernel)(
+                let rc = self.api.launch_kernel(
                     k_u32_scan_blocks, 1, 1, 1, 256, 1, 1,
                     0, core::ptr::null_mut(), p_pass6b.as_mut_ptr(), core::ptr::null_mut(),
                 );
                 if rc != 0 {
-                    return Err(format!("k_u32_scan_blocks failed rc={rc}"));
+                    return Err(format!("k_u32_scan_blocks failed {}", self.api.fmt_rc(rc)));
                 }
 
                 // Pass 6c: Deterministic pre-sorted span emission directly into VRAM
@@ -1146,29 +1730,19 @@ impl GpuCompilerContext {
                     &mut d_ends as *mut _ as *mut c_void,
                     &mut max_fns_arg as *mut _ as *mut c_void,
                 ];
-                let rc = (self.api.cu_launch_kernel)(
+                let rc = self.api.launch_kernel(
                     k_find_fn_spans_ordered, num_blocks, 1, 1, 256, 1, 1,
                     0, core::ptr::null_mut(), p_pass6c.as_mut_ptr(), core::ptr::null_mut(),
                 );
                 if rc != 0 {
-                    return Err(format!("k_find_fn_spans_ordered failed rc={rc}"));
+                    return Err(format!("k_find_fn_spans_ordered failed {}", self.api.fmt_rc(rc)));
                 }
 
-                let rc = (self.api.cu_ctx_synchronize)();
-                if rc != 0 {
-                    return Err(format!("cuCtxSynchronize failed rc={rc}"));
-                }
+                self.api.synchronize().map_err(|e| format!("cuCtxSynchronize: {e}"))?;
 
                 // Copy back ONLY 8 bytes (total_starts, total_ends) — zero span D2H/sort/H2D!
                 let mut counts = [0u32; 2];
-                let rc = (self.api.cu_memcpy_dtoh)(
-                    counts.as_mut_ptr() as *mut c_void,
-                    d_counts,
-                    counts_bytes,
-                );
-                if rc != 0 {
-                    return Err(format!("cuMemcpyDtoH(counts) failed rc={rc}"));
-                }
+                self.api.memcpy_dtoh(counts.as_mut_ptr() as *mut c_void, d_counts, counts_bytes).map_err(|e| format!("cuMemcpyDtoH(counts): {e}"))?;
                 let start_count = counts[0];
                 let end_count = counts[1];
                 if start_count == 0
@@ -1237,11 +1811,7 @@ impl GpuCompilerContext {
                 let off_compact_code = (off_compact_total + compact_total_bytes_sz + 15) & !15;
                 let cg_total_bytes = off_compact_code + extra_compact_code_bytes;
 
-                let mut d_cg_buf: CuDevicePtr = 0;
-                let rc = (self.api.cu_mem_alloc)(&mut d_cg_buf, cg_total_bytes);
-                if rc != 0 {
-                    return Err(format!("cuMemAlloc({cg_total_bytes}) failed rc={rc}"));
-                }
+                let d_cg_buf: CuDevicePtr = self.api.mem_alloc(cg_total_bytes)?;
 
                 let mut d_funcs = d_cg_buf;
                 let mut d_insts = d_cg_buf + off_insts as u64;
@@ -1258,14 +1828,7 @@ impl GpuCompilerContext {
 
                 let cg_res = (|| -> Result<Option<(CodegenResult, f64, f64, f64)>, String> {
                     let zero_fail = 0u32;
-                    let rc = (self.api.cu_memcpy_htod)(
-                        d_fail,
-                        &zero_fail as *const u32 as *const c_void,
-                        fail_bytes,
-                    );
-                    if rc != 0 {
-                        return Err(format!("cuMemcpyHtoD(fail_zero) failed rc={rc}"));
-                    }
+                    self.api.memcpy_htod(d_fail, &zero_fail as *const u32 as *const c_void, fail_bytes).map_err(|e| format!("cuMemcpyHtoD(fail_zero): {e}"))?;
 
                     let mut nf_u32 = nf as u32;
                     let mut inst_stride_arg = inst_stride;
@@ -1283,12 +1846,12 @@ impl GpuCompilerContext {
                         &mut d_insts as *mut _ as *mut c_void,
                         &mut d_fail as *mut _ as *mut c_void,
                     ];
-                    let rc = (self.api.cu_launch_kernel)(
+                    let rc = self.api.launch_kernel(
                         k_parse_fns_gpu, blocks, 1, 1, block_dim, 1, 1,
                         0, core::ptr::null_mut(), p_parse.as_mut_ptr(), core::ptr::null_mut(),
                     );
                     if rc != 0 {
-                        return Err(format!("k_parse_fns_gpu failed rc={rc}"));
+                        return Err(format!("k_parse_fns_gpu failed {}", self.api.fmt_rc(rc)));
                     }
 
                     // 2. Back-to-back VRAM MIR optimizer (no host sync barrier)
@@ -1299,12 +1862,12 @@ impl GpuCompilerContext {
                             &mut nf_u32 as *mut _ as *mut c_void,
                             &mut inst_stride_arg as *mut _ as *mut c_void,
                         ];
-                        let rc = (self.api.cu_launch_kernel)(
+                        let rc = self.api.launch_kernel(
                             k_optimize_mir_gpu, blocks, 1, 1, block_dim, 1, 1,
                             0, core::ptr::null_mut(), p_opt.as_mut_ptr(), core::ptr::null_mut(),
                         );
                         if rc != 0 {
-                            return Err(format!("k_optimize_mir_gpu failed rc={rc}"));
+                            return Err(format!("k_optimize_mir_gpu failed {}", self.api.fmt_rc(rc)));
                         }
                     }
 
@@ -1320,12 +1883,12 @@ impl GpuCompilerContext {
                         &mut d_code as *mut _ as *mut c_void,
                         &mut d_meta as *mut _ as *mut c_void,
                     ];
-                    let rc = (self.api.cu_launch_kernel)(
+                    let rc = self.api.launch_kernel(
                         self.k_mir_x86_small, blocks, 1, 1, block_dim, 1, 1,
                         0, core::ptr::null_mut(), p_cg.as_mut_ptr(), core::ptr::null_mut(),
                     );
                     if rc != 0 {
-                        return Err(format!("k_mir_to_x86_64_small failed rc={rc}"));
+                        return Err(format!("k_mir_to_x86_64_small failed {}", self.api.fmt_rc(rc)));
                     }
 
                     // 4. Back-to-back 2-pass VRAM code compaction on Stream 0 (16-byte aligned)
@@ -1335,12 +1898,12 @@ impl GpuCompilerContext {
                             &mut nf_u32 as *mut _ as *mut c_void,
                             &mut d_compact_sums as *mut _ as *mut c_void,
                         ];
-                        let rc = (self.api.cu_launch_kernel)(
+                        let rc = self.api.launch_kernel(
                             k_sums, compact_blocks, 1, 1, 256, 1, 1,
                             0, core::ptr::null_mut(), p_csums.as_mut_ptr(), core::ptr::null_mut(),
                         );
                         if rc != 0 {
-                            return Err(format!("k_compact_code_block_sums failed rc={rc}"));
+                            return Err(format!("k_compact_code_block_sums failed {}", self.api.fmt_rc(rc)));
                         }
 
                         let mut cb_arg = compact_blocks;
@@ -1349,12 +1912,12 @@ impl GpuCompilerContext {
                             &mut cb_arg as *mut _ as *mut c_void,
                             &mut d_compact_total as *mut _ as *mut c_void,
                         ];
-                        let rc = (self.api.cu_launch_kernel)(
+                        let rc = self.api.launch_kernel(
                             k_scan, 1, 1, 1, 256, 1, 1,
                             0, core::ptr::null_mut(), p_cscan.as_mut_ptr(), core::ptr::null_mut(),
                         );
                         if rc != 0 {
-                            return Err(format!("k_compact_code_scan_blocks failed rc={rc}"));
+                            return Err(format!("k_compact_code_scan_blocks failed {}", self.api.fmt_rc(rc)));
                         }
 
                         let mut p_ccopy: [*mut c_void; 6] = [
@@ -1365,56 +1928,32 @@ impl GpuCompilerContext {
                             &mut nf_u32 as *mut _ as *mut c_void,
                             &mut d_dst_code as *mut _ as *mut c_void,
                         ];
-                        let rc = (self.api.cu_launch_kernel)(
+                        let rc = self.api.launch_kernel(
                             k_copy, compact_blocks, 1, 1, 256, 1, 1,
                             0, core::ptr::null_mut(), p_ccopy.as_mut_ptr(), core::ptr::null_mut(),
                         );
                         if rc != 0 {
-                            return Err(format!("k_compact_code_copy failed rc={rc}"));
+                            return Err(format!("k_compact_code_copy failed {}", self.api.fmt_rc(rc)));
                         }
                     }
 
-                    let rc = (self.api.cu_ctx_synchronize)();
-                    if rc != 0 {
-                        return Err(format!("cuCtxSynchronize(e2e) failed rc={rc}"));
-                    }
+                    self.api.synchronize().map_err(|e| format!("cuCtxSynchronize(e2e): {e}"))?;
 
                     let mut fail_flag = 0u32;
-                    let rc = (self.api.cu_memcpy_dtoh)(
-                        &mut fail_flag as *mut u32 as *mut c_void,
-                        d_fail,
-                        fail_bytes,
-                    );
-                    if rc != 0 {
-                        return Err(format!("cuMemcpyDtoH(fail_flag) failed rc={rc}"));
-                    }
+                    self.api.memcpy_dtoh(&mut fail_flag as *mut u32 as *mut c_void, d_fail, fail_bytes).map_err(|e| format!("cuMemcpyDtoH(fail_flag): {e}"))?;
                     if fail_flag != 0 {
                         return Ok(None);
                     }
 
                     let mut metas = vec![CodegenFuncMeta::default(); nf];
-                    let rc = (self.api.cu_memcpy_dtoh)(
-                        metas.as_mut_ptr() as *mut c_void,
-                        d_meta,
-                        metas_bytes,
-                    );
-                    if rc != 0 {
-                        return Err(format!("cuMemcpyDtoH(metas) failed rc={rc}"));
-                    }
+                    self.api.memcpy_dtoh(metas.as_mut_ptr() as *mut c_void, d_meta, metas_bytes).map_err(|e| format!("cuMemcpyDtoH(metas): {e}"))?;
                     if metas.iter().any(|m| m.status != 0) {
                         return Ok(None);
                     }
 
                     let code = if compact_kernels.is_some() {
                         let mut total_compact_bytes = 0u32;
-                        let rc = (self.api.cu_memcpy_dtoh)(
-                            &mut total_compact_bytes as *mut u32 as *mut c_void,
-                            d_compact_total,
-                            compact_total_bytes_sz,
-                        );
-                        if rc != 0 {
-                            return Err(format!("cuMemcpyDtoH(total_compact_bytes) failed rc={rc}"));
-                        }
+                        self.api.memcpy_dtoh(&mut total_compact_bytes as *mut u32 as *mut c_void, d_compact_total, compact_total_bytes_sz).map_err(|e| format!("cuMemcpyDtoH(total_compact_bytes): {e}"))?;
                         let compact_len = total_compact_bytes as usize;
                         if compact_len > code_bytes {
                             return Err(format!(
@@ -1423,39 +1962,24 @@ impl GpuCompilerContext {
                         }
                         let mut buf = vec![0u8; compact_len];
                         if compact_len > 0 {
-                            let rc = (self.api.cu_memcpy_dtoh)(
-                                buf.as_mut_ptr() as *mut c_void,
-                                d_dst_code,
-                                compact_len,
-                            );
-                            if rc != 0 {
-                                return Err(format!("cuMemcpyDtoH(compact_code) failed rc={rc}"));
-                            }
+                            self.api.memcpy_dtoh(buf.as_mut_ptr() as *mut c_void, d_dst_code, compact_len).map_err(|e| format!("cuMemcpyDtoH(compact_code): {e}"))?;
                         }
                         buf
                     } else {
                         let mut buf = vec![0u8; code_bytes];
-                        let rc = (self.api.cu_memcpy_dtoh)(
-                            buf.as_mut_ptr() as *mut c_void,
-                            d_code,
-                            code_bytes,
-                        );
-                        if rc != 0 {
-                            return Err(format!("cuMemcpyDtoH(code) failed rc={rc}"));
-                        }
+                        self.api.memcpy_dtoh(buf.as_mut_ptr() as *mut c_void, d_code, code_bytes).map_err(|e| format!("cuMemcpyDtoH(code): {e}"))?;
                         buf
                     };
 
                     // Copy only fn_starts (4 bytes/fn) to extract function names
                     let mut starts = vec![0u32; nf];
-                    let rc = (self.api.cu_memcpy_dtoh)(
-                        starts.as_mut_ptr() as *mut c_void,
-                        d_starts,
-                        nf * core::mem::size_of::<u32>(),
-                    );
-                    if rc != 0 {
-                        return Err(format!("cuMemcpyDtoH(fn_starts) failed rc={rc}"));
-                    }
+                    self.api
+                        .memcpy_dtoh(
+                            starts.as_mut_ptr() as *mut c_void,
+                            d_starts,
+                            nf * core::mem::size_of::<u32>(),
+                        )
+                        .map_err(|e| format!("memcpyDtoH(fn_starts): {e}"))?;
 
                     let mut func_names = Vec::with_capacity(nf);
                     for &s in &starts {
@@ -1480,11 +2004,11 @@ impl GpuCompilerContext {
                     )))
                 })();
 
-                let _ = (self.api.cu_mem_free)(d_cg_buf);
+                self.api.mem_free(d_cg_buf);
                 cg_res
             })();
 
-            let _ = (self.api.cu_mem_free)(d_lex_buf);
+            self.api.mem_free(d_lex_buf);
             res
         }
     }
@@ -1530,9 +2054,7 @@ fn extract_fn_name_from_start(src: &[u8], start: u32) -> Option<String> {
 impl Drop for GpuCompilerContext {
     fn drop(&mut self) {
         unsafe {
-            let _ = (self.api.cu_ctx_set_current)(self.ctx);
-            let _ = (self.api.cu_module_unload)(self.module);
-            let _ = (self.api.cu_ctx_destroy)(self.ctx);
+            self.api.unload_and_destroy(self.ctx, self.module, self.device_index);
         }
     }
 }
@@ -1694,16 +2216,42 @@ impl GpuCompilerPool {
     /// Discover CUDA devices, parse `gpu_spec`, and initialize one `GpuCompilerContext`
     /// per selected device (in parallel when multiple devices are selected).
     pub fn try_new(kernel_path: &Path, gpu_spec: &str) -> Result<Self, String> {
-        let available = GpuCompilerContext::device_count()?;
+        Self::try_new_with_backend(kernel_path, gpu_spec, GpuBackend::Cuda)
+    }
+
+    /// Discover devices for the specified `backend` (`Auto`, `Cuda`, or `Hip`),
+    /// parse `gpu_spec`, and initialize one `GpuCompilerContext` per selected device.
+    pub fn try_new_with_backend(
+        kernel_path: &Path,
+        gpu_spec: &str,
+        backend: GpuBackend,
+    ) -> Result<Self, String> {
+        let (active, available) = GpuCompilerContext::device_count_for(backend)?;
+        let resolved_backend = match active {
+            ActiveGpuBackend::Cuda => GpuBackend::Cuda,
+            ActiveGpuBackend::Hip => GpuBackend::Hip,
+        };
         let indices = parse_gpu_spec(gpu_spec, available)?;
         if indices.len() == 1 {
-            let ctx = GpuCompilerContext::try_new_on_device(kernel_path, indices[0])?;
+            let ctx = GpuCompilerContext::try_new_on_device_with_backend(
+                kernel_path,
+                indices[0],
+                resolved_backend,
+            )?;
             return Ok(Self { contexts: vec![ctx] });
         }
         let results: Vec<Result<GpuCompilerContext, String>> = std::thread::scope(|s| {
             let handles: Vec<_> = indices
                 .iter()
-                .map(|&idx| s.spawn(move || GpuCompilerContext::try_new_on_device(kernel_path, idx)))
+                .map(|&idx| {
+                    s.spawn(move || {
+                        GpuCompilerContext::try_new_on_device_with_backend(
+                            kernel_path,
+                            idx,
+                            resolved_backend,
+                        )
+                    })
+                })
                 .collect();
             handles
                 .into_iter()
@@ -1715,6 +2263,35 @@ impl GpuCompilerPool {
             contexts.push(r?);
         }
         Ok(Self { contexts })
+    }
+
+    /// Select the active GPU backend (`Auto` tries CUDA first, then AMD HIP) using the
+    /// matching kernel bundle (`cuda_kernel` for `.fatbin`/`.ptx`, `hip_kernel` for `.hsaco`).
+    pub fn try_new_auto(
+        cuda_kernel: Option<&Path>,
+        hip_kernel: Option<&Path>,
+        gpu_spec: &str,
+        backend: GpuBackend,
+    ) -> Result<Self, String> {
+        let (active, _) = GpuCompilerContext::device_count_for(backend)?;
+        match active {
+            ActiveGpuBackend::Cuda => {
+                let kp = cuda_kernel.ok_or_else(|| {
+                    "CUDA GPU detected but gpurustc_kernels.fatbin/.ptx not found".to_string()
+                })?;
+                Self::try_new_with_backend(kp, gpu_spec, GpuBackend::Cuda)
+            }
+            ActiveGpuBackend::Hip => {
+                let kp = hip_kernel.ok_or_else(|| {
+                    "AMD HIP GPU detected but gpurustc_kernels.hsaco not found (run scripts/build_hip_kernels.sh)".to_string()
+                })?;
+                Self::try_new_with_backend(kp, gpu_spec, GpuBackend::Hip)
+            }
+        }
+    }
+
+    pub fn backend(&self) -> ActiveGpuBackend {
+        self.contexts[0].backend
     }
 
     pub fn device_count(&self) -> usize {
@@ -2014,6 +2591,49 @@ mod pool_tests {
         assert!(parse_gpu_spec(",", 2).is_err());
         assert!(parse_gpu_spec("gpu0", 2).is_err());
         assert!(parse_gpu_spec("0,foo", 2).is_err());
+    }
+
+    #[test]
+    fn gpu_backend_parse_handles_aliases_and_errors() {
+        assert_eq!(GpuBackend::parse("").unwrap(), GpuBackend::Auto);
+        assert_eq!(GpuBackend::parse("auto").unwrap(), GpuBackend::Auto);
+        assert_eq!(GpuBackend::parse("GPU").unwrap(), GpuBackend::Auto);
+        assert_eq!(GpuBackend::parse("cuda").unwrap(), GpuBackend::Cuda);
+        assert_eq!(GpuBackend::parse("nvidia").unwrap(), GpuBackend::Cuda);
+        assert_eq!(GpuBackend::parse("hip").unwrap(), GpuBackend::Hip);
+        assert_eq!(GpuBackend::parse("AMD").unwrap(), GpuBackend::Hip);
+        assert_eq!(GpuBackend::parse("rocm").unwrap(), GpuBackend::Hip);
+        assert!(GpuBackend::parse("metal").is_err());
+    }
+
+    #[test]
+    fn is_binary_kernel_module_detects_cuda_and_hip_formats() {
+        assert!(is_binary_kernel_module(Path::new("k.fatbin"), b""));
+        assert!(is_binary_kernel_module(Path::new("k.cubin"), b""));
+        assert!(is_binary_kernel_module(Path::new("k.hsaco"), b""));
+        assert!(is_binary_kernel_module(Path::new("k.co"), b""));
+        assert!(is_binary_kernel_module(Path::new("k.hipfb"), b""));
+        assert!(is_binary_kernel_module(Path::new("k.bin"), &[0x50, 0xED, 0x55, 0xBA, 0]));
+        assert!(is_binary_kernel_module(Path::new("k.bin"), b"\x7fELF\x02\x01"));
+        assert!(is_binary_kernel_module(Path::new("k.bin"), b"__CLANG_OFFLOAD_BUNDLE__"));
+        assert!(is_binary_kernel_module(Path::new("k.bin"), b"CCOB\x01\x00"));
+        assert!(!is_binary_kernel_module(Path::new("k.ptx"), b".version 8.0\n"));
+    }
+
+    #[test]
+    fn hip_device_count_handles_missing_or_present_runtime_cleanly() {
+        match GpuCompilerContext::device_count_for(GpuBackend::Hip) {
+            Ok((backend, count)) => {
+                assert_eq!(backend, ActiveGpuBackend::Hip);
+                assert!(count >= 0);
+            }
+            Err(msg) => {
+                assert!(
+                    msg.contains("HIP") || msg.contains("hip") || msg.contains("amdhip64"),
+                    "unexpected HIP error message: {msg}"
+                );
+            }
+        }
     }
 
     #[test]

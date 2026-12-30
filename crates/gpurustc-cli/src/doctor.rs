@@ -2,13 +2,12 @@
 //! CUDA driver / GPU availability, kernel binary presence, and end-to-end
 //! `fib(20) == 6765` compilation + JIT execution parity.
 
-use std::path::PathBuf;
 use std::process::{Command, Stdio};
 
 use gpurustc_codegen::{
     codegen_module_cpu, optimize_mir_module, write_coff_x64, write_elf64_x86_64,
 };
-use gpurustc_cuda::GpuCompilerPool;
+use gpurustc_cuda::{GpuBackend, GpuCompilerPool};
 use gpurustc_frontend::Parser;
 use gpurustc_ir::TargetAbi;
 use gpurustc_lexer::{dfa_monoid_scan_states, tokens_from_states};
@@ -46,38 +45,6 @@ fn probe_tool_version(bin: &str) -> String {
     }
 }
 
-fn find_kernel_binary_on_disk() -> Option<PathBuf> {
-    if let Ok(env_path) = std::env::var("GPURUSTC_KERNEL_PATH") {
-        let p = PathBuf::from(env_path);
-        if p.exists() {
-            return Some(p);
-        }
-    }
-    let rel_candidates = [
-        "cuda/gpurustc_kernels.fatbin",
-        "gpurustc_kernels.fatbin",
-        "cuda/gpurustc_kernels.ptx",
-        "gpurustc_kernels.ptx",
-    ];
-    for rel in &rel_candidates {
-        let p = PathBuf::from(rel);
-        if p.exists() {
-            return Some(p);
-        }
-    }
-    if let Ok(exe) = std::env::current_exe() {
-        for anc in exe.ancestors().skip(1).take(4) {
-            for rel in &rel_candidates {
-                let p = anc.join(rel);
-                if p.exists() {
-                    return Some(p);
-                }
-            }
-        }
-    }
-    None
-}
-
 /// Run the `gpurustc doctor` diagnostic suite and return a process exit code
 /// (`0` on success, `1` if the live compiler self-test fails).
 pub fn run_doctor() -> i32 {
@@ -98,8 +65,8 @@ pub fn run_doctor() -> i32 {
     println!("rustc:         {}", probe_tool_version("rustc"));
     println!("cargo:         {}", probe_tool_version("cargo"));
 
-    let kernel_path = find_kernel_binary_on_disk();
-    match &kernel_path {
+    let cuda_kernel = crate::find_cuda_kernel_binary();
+    match &cuda_kernel {
         Some(path) => {
             let size = std::fs::metadata(path).map(|m| m.len()).unwrap_or(0);
             let kind = path
@@ -107,19 +74,42 @@ pub fn run_doctor() -> i32 {
                 .and_then(|e| e.to_str())
                 .map(|e| e.to_ascii_uppercase())
                 .unwrap_or_else(|| "BIN".to_string());
-            println!("Kernel binary: [OK] {} ({kind}, {size} B)", path.display());
+            println!("CUDA kernel:   [OK] {} ({kind}, {size} B)", path.display());
         }
         None => {
             println!(
-                "Kernel binary: [MISSING] gpurustc_kernels.fatbin / .ptx not found (set GPURUSTC_KERNEL_PATH)"
+                "CUDA kernel:   [MISSING] gpurustc_kernels.fatbin / .ptx not found (set GPURUSTC_KERNEL_PATH)"
             );
         }
     }
 
-    let driver_lib = if cfg!(windows) {
+    let hip_kernel = crate::find_hip_kernel_binary();
+    match &hip_kernel {
+        Some(path) => {
+            let size = std::fs::metadata(path).map(|m| m.len()).unwrap_or(0);
+            let kind = path
+                .extension()
+                .and_then(|e| e.to_str())
+                .map(|e| e.to_ascii_uppercase())
+                .unwrap_or_else(|| "BIN".to_string());
+            println!("HIP kernel:    [OK] {} ({kind}, {size} B)", path.display());
+        }
+        None => {
+            println!(
+                "HIP kernel:    [OPTIONAL] gpurustc_kernels.hsaco not found (build via scripts/build_hip_kernels.sh or set GPURUSTC_HIP_KERNEL_PATH)"
+            );
+        }
+    }
+
+    let cuda_lib = if cfg!(windows) {
         "nvcuda.dll"
     } else {
         "libcuda.so.1"
+    };
+    let hip_lib = if cfg!(windows) {
+        "amdhip64_6.dll / amdhip64.dll"
+    } else {
+        "libamdhip64.so"
     };
 
     let gpu_spec = std::env::var("GPURUSTC_GPUS")
@@ -128,8 +118,10 @@ pub fn run_doctor() -> i32 {
         .filter(|s| !s.is_empty())
         .unwrap_or_else(|| "all".to_string());
 
-    let gpu_pool = match &kernel_path {
-        Some(path) => match GpuCompilerPool::try_new(path, &gpu_spec) {
+    let mut active_pools: Vec<GpuCompilerPool> = Vec::new();
+
+    match &cuda_kernel {
+        Some(path) => match GpuCompilerPool::try_new_with_backend(path, &gpu_spec, GpuBackend::Cuda) {
             Ok(pool) => {
                 let gpu_list = pool
                     .contexts()
@@ -138,25 +130,57 @@ pub fn run_doctor() -> i32 {
                     .collect::<Vec<_>>()
                     .join(", ");
                 println!(
-                    "CUDA / GPU:    [OK] {} ({gpu_list}) (CUDA Driver API ready via {driver_lib})",
+                    "NVIDIA CUDA:   [OK] {} ({gpu_list}) via {cuda_lib}",
                     pool.label()
                 );
-                Some(pool)
+                active_pools.push(pool);
             }
             Err(reason) => {
-                println!(
-                    "CUDA / GPU:    [FALLBACK] CPU backend active ({reason}; expected {driver_lib})"
-                );
-                None
+                println!("NVIDIA CUDA:   [UNAVAILABLE] {reason}");
             }
         },
         None => {
-            println!(
-                "CUDA / GPU:    [FALLBACK] CPU backend active (kernel binary not found on disk; driver={driver_lib})"
-            );
-            None
+            println!("NVIDIA CUDA:   [SKIP] kernel binary missing ({cuda_lib})");
         }
-    };
+    }
+
+    match &hip_kernel {
+        Some(path) => match GpuCompilerPool::try_new_with_backend(path, &gpu_spec, GpuBackend::Hip) {
+            Ok(pool) => {
+                let gpu_list = pool
+                    .contexts()
+                    .iter()
+                    .map(|c| format!("GPU {}", c.device_index))
+                    .collect::<Vec<_>>()
+                    .join(", ");
+                println!(
+                    "AMD HIP/ROCm:  [OK] {} ({gpu_list}) via {hip_lib}",
+                    pool.label()
+                );
+                active_pools.push(pool);
+            }
+            Err(reason) => {
+                println!("AMD HIP/ROCm:  [UNAVAILABLE] {reason}");
+            }
+        },
+        None => match gpurustc_cuda::GpuCompilerContext::device_count_for(GpuBackend::Hip) {
+            Ok((_, count)) if count > 0 => {
+                println!(
+                    "AMD HIP/ROCm:  [RUNTIME FOUND] {count} AMD GPU(s) visible via {hip_lib}, but gpurustc_kernels.hsaco is missing"
+                );
+            }
+            Ok((_, _)) => {
+                println!("AMD HIP/ROCm:  [UNAVAILABLE] runtime loaded via {hip_lib}, 0 AMD GPUs");
+            }
+            Err(reason) => {
+                println!("AMD HIP/ROCm:  [UNAVAILABLE] {reason}");
+            }
+        },
+    }
+
+    if active_pools.is_empty() {
+        println!("Active mode:   [FALLBACK] CPU backend active");
+    }
 
     println!("----------------------------------------");
     println!("Live Self-Test: fib(20) == 6765");
@@ -220,7 +244,8 @@ pub fn run_doctor() -> i32 {
         }
     }
 
-    if let Some(ref pool) = gpu_pool {
+    for pool in &active_pools {
+        let bname = pool.backend().as_str();
         for gpu in pool.contexts() {
             match gpu.codegen_module_gpu(&module, abi) {
                 Ok(gpu_res) => {
@@ -239,14 +264,14 @@ pub fn run_doctor() -> i32 {
                     }
                     if parity_ok {
                         println!(
-                            "  [OK]   GPU {} ({}) x86-64 codegen: bit-exact parity with CPU ({} B)",
+                            "  [OK]   {bname} GPU {} ({}) x86-64 codegen: bit-exact parity with CPU ({} B)",
                             gpu.device_index,
                             gpu.device_name,
                             gpu_res.code.len()
                         );
                     } else {
                         println!(
-                            "  [FAIL] GPU {} ({}) x86-64 output diverged from CPU oracle",
+                            "  [FAIL] {bname} GPU {} ({}) x86-64 output diverged from CPU oracle",
                             gpu.device_index, gpu.device_name
                         );
                         failed = true;
@@ -254,7 +279,7 @@ pub fn run_doctor() -> i32 {
                 }
                 Err(e) => {
                     println!(
-                        "  [FAIL] GPU {} ({}) x86-64 codegen failed: {e}",
+                        "  [FAIL] {bname} GPU {} ({}) x86-64 codegen failed: {e}",
                         gpu.device_index, gpu.device_name
                     );
                     failed = true;

@@ -1,8 +1,9 @@
 #![cfg(unix)]
 //! Zero-dependency POSIX `dlopen` / `dlsym` / `dlclose` loader for the CUDA Driver API
-//! (`libcuda.so.1`) on Linux / Unix hosts.
+//! (`libcuda.so.1`) and AMD HIP runtime (`libamdhip64.so`) on Linux / Unix hosts.
 
 use core::ffi::{CStr, c_char, c_int, c_void};
+use std::ffi::CString;
 
 const RTLD_NOW: c_int = 2;
 const RTLD_LOCAL: c_int = 0;
@@ -54,6 +55,53 @@ impl DynLib {
         Err(format!(
             "failed to load CUDA driver (tried libcuda.so.1, libcuda.so, \
              /usr/lib/x86_64-linux-gnu/libcuda.so.1, /usr/lib64/libcuda.so.1): {last_err}"
+        ))
+    }
+
+    /// Dynamically open the system AMD HIP runtime shared library (`libamdhip64.so`).
+    ///
+    /// Honors `ROCM_PATH` and `HIP_PATH` if set, then tries standard sonames and
+    /// `/opt/rocm` install paths.
+    pub(crate) fn open_hip() -> Result<Self, String> {
+        let mut candidates: Vec<String> = Vec::new();
+        if let Ok(rocm) = std::env::var("ROCM_PATH") {
+            let base = rocm.trim_end_matches('/');
+            if !base.is_empty() {
+                candidates.push(format!("{base}/lib/libamdhip64.so"));
+                candidates.push(format!("{base}/lib/libamdhip64.so.6"));
+            }
+        }
+        if let Ok(hip) = std::env::var("HIP_PATH") {
+            let base = hip.trim_end_matches('/');
+            if !base.is_empty() {
+                candidates.push(format!("{base}/lib/libamdhip64.so"));
+            }
+        }
+        for fixed in [
+            "libamdhip64.so",
+            "libamdhip64.so.6",
+            "libamdhip64.so.5",
+            "/opt/rocm/lib/libamdhip64.so",
+            "/opt/rocm/lib/libamdhip64.so.6",
+            "/opt/rocm/hip/lib/libamdhip64.so",
+        ] {
+            candidates.push(fixed.to_string());
+        }
+
+        let mut last_err = String::new();
+        for cand in &candidates {
+            if let Ok(cname) = CString::new(cand.as_str()) {
+                let handle = unsafe { dlopen(cname.as_ptr(), RTLD_NOW | RTLD_LOCAL) };
+                if !handle.is_null() {
+                    return Ok(Self(handle));
+                }
+                last_err = last_dlerror();
+            }
+        }
+
+        Err(format!(
+            "failed to load AMD HIP runtime (tried {}): {last_err}",
+            candidates.join(", ")
         ))
     }
 
@@ -109,6 +157,24 @@ mod tests {
             Err(msg) => {
                 assert!(
                     msg.contains("libcuda.so.1"),
+                    "unexpected error message: {msg}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn open_hip_handles_missing_or_present_driver_cleanly() {
+        match DynLib::open_hip() {
+            Ok(lib) => {
+                let hip_init = unsafe { lib.symbol(b"hipInit\0") };
+                assert!(hip_init.is_ok(), "expected hipInit in libamdhip64: {hip_init:?}");
+                let bad = unsafe { lib.symbol(b"hipInit") };
+                assert!(bad.is_err(), "expected error for missing NUL terminator");
+            }
+            Err(msg) => {
+                assert!(
+                    msg.contains("libamdhip64.so"),
                     "unexpected error message: {msg}"
                 );
             }

@@ -24,10 +24,13 @@ use std::process::{Command, Stdio};
 use std::time::Instant;
 
 use gpurustc_codegen::{optimize_mir_module, write_coff_x64, write_elf64_x86_64};
-use gpurustc_cuda::GpuCompilerContext;
+use gpurustc_cuda::{ActiveGpuBackend, GpuBackend, GpuCompilerContext};
 use gpurustc_ir::{CodegenResult, TargetAbi};
 
-use crate::{codegen_mir_module, find_kernel_binary, mir_import, verify_gpu_vs_cpu_codegen};
+use crate::{
+    codegen_mir_module, find_cuda_kernel_binary, find_hip_kernel_binary, mir_import,
+    resolve_requested_gpu_backend, verify_gpu_vs_cpu_codegen,
+};
 
 /// Deterministically map a crate name to a GPU index in `0..device_count`
 /// using 64-bit FNV-1a hashing so parallel `cargo build -j N` spreads crates
@@ -1048,6 +1051,11 @@ fn try_offload_mir(rustc_path: &str, rustc_args: &[String]) {
     let mir_parse_ms = t_parse.elapsed().as_secs_f64() * 1000.0;
 
     let abi = TargetAbi::host_default();
+    let gpu_backend_override = std::env::var("GPURUSTC_GPU_BACKEND")
+        .ok()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| "auto".to_string());
     let raw_gpu_spec = std::env::var("GPURUSTC_GPUS")
         .ok()
         .map(|s| s.trim().to_string())
@@ -1057,40 +1065,78 @@ fn try_offload_mir(rustc_path: &str, rustc_args: &[String]) {
         Some(s) => s.eq_ignore_ascii_case("auto") || s.eq_ignore_ascii_case("all"),
     };
 
+    let forced_gpu = crate::is_forced_gpu_backend(&backend);
     let codegen_out: Result<(CodegenResult, String, f64), String> =
-        if backend != "cpu" && use_auto_spread {
-            match GpuCompilerContext::device_count() {
-                Ok(count) if count > 1 => {
-                    let idx = select_gpu_for_crate(&crate_name, count);
-                    let kernel_path = find_kernel_binary();
-                    match GpuCompilerContext::try_new_on_device(&kernel_path, idx) {
-                        Ok(ctx) => {
-                            let t0 = Instant::now();
-                            let res = ctx.codegen_module_gpu(&module, abi).and_then(|gres| {
-                                if backend == "verify" {
-                                    verify_gpu_vs_cpu_codegen(&module, &gres, abi)?;
+        if let Ok(Some(gpu_pref)) = resolve_requested_gpu_backend(&backend, &gpu_backend_override) {
+            if use_auto_spread {
+                match GpuCompilerContext::device_count_for(gpu_pref) {
+                    Ok((active, count)) if count > 1 => {
+                        let idx = select_gpu_for_crate(&crate_name, count);
+                        let kernel_opt = match active {
+                            ActiveGpuBackend::Cuda => find_cuda_kernel_binary(),
+                            ActiveGpuBackend::Hip => find_hip_kernel_binary(),
+                        };
+                        let resolved = match active {
+                            ActiveGpuBackend::Cuda => GpuBackend::Cuda,
+                            ActiveGpuBackend::Hip => GpuBackend::Hip,
+                        };
+                        match kernel_opt {
+                            Some(kernel_path) => match GpuCompilerContext::try_new_on_device_with_backend(
+                                &kernel_path,
+                                idx,
+                                resolved,
+                            ) {
+                                Ok(ctx) => {
+                                    let t0 = Instant::now();
+                                    let res = ctx.codegen_module_gpu(&module, abi).and_then(|gres| {
+                                        if backend == "verify" {
+                                            verify_gpu_vs_cpu_codegen(&module, &gres, abi)?;
+                                        }
+                                        Ok(gres)
+                                    });
+                                    let cg_ms = t0.elapsed().as_secs_f64() * 1000.0;
+                                    let label = match ctx.backend {
+                                        ActiveGpuBackend::Cuda => {
+                                            format!("GPU ({} [GPU {}])", ctx.device_name, ctx.device_index)
+                                        }
+                                        ActiveGpuBackend::Hip => {
+                                            format!("GPU [AMD HIP] ({} [GPU {}])", ctx.device_name, ctx.device_index)
+                                        }
+                                    };
+                                    res.map(|r| (r, label, cg_ms))
                                 }
-                                Ok(gres)
-                            });
-                            let cg_ms = t0.elapsed().as_secs_f64() * 1000.0;
-                            let label =
-                                format!("GPU ({} [GPU {}])", ctx.device_name, ctx.device_index);
-                            res.map(|r| (r, label, cg_ms))
+                                Err(e) if forced_gpu => {
+                                    Err(format!("GPU {idx} requested but unavailable: {e}"))
+                                }
+                                Err(_) => codegen_mir_module(
+                                    &module,
+                                    &backend,
+                                    "auto",
+                                    &gpu_backend_override,
+                                    abi,
+                                ),
+                            },
+                            None => codegen_mir_module(
+                                &module,
+                                &backend,
+                                "auto",
+                                &gpu_backend_override,
+                                abi,
+                            ),
                         }
-                        Err(e) if backend == "gpu" || backend == "verify" => {
-                            Err(format!("GPU {idx} requested but unavailable: {e}"))
-                        }
-                        Err(_) => codegen_mir_module(&module, &backend, "auto", abi),
+                    }
+                    _ => {
+                        let spec = raw_gpu_spec.as_deref().unwrap_or("auto");
+                        codegen_mir_module(&module, &backend, spec, &gpu_backend_override, abi)
                     }
                 }
-                _ => {
-                    let spec = raw_gpu_spec.as_deref().unwrap_or("auto");
-                    codegen_mir_module(&module, &backend, spec, abi)
-                }
+            } else {
+                let spec = raw_gpu_spec.as_deref().unwrap_or("auto");
+                codegen_mir_module(&module, &backend, spec, &gpu_backend_override, abi)
             }
         } else {
             let spec = raw_gpu_spec.as_deref().unwrap_or("auto");
-            codegen_mir_module(&module, &backend, spec, abi)
+            codegen_mir_module(&module, &backend, spec, &gpu_backend_override, abi)
         };
 
     match codegen_out {
