@@ -5,12 +5,12 @@ mod wrapper;
 use std::path::{Path, PathBuf};
 use std::time::Instant;
 use gpurustc_codegen::{codegen_module_cpu, optimize_mir_module, write_coff_x64, write_elf64_x86_64};
-use gpurustc_cuda::GpuCompilerContext;
+use gpurustc_cuda::GpuCompilerPool;
 use gpurustc_frontend::Parser;
 use gpurustc_ir::{CodegenResult, MirModule, TargetAbi, TokenKind};
 use gpurustc_lexer::{dfa_monoid_scan_states, tokens_from_states};
 
-fn find_kernel_binary() -> PathBuf {
+pub(crate) fn find_kernel_binary() -> PathBuf {
     if let Ok(env_path) = std::env::var("GPURUSTC_KERNEL_PATH") {
         let p = PathBuf::from(env_path);
         if p.exists() {
@@ -42,31 +42,63 @@ fn find_kernel_binary() -> PathBuf {
     PathBuf::from("cuda/gpurustc_kernels.ptx")
 }
 
-fn compile_bytes(
+pub(crate) fn verify_gpu_vs_cpu_codegen(
+    module: &MirModule,
+    gres: &CodegenResult,
+    abi: TargetAbi,
+) -> Result<(), String> {
+    let cres = codegen_module_cpu(module, abi)?;
+    if gres.metas.len() != cres.metas.len() {
+        return Err(format!(
+            "GPU x86-64 meta count mismatch (gpu={}, cpu={})",
+            gres.metas.len(),
+            cres.metas.len()
+        ));
+    }
+    for (i, gm) in gres.metas.iter().enumerate() {
+        let cm = cres.metas[i];
+        let gb = &gres.code[gm.code_offset as usize..(gm.code_offset + gm.code_len) as usize];
+        let cb = &cres.code[cm.code_offset as usize..(cm.code_offset + cm.code_len) as usize];
+        if gm.status != 0 || gb != cb {
+            return Err(format!(
+                "GPU x86-64 mismatch on fn '{}' (status={}, gpu_len={}, cpu_len={})",
+                module.func_names[i],
+                gm.status,
+                gb.len(),
+                cb.len()
+            ));
+        }
+    }
+    Ok(())
+}
+
+fn compile_bytes_with_pool(
     src: &[u8],
     backend: &str,
+    pool: Option<&GpuCompilerPool>,
     abi: TargetAbi,
     optimize: bool,
 ) -> Result<(CodegenResult, String, f64, f64, f64), String> {
-    let gpu = init_gpu_for_backend(backend)?;
-
     // Fast path: 100% VRAM-resident GPU E2E pipeline (DFA + brace spans + k_parse_fns_gpu + k_mir_to_x86_64_small)
     // with zero MIR host roundtrip. Automatically falls back if any function uses unsupported syntax.
     if backend != "verify" {
-        if let Some(ref g) = gpu {
-            if let Ok(Some((res, lex_ms, parse_ms, cg_ms))) = g.compile_source_gpu_e2e(src, abi) {
-                let label = format!("GPU ({}) [100% VRAM E2E]", g.device_name);
+        if let Some(p) = pool {
+            if let Ok(Some((res, lex_ms, parse_ms, cg_ms))) =
+                p.compile_source_multi_gpu_e2e(src, abi)
+            {
+                let label = format!("GPU ({}) [100% VRAM E2E]", p.label());
                 return Ok((res, label, lex_ms, parse_ms, cg_ms));
             }
         }
     }
 
-    let (mut module, lex_ms, parse_ms) = if let Some(ref g) = gpu {
+    let (mut module, lex_ms, parse_ms) = if let Some(p) = pool {
+        let primary = p.primary();
         if backend != "verify" {
             // Fast GPU path: 3-pass DFA + 3-pass brace-depth fn-span finder in VRAM (zero states D2H)
             // followed by parallel per-function slice parsing (zero global Vec<Token>).
             let t0 = Instant::now();
-            if let Ok(spans) = g.find_fn_spans_gpu(src) {
+            if let Ok(spans) = primary.find_fn_spans_gpu(src) {
                 if !spans.is_empty() {
                     let lex_ms = t0.elapsed().as_secs_f64() * 1000.0;
                     let t1 = Instant::now();
@@ -77,7 +109,7 @@ fn compile_bytes(
                     let parse_ms = t1.elapsed().as_secs_f64() * 1000.0;
                     (module, lex_ms, parse_ms)
                 } else {
-                    let states = g.dfa_lex_gpu(src)?;
+                    let states = primary.dfa_lex_gpu(src)?;
                     let toks = tokens_from_states(src, &states);
                     let lex_ms = t0.elapsed().as_secs_f64() * 1000.0;
                     let t1 = Instant::now();
@@ -89,7 +121,7 @@ fn compile_bytes(
                     (module, lex_ms, parse_ms)
                 }
             } else {
-                let states = g.dfa_lex_gpu(src)?;
+                let states = primary.dfa_lex_gpu(src)?;
                 let toks = tokens_from_states(src, &states);
                 let lex_ms = t0.elapsed().as_secs_f64() * 1000.0;
                 let t1 = Instant::now();
@@ -102,7 +134,7 @@ fn compile_bytes(
             }
         } else {
             let t0 = Instant::now();
-            let gs = g.dfa_lex_gpu(src)?;
+            let gs = primary.dfa_lex_gpu(src)?;
             let cs = dfa_monoid_scan_states(src);
             if gs != cs {
                 return Err("GPU DFA states != CPU oracle!".into());
@@ -133,24 +165,10 @@ fn compile_bytes(
     let _ = &mut module;
 
     let t2 = Instant::now();
-    let res = if let Some(ref g) = gpu {
-        let gres = g.codegen_module_gpu(&module, abi)?;
+    let res = if let Some(p) = pool {
+        let gres = p.codegen_module_multi_gpu(&module, abi)?;
         if backend == "verify" {
-            let cres = codegen_module_cpu(&module, abi)?;
-            for (i, gm) in gres.metas.iter().enumerate() {
-                let cm = cres.metas[i];
-                let gb = &gres.code[gm.code_offset as usize..(gm.code_offset + gm.code_len) as usize];
-                let cb = &cres.code[cm.code_offset as usize..(cm.code_offset + cm.code_len) as usize];
-                if gm.status != 0 || gb != cb {
-                    return Err(format!(
-                        "GPU x86-64 mismatch on fn '{}' (status={}, gpu_len={}, cpu_len={})",
-                        module.func_names[i],
-                        gm.status,
-                        gb.len(),
-                        cb.len()
-                    ));
-                }
-            }
+            verify_gpu_vs_cpu_codegen(&module, &gres, abi)?;
         }
         gres
     } else {
@@ -158,11 +176,22 @@ fn compile_bytes(
     };
     let cg_ms = t2.elapsed().as_secs_f64() * 1000.0;
 
-    let label = match gpu {
-        Some(ref g) => format!("GPU ({})", g.device_name),
+    let label = match pool {
+        Some(p) => format!("GPU ({})", p.label()),
         None => "CPU-oracle".to_string(),
     };
     Ok((res, label, lex_ms, parse_ms, cg_ms))
+}
+
+fn compile_bytes(
+    src: &[u8],
+    backend: &str,
+    gpu_spec: &str,
+    abi: TargetAbi,
+    optimize: bool,
+) -> Result<(CodegenResult, String, f64, f64, f64), String> {
+    let pool = init_gpu_for_backend(backend, gpu_spec)?;
+    compile_bytes_with_pool(src, backend, pool.as_ref(), abi, optimize)
 }
 
 fn generate_bench_source(num_funcs: usize) -> String {
@@ -174,6 +203,92 @@ fn generate_bench_source(num_funcs: usize) -> String {
         ));
     }
     s
+}
+
+#[cfg(any(windows, test))]
+fn expected_bench_val(idx: usize, a: i64, b: i64) -> i64 {
+    let k = ((idx % 97) + 3) as i64;
+    let mut acc = a + k;
+    for i in 0..4i64 {
+        acc += (b ^ i) + a;
+    }
+    acc
+}
+
+#[cfg(any(windows, test))]
+fn sample_bench_indices(num_funcs: usize) -> Vec<usize> {
+    if num_funcs == 0 {
+        return Vec::new();
+    }
+    let raw = [
+        0,
+        1,
+        num_funcs / 4,
+        (num_funcs / 2).saturating_sub(1),
+        num_funcs / 2,
+        (num_funcs / 2 + 1).min(num_funcs - 1),
+        (3 * num_funcs) / 4,
+        num_funcs - 1,
+    ];
+    let mut out = Vec::with_capacity(raw.len());
+    for idx in raw {
+        if idx < num_funcs && !out.contains(&idx) {
+            out.push(idx);
+        }
+    }
+    out
+}
+
+fn verify_bench_execution(
+    res: &CodegenResult,
+    num_funcs: usize,
+    gpu_count: usize,
+) -> Result<(), String> {
+    if res.metas.len() != num_funcs {
+        return Err(format!(
+            "bench execution verify failed: expected {num_funcs} metas, got {}",
+            res.metas.len()
+        ));
+    }
+    if let Some((bad_idx, m)) = res.metas.iter().enumerate().find(|(_, m)| m.status != 0) {
+        return Err(format!(
+            "bench execution verify failed: fn f_{bad_idx} has non-zero status {}",
+            m.status
+        ));
+    }
+    #[cfg(windows)]
+    {
+        let indices = sample_bench_indices(num_funcs);
+        let inputs = [(13i64, 42i64), (-7i64, 99i64)];
+        for &idx in &indices {
+            let fn_name = format!("f_{idx}");
+            for &(a, b) in &inputs {
+                let got = gpurustc_codegen::jit_exec_i64(res, &fn_name, &[a, b])?;
+                let expected = expected_bench_val(idx, a, b);
+                if got != expected {
+                    return Err(format!(
+                        "bench execution mismatch on {fn_name}({a}, {b}): got {got}, expected {expected}"
+                    ));
+                }
+            }
+        }
+        let checked = indices.len();
+        println!(
+            "  [VERIFY-EXEC] PASS: {checked}/{checked} sampled functions across {gpu_count} GPU(s) matched CPU runtime oracle exactly!"
+        );
+        Ok(())
+    }
+    #[cfg(not(windows))]
+    {
+        if num_funcs > 0 && res.code.is_empty() {
+            return Err("bench execution verify failed: emitted code buffer is empty".to_string());
+        }
+        println!(
+            "  [VERIFY-EXEC] PASS (non-Windows metadata check): {num_funcs} functions across {gpu_count} GPU(s) emitted {} B with status=0 (Win64 JIT exec skipped)",
+            res.code.len()
+        );
+        Ok(())
+    }
 }
 
 struct TempFileGuard(PathBuf);
@@ -412,12 +527,12 @@ fn jit_bench_i64(
     }
 }
 
-fn init_gpu_for_backend(backend: &str) -> Result<Option<GpuCompilerContext>, String> {
+fn init_gpu_for_backend(backend: &str, gpu_spec: &str) -> Result<Option<GpuCompilerPool>, String> {
     if backend == "cpu" {
         Ok(None)
     } else {
-        match GpuCompilerContext::try_new(&find_kernel_binary()) {
-            Ok(ctx) => Ok(Some(ctx)),
+        match GpuCompilerPool::try_new(&find_kernel_binary(), gpu_spec) {
+            Ok(pool) => Ok(Some(pool)),
             Err(e) if backend == "gpu" || backend == "verify" => {
                 Err(format!("GPU requested but unavailable: {e}"))
             }
@@ -429,39 +544,52 @@ fn init_gpu_for_backend(backend: &str) -> Result<Option<GpuCompilerContext>, Str
 pub(crate) fn codegen_mir_module(
     module: &MirModule,
     backend: &str,
+    gpu_spec: &str,
     abi: TargetAbi,
 ) -> Result<(CodegenResult, String, f64), String> {
-    let gpu = init_gpu_for_backend(backend)?;
+    let pool = init_gpu_for_backend(backend, gpu_spec)?;
     let t0 = Instant::now();
-    let res = if let Some(ref g) = gpu {
-        let gres = g.codegen_module_gpu(module, abi)?;
+    let res = if let Some(ref p) = pool {
+        let gres = p.codegen_module_multi_gpu(module, abi)?;
         if backend == "verify" {
-            let cres = codegen_module_cpu(module, abi)?;
-            for (i, gm) in gres.metas.iter().enumerate() {
-                let cm = cres.metas[i];
-                let gb = &gres.code[gm.code_offset as usize..(gm.code_offset + gm.code_len) as usize];
-                let cb = &cres.code[cm.code_offset as usize..(cm.code_offset + cm.code_len) as usize];
-                if gm.status != 0 || gb != cb {
-                    return Err(format!(
-                        "GPU x86-64 mismatch on fn '{}' (status={}, gpu_len={}, cpu_len={})",
-                        module.func_names[i],
-                        gm.status,
-                        gb.len(),
-                        cb.len()
-                    ));
-                }
-            }
+            verify_gpu_vs_cpu_codegen(module, &gres, abi)?;
         }
         gres
     } else {
         codegen_module_cpu(module, abi)?
     };
     let cg_ms = t0.elapsed().as_secs_f64() * 1000.0;
-    let label = match gpu {
-        Some(ref g) => format!("GPU ({})", g.device_name),
+    let label = match pool {
+        Some(ref p) => format!("GPU ({})", p.label()),
         None => "CPU-oracle".to_string(),
     };
     Ok((res, label, cg_ms))
+}
+
+fn partition_files_balanced(files: &[(PathBuf, Vec<u8>)], k: usize) -> Vec<Vec<u8>> {
+    let num_shards = k.max(1);
+    let mut order: Vec<usize> = (0..files.len()).collect();
+    order.sort_by(|&a, &b| files[b].1.len().cmp(&files[a].1.len()).then_with(|| a.cmp(&b)));
+
+    let mut shard_sizes = vec![0usize; num_shards];
+    let mut shards: Vec<Vec<u8>> = (0..num_shards).map(|_| Vec::new()).collect();
+
+    for file_idx in order {
+        let data = &files[file_idx].1;
+        let mut best = 0usize;
+        for s in 1..num_shards {
+            if shard_sizes[s] < shard_sizes[best] {
+                best = s;
+            }
+        }
+        if !shards[best].is_empty() {
+            shards[best].push(b'\n');
+            shard_sizes[best] += 1;
+        }
+        shards[best].extend_from_slice(data);
+        shard_sizes[best] += data.len();
+    }
+    shards
 }
 
 fn collect_rs_files(dir: &Path, out: &mut Vec<PathBuf>) -> Result<(), String> {
@@ -480,14 +608,14 @@ fn collect_rs_files(dir: &Path, out: &mut Vec<PathBuf>) -> Result<(), String> {
 }
 
 fn print_usage() {
-    eprintln!("gpurustc v1.0.0 — GPU-Accelerated Rust Compiler");
+    eprintln!("gpurustc v1.1.0 — GPU-Accelerated Rust Compiler");
     eprintln!("Usage:");
-    eprintln!("  gpurustc compile <file.rs> -o <out.obj> [--emit coff|elf] [--backend auto|gpu|cpu|verify] [--no-opt]");
-    eprintln!("  gpurustc run <file.rs> --fn <name> [--arg <i64> ...] [--backend auto|gpu|cpu|verify] [--no-opt]");
-    eprintln!("  gpurustc bench-exec <file.rs> --fn <name> [--arg <i64> ...] [--iters 1000] [--backend auto|gpu|cpu|verify] [--no-opt]");
-    eprintln!("  gpurustc bench [--funcs 10000] [--backend auto|gpu|cpu|verify] [--dump-src <path.rs>] [--compare-rustc] [--no-opt]");
-    eprintln!("  gpurustc corpus <dir> [--backend auto|gpu|cpu|verify]");
-    eprintln!("  gpurustc mir-compile <file.mir> [--fn <name> --arg <i64> ...] [-o <out.obj>] [--emit coff|elf] [--backend auto|gpu|cpu|verify] [--no-opt]");
+    eprintln!("  gpurustc compile <file.rs> -o <out.obj> [--emit coff|elf] [--backend auto|gpu|cpu|verify] [--gpus auto|all|0|0,1] [--no-opt]");
+    eprintln!("  gpurustc run <file.rs> --fn <name> [--arg <i64> ...] [--backend auto|gpu|cpu|verify] [--gpus auto|all|0|0,1] [--no-opt]");
+    eprintln!("  gpurustc bench-exec <file.rs> --fn <name> [--arg <i64> ...] [--iters 1000] [--backend auto|gpu|cpu|verify] [--gpus auto|all|0|0,1] [--no-opt]");
+    eprintln!("  gpurustc bench [--funcs 10000] [--backend auto|gpu|cpu|verify] [--gpus auto|all|0|0,1] [--dump-src <path.rs>] [--compare-rustc] [--verify-exec] [--no-opt]");
+    eprintln!("  gpurustc corpus <dir> [--backend auto|gpu|cpu|verify] [--gpus auto|all|0|0,1]");
+    eprintln!("  gpurustc mir-compile <file.mir> [--fn <name> --arg <i64> ...] [-o <out.obj>] [--emit coff|elf] [--backend auto|gpu|cpu|verify] [--gpus auto|all|0|0,1] [--no-opt]");
     eprintln!("  gpurustc doctor");
     eprintln!("  gpurustc cargo-stats <summary.ndjson>");
     eprintln!("  gpurustc wrap <rustc> <rustc-args...>   (or set RUSTC_WRAPPER=gpurustc)");
@@ -514,9 +642,27 @@ fn main() {
     }
 
     let mut backend = "auto".to_string();
-    for w in args.windows(2) {
-        if w[0] == "--backend" {
-            backend = w[1].clone();
+    let mut gpu_spec = std::env::var("GPURUSTC_GPUS")
+        .ok()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| "auto".to_string());
+    let mut gi = 2;
+    while gi < args.len() {
+        if args[gi] == "--backend" && gi + 1 < args.len() {
+            backend = args[gi + 1].clone();
+            gi += 2;
+        } else if let Some(rest) = args[gi].strip_prefix("--backend=") {
+            backend = rest.to_string();
+            gi += 1;
+        } else if args[gi] == "--gpus" && gi + 1 < args.len() {
+            gpu_spec = args[gi + 1].clone();
+            gi += 2;
+        } else if let Some(rest) = args[gi].strip_prefix("--gpus=") {
+            gpu_spec = rest.to_string();
+            gi += 1;
+        } else {
+            gi += 1;
         }
     }
     let optimize = !args.iter().any(|a| a == "--no-opt");
@@ -561,8 +707,8 @@ fn main() {
                 }
             };
             let src = std::fs::read(input).expect("read input");
-            let (res, label, lex_ms, parse_ms, cg_ms) = compile_bytes(&src, &backend, abi, optimize)
-                .unwrap_or_else(|e| {
+            let (res, label, lex_ms, parse_ms, cg_ms) =
+                compile_bytes(&src, &backend, &gpu_spec, abi, optimize).unwrap_or_else(|e| {
                     eprintln!("ERROR: {e}");
                     std::process::exit(1);
                 });
@@ -597,18 +743,24 @@ fn main() {
                 } else if args[i] == "--arg" && i + 1 < args.len() {
                     fn_args.push(args[i + 1].parse().expect("i64 arg"));
                     i += 2;
-                } else if args[i] == "--backend" {
+                } else if args[i] == "--backend" || args[i] == "--gpus" {
                     i += 2;
+                } else if args[i] == "--verify-exec"
+                    || args[i].starts_with("--backend=")
+                    || args[i].starts_with("--gpus=")
+                {
+                    i += 1;
                 } else {
                     i += 1;
                 }
             }
             let src = std::fs::read(input).expect("read input");
             let (res, label, lex_ms, parse_ms, cg_ms) =
-                compile_bytes(&src, &backend, TargetAbi::host_default(), optimize).unwrap_or_else(|e| {
-                    eprintln!("ERROR: {e}");
-                    std::process::exit(1);
-                });
+                compile_bytes(&src, &backend, &gpu_spec, TargetAbi::host_default(), optimize)
+                    .unwrap_or_else(|e| {
+                        eprintln!("ERROR: {e}");
+                        std::process::exit(1);
+                    });
             #[cfg(windows)]
             {
                 let val = gpurustc_codegen::jit_exec_i64(&res, &fn_name, &fn_args)
@@ -647,18 +799,24 @@ fn main() {
                 } else if args[i] == "--iters" && i + 1 < args.len() {
                     iters = args[i + 1].parse().expect("usize iters");
                     i += 2;
-                } else if args[i] == "--backend" {
+                } else if args[i] == "--backend" || args[i] == "--gpus" {
                     i += 2;
+                } else if args[i] == "--verify-exec"
+                    || args[i].starts_with("--backend=")
+                    || args[i].starts_with("--gpus=")
+                {
+                    i += 1;
                 } else {
                     i += 1;
                 }
             }
             let src = std::fs::read(input).expect("read input");
             let (res, label, lex_ms, parse_ms, cg_ms) =
-                compile_bytes(&src, &backend, TargetAbi::host_default(), optimize).unwrap_or_else(|e| {
-                    eprintln!("ERROR: {e}");
-                    std::process::exit(1);
-                });
+                compile_bytes(&src, &backend, &gpu_spec, TargetAbi::host_default(), optimize)
+                    .unwrap_or_else(|e| {
+                        eprintln!("ERROR: {e}");
+                        std::process::exit(1);
+                    });
             let compile_ms = lex_ms + parse_ms + cg_ms;
             #[cfg(windows)]
             {
@@ -691,6 +849,7 @@ fn main() {
             let mut num_funcs = 5000usize;
             let mut dump_src: Option<PathBuf> = None;
             let compare_rustc = args.iter().any(|a| a == "--compare-rustc");
+            let verify_exec = args.iter().any(|a| a == "--verify-exec") || backend == "verify";
             for w in args.windows(2) {
                 if w[0] == "--funcs" {
                     num_funcs = w[1].parse().unwrap_or(5000);
@@ -705,12 +864,22 @@ fn main() {
             let lines = src.lines().count();
             let bytes = src.len();
             let mb = bytes as f64 / (1024.0 * 1024.0);
-            let (res, label, lex_ms, parse_ms, cg_ms) =
-                compile_bytes(src.as_bytes(), &backend, TargetAbi::host_default(), optimize)
-                    .unwrap_or_else(|e| {
-                        eprintln!("ERROR: {e}");
-                        std::process::exit(1);
-                    });
+            let pool = init_gpu_for_backend(&backend, &gpu_spec).unwrap_or_else(|e| {
+                eprintln!("ERROR: {e}");
+                std::process::exit(1);
+            });
+            let gpu_count = pool.as_ref().map(|p| p.device_count()).unwrap_or(0);
+            let (res, label, lex_ms, parse_ms, cg_ms) = compile_bytes_with_pool(
+                src.as_bytes(),
+                &backend,
+                pool.as_ref(),
+                TargetAbi::host_default(),
+                optimize,
+            )
+            .unwrap_or_else(|e| {
+                eprintln!("ERROR: {e}");
+                std::process::exit(1);
+            });
             let total_ms = lex_ms + parse_ms + cg_ms;
             let total_s = (total_ms / 1000.0).max(1e-9);
             let kloc_s = (lines as f64 / 1000.0) / total_s;
@@ -738,6 +907,47 @@ fn main() {
                 res.code.len(),
                 res.metas.len()
             );
+
+            if verify_exec {
+                if let Err(e) = verify_bench_execution(&res, num_funcs, gpu_count) {
+                    eprintln!("ERROR (--verify-exec): {e}");
+                    std::process::exit(1);
+                }
+            }
+
+            if backend == "verify" {
+                if let Some(ref p) = pool {
+                    if p.device_count() > 1 {
+                        match p.compile_source_multi_gpu_e2e(
+                            src.as_bytes(),
+                            TargetAbi::host_default(),
+                        ) {
+                            Ok(Some((e2e_res, e2e_lex_ms, e2e_parse_ms, e2e_cg_ms))) => {
+                                println!(
+                                    "  [VERIFY-E2E] GPU ({}) [100% VRAM E2E]: lex={e2e_lex_ms:.2} ms parse={e2e_parse_ms:.2} ms codegen={e2e_cg_ms:.2} ms",
+                                    p.label()
+                                );
+                                if let Err(e) =
+                                    verify_bench_execution(&e2e_res, num_funcs, p.device_count())
+                                {
+                                    eprintln!("ERROR (multi-GPU E2E verify): {e}");
+                                    std::process::exit(1);
+                                }
+                            }
+                            Ok(None) => {
+                                eprintln!(
+                                    "ERROR (multi-GPU E2E verify): E2E fast path returned None for benchmark source"
+                                );
+                                std::process::exit(1);
+                            }
+                            Err(e) => {
+                                eprintln!("ERROR (multi-GPU E2E verify): {e}");
+                                std::process::exit(1);
+                            }
+                        }
+                    }
+                }
+            }
 
             if compare_rustc {
                 match run_compare_rustc(&src, &label, num_funcs, lines, mb, total_ms) {
@@ -767,127 +977,252 @@ fn main() {
                 std::process::exit(1);
             }
 
-            let mut buf: Vec<u8> = Vec::new();
-            let mut total_lines: usize = 0;
-            for (idx, path) in rs_files.iter().enumerate() {
-                let data = std::fs::read(path).unwrap_or_else(|e| {
-                    eprintln!("ERROR: failed to read {}: {e}", path.display());
-                    std::process::exit(1);
-                });
-                total_lines += data.iter().filter(|&&b| b == b'\n').count();
-                if !data.is_empty() && *data.last().unwrap() != b'\n' {
-                    total_lines += 1;
-                }
-                if idx > 0 {
-                    buf.push(b'\n');
-                }
-                buf.extend_from_slice(&data);
-            }
-
-            let gpu = init_gpu_for_backend(&backend).unwrap_or_else(|e| {
+            let pool = init_gpu_for_backend(&backend, &gpu_spec).unwrap_or_else(|e| {
                 eprintln!("ERROR: {e}");
                 std::process::exit(1);
             });
 
-            let (total_tokens, fn_count, struct_count, impl_count, lex_ms, tok_ms, label) =
-                if let Some(ref g) = gpu {
-                    if backend == "verify" {
+            let multi_gpu = pool.as_ref().map(|p| p.device_count() > 1).unwrap_or(false);
+            let mut total_lines: usize = 0;
+            let (total_bytes, total_tokens, fn_count, struct_count, impl_count, lex_ms, tok_ms, label) =
+                if multi_gpu {
+                    let p = pool.as_ref().unwrap();
+                    let mut files: Vec<(PathBuf, Vec<u8>)> = Vec::with_capacity(rs_files.len());
+                    for path in &rs_files {
+                        let data = std::fs::read(path).unwrap_or_else(|e| {
+                            eprintln!("ERROR: failed to read {}: {e}", path.display());
+                            std::process::exit(1);
+                        });
+                        total_lines += data.iter().filter(|&&b| b == b'\n').count();
+                        if !data.is_empty() && *data.last().unwrap() != b'\n' {
+                            total_lines += 1;
+                        }
+                        files.push((path.clone(), data));
+                    }
+                    let mut shards = partition_files_balanced(&files, p.device_count());
+                    drop(files);
+                    shards.retain(|s| !s.is_empty());
+                    let total_bytes: usize = shards.iter().map(|s| s.len()).sum();
+
+                    if shards.is_empty() {
+                        (
+                            0usize,
+                            0usize,
+                            0usize,
+                            0usize,
+                            0usize,
+                            0.0,
+                            0.0,
+                            format!("GPU ({}) [empty corpus]", p.label()),
+                        )
+                    } else if backend == "verify" {
                         let t_lex = Instant::now();
-                        let (states, gpu_stats) =
-                            g.corpus_lex_and_count_gpu(&buf).unwrap_or_else(|e| {
-                                eprintln!("ERROR: GPU DFA lex+stats failed: {e}");
+                        let shard_results = p
+                            .corpus_lex_and_count_multi_gpu(&shards)
+                            .unwrap_or_else(|e| {
+                                eprintln!("ERROR: multi-GPU DFA lex+stats failed: {e}");
                                 std::process::exit(1);
                             });
                         let lex_ms = t_lex.elapsed().as_secs_f64() * 1000.0;
 
-                        let cpu_states = dfa_monoid_scan_states(&buf);
-                        if states != cpu_states {
-                            let mismatch_pos = states
-                                .iter()
-                                .zip(cpu_states.iter())
-                                .position(|(a, b)| a != b)
-                                .unwrap_or(states.len().min(cpu_states.len()));
+                        if shard_results.len() != shards.len() {
                             eprintln!(
-                                "ERROR: GPU DFA states != CPU oracle at byte {mismatch_pos} (gpu={:?}, cpu={:?})",
-                                states.get(mismatch_pos),
-                                cpu_states.get(mismatch_pos)
+                                "ERROR: multi-GPU shard count mismatch (got {}, expected {})",
+                                shard_results.len(),
+                                shards.len()
                             );
                             std::process::exit(1);
                         }
 
-                        let t_tok = Instant::now();
-                        let cpu_stats = gpurustc_lexer::dfa_token_stats(&buf, &cpu_states);
-                        let tok_ms = t_tok.elapsed().as_secs_f64() * 1000.0;
-                        if gpu_stats != cpu_stats {
-                            eprintln!(
-                                "ERROR: GPU token stats {:?} != CPU DFA reference {:?}",
-                                gpu_stats, cpu_stats
-                            );
-                            std::process::exit(1);
+                        let mut sum_stats = [0u64; 4];
+                        let mut tok_ms = 0.0f64;
+                        for (shard_idx, (shard, (states, gpu_stats))) in
+                            shards.iter().zip(shard_results.into_iter()).enumerate()
+                        {
+                            let cpu_states = dfa_monoid_scan_states(shard);
+                            if states != cpu_states {
+                                let mismatch_pos = states
+                                    .iter()
+                                    .zip(cpu_states.iter())
+                                    .position(|(a, b)| a != b)
+                                    .unwrap_or(states.len().min(cpu_states.len()));
+                                eprintln!(
+                                    "ERROR: GPU DFA states != CPU oracle in shard {shard_idx} at byte {mismatch_pos} (gpu={:?}, cpu={:?})",
+                                    states.get(mismatch_pos),
+                                    cpu_states.get(mismatch_pos)
+                                );
+                                std::process::exit(1);
+                            }
+
+                            let t_tok = Instant::now();
+                            let cpu_stats = gpurustc_lexer::dfa_token_stats(shard, &cpu_states);
+                            tok_ms += t_tok.elapsed().as_secs_f64() * 1000.0;
+                            if gpu_stats != cpu_stats {
+                                eprintln!(
+                                    "ERROR: GPU token stats {:?} != CPU DFA reference {:?} in shard {shard_idx}",
+                                    gpu_stats, cpu_stats
+                                );
+                                std::process::exit(1);
+                            }
+                            for k in 0..4 {
+                                sum_stats[k] += gpu_stats[k];
+                            }
                         }
 
                         (
-                            gpu_stats[0] as usize,
-                            gpu_stats[1] as usize,
-                            gpu_stats[2] as usize,
-                            gpu_stats[3] as usize,
+                            total_bytes,
+                            sum_stats[0] as usize,
+                            sum_stats[1] as usize,
+                            sum_stats[2] as usize,
+                            sum_stats[3] as usize,
                             lex_ms,
                             tok_ms,
-                            format!("GPU ({}) [VERIFIED byte-for-byte + stats vs CPU]", g.device_name),
+                            format!(
+                                "GPU ({}) [VERIFIED byte-for-byte + stats vs CPU]",
+                                p.label()
+                            ),
                         )
                     } else {
-                        // Fast path: 3-pass DFA + k_token_stats_gpu entirely in VRAM
-                        // (zero per-byte states D2H, zero CPU token scan).
                         let t_gpu = Instant::now();
-                        let stats = g.corpus_stats_only_gpu(&buf).unwrap_or_else(|e| {
-                            eprintln!("ERROR: GPU corpus stats failed: {e}");
+                        let stats = p.corpus_stats_multi_gpu(&shards).unwrap_or_else(|e| {
+                            eprintln!("ERROR: multi-GPU corpus stats failed: {e}");
                             std::process::exit(1);
                         });
                         let gpu_ms = t_gpu.elapsed().as_secs_f64() * 1000.0;
                         (
+                            total_bytes,
                             stats[0] as usize,
                             stats[1] as usize,
                             stats[2] as usize,
                             stats[3] as usize,
                             gpu_ms,
                             0.0,
-                            format!("GPU ({}) [VRAM stats, zero states D2H]", g.device_name),
+                            format!("GPU ({}) [VRAM stats, zero states D2H]", p.label()),
                         )
                     }
                 } else {
-                    let t_lex = Instant::now();
-                    let states = dfa_monoid_scan_states(&buf);
-                    let lex_ms = t_lex.elapsed().as_secs_f64() * 1000.0;
-
-                    let t_tok = Instant::now();
-                    let toks = tokens_from_states(&buf, &states);
-                    let tok_ms = t_tok.elapsed().as_secs_f64() * 1000.0;
-
-                    let mut fn_count = 0usize;
-                    let mut struct_count = 0usize;
-                    let mut impl_count = 0usize;
-                    for tok in &toks {
-                        if tok.kind == TokenKind::KwFn as u16 {
-                            fn_count += 1;
-                        } else if tok.kind == TokenKind::KwStruct as u16 {
-                            struct_count += 1;
-                        } else if tok.kind == TokenKind::KwImpl as u16 {
-                            impl_count += 1;
+                    let mut buf: Vec<u8> = Vec::new();
+                    for (idx, path) in rs_files.iter().enumerate() {
+                        let data = std::fs::read(path).unwrap_or_else(|e| {
+                            eprintln!("ERROR: failed to read {}: {e}", path.display());
+                            std::process::exit(1);
+                        });
+                        total_lines += data.iter().filter(|&&b| b == b'\n').count();
+                        if !data.is_empty() && *data.last().unwrap() != b'\n' {
+                            total_lines += 1;
                         }
+                        if idx > 0 {
+                            buf.push(b'\n');
+                        }
+                        buf.extend_from_slice(&data);
                     }
-                    let total_tokens = toks.len().saturating_sub(1);
-                    (
-                        total_tokens,
-                        fn_count,
-                        struct_count,
-                        impl_count,
-                        lex_ms,
-                        tok_ms,
-                        "CPU-oracle".to_string(),
-                    )
+                    let total_bytes = buf.len();
+
+                    if let Some(ref p) = pool {
+                        let g = p.primary();
+                        if backend == "verify" {
+                            let t_lex = Instant::now();
+                            let (states, gpu_stats) =
+                                g.corpus_lex_and_count_gpu(&buf).unwrap_or_else(|e| {
+                                    eprintln!("ERROR: GPU DFA lex+stats failed: {e}");
+                                    std::process::exit(1);
+                                });
+                            let lex_ms = t_lex.elapsed().as_secs_f64() * 1000.0;
+
+                            let cpu_states = dfa_monoid_scan_states(&buf);
+                            if states != cpu_states {
+                                let mismatch_pos = states
+                                    .iter()
+                                    .zip(cpu_states.iter())
+                                    .position(|(a, b)| a != b)
+                                    .unwrap_or(states.len().min(cpu_states.len()));
+                                eprintln!(
+                                    "ERROR: GPU DFA states != CPU oracle at byte {mismatch_pos} (gpu={:?}, cpu={:?})",
+                                    states.get(mismatch_pos),
+                                    cpu_states.get(mismatch_pos)
+                                );
+                                std::process::exit(1);
+                            }
+
+                            let t_tok = Instant::now();
+                            let cpu_stats = gpurustc_lexer::dfa_token_stats(&buf, &cpu_states);
+                            let tok_ms = t_tok.elapsed().as_secs_f64() * 1000.0;
+                            if gpu_stats != cpu_stats {
+                                eprintln!(
+                                    "ERROR: GPU token stats {:?} != CPU DFA reference {:?}",
+                                    gpu_stats, cpu_stats
+                                );
+                                std::process::exit(1);
+                            }
+
+                            (
+                                total_bytes,
+                                gpu_stats[0] as usize,
+                                gpu_stats[1] as usize,
+                                gpu_stats[2] as usize,
+                                gpu_stats[3] as usize,
+                                lex_ms,
+                                tok_ms,
+                                format!(
+                                    "GPU ({}) [VERIFIED byte-for-byte + stats vs CPU]",
+                                    p.label()
+                                ),
+                            )
+                        } else {
+                            // Fast path: 3-pass DFA + k_token_stats_gpu entirely in VRAM
+                            // (zero per-byte states D2H, zero CPU token scan).
+                            let t_gpu = Instant::now();
+                            let stats = g.corpus_stats_only_gpu(&buf).unwrap_or_else(|e| {
+                                eprintln!("ERROR: GPU corpus stats failed: {e}");
+                                std::process::exit(1);
+                            });
+                            let gpu_ms = t_gpu.elapsed().as_secs_f64() * 1000.0;
+                            (
+                                total_bytes,
+                                stats[0] as usize,
+                                stats[1] as usize,
+                                stats[2] as usize,
+                                stats[3] as usize,
+                                gpu_ms,
+                                0.0,
+                                format!("GPU ({}) [VRAM stats, zero states D2H]", p.label()),
+                            )
+                        }
+                    } else {
+                        let t_lex = Instant::now();
+                        let states = dfa_monoid_scan_states(&buf);
+                        let lex_ms = t_lex.elapsed().as_secs_f64() * 1000.0;
+
+                        let t_tok = Instant::now();
+                        let toks = tokens_from_states(&buf, &states);
+                        let tok_ms = t_tok.elapsed().as_secs_f64() * 1000.0;
+
+                        let mut fn_count = 0usize;
+                        let mut struct_count = 0usize;
+                        let mut impl_count = 0usize;
+                        for tok in &toks {
+                            if tok.kind == TokenKind::KwFn as u16 {
+                                fn_count += 1;
+                            } else if tok.kind == TokenKind::KwStruct as u16 {
+                                struct_count += 1;
+                            } else if tok.kind == TokenKind::KwImpl as u16 {
+                                impl_count += 1;
+                            }
+                        }
+                        let total_tokens = toks.len().saturating_sub(1);
+                        (
+                            total_bytes,
+                            total_tokens,
+                            fn_count,
+                            struct_count,
+                            impl_count,
+                            lex_ms,
+                            tok_ms,
+                            "CPU-oracle".to_string(),
+                        )
+                    }
                 };
 
-            let total_bytes = buf.len();
             let mb = total_bytes as f64 / (1024.0 * 1024.0);
             let lex_s = (lex_ms / 1000.0).max(1e-9);
             let total_ms = lex_ms + tok_ms;
@@ -942,8 +1277,13 @@ fn main() {
                 } else if args[i] == "--emit" && i + 1 < args.len() {
                     emit_fmt = args[i + 1].to_lowercase();
                     i += 2;
-                } else if args[i] == "--backend" {
+                } else if args[i] == "--backend" || args[i] == "--gpus" {
                     i += 2;
+                } else if args[i] == "--verify-exec"
+                    || args[i].starts_with("--backend=")
+                    || args[i].starts_with("--gpus=")
+                {
+                    i += 1;
                 } else {
                     i += 1;
                 }
@@ -977,7 +1317,7 @@ fn main() {
             }
             let parse_ms = t_parse.elapsed().as_secs_f64() * 1000.0;
 
-            let (res, label, cg_ms) = codegen_mir_module(&module, &backend, abi)
+            let (res, label, cg_ms) = codegen_mir_module(&module, &backend, &gpu_spec, abi)
                 .unwrap_or_else(|e| {
                     eprintln!("CODEGEN ERROR: {e}");
                     std::process::exit(1);
@@ -1088,5 +1428,60 @@ mod tests {
         assert!(table.contains("rustc -O0"));
         assert!(table.contains("rustc -O3"));
         assert!(table.contains("x"));
+    }
+
+    #[test]
+    fn test_partition_files_balanced_largest_first_and_separators() {
+        let files = vec![
+            (PathBuf::from("e.rs"), vec![b'e'; 10]),
+            (PathBuf::from("a.rs"), vec![b'a'; 100]),
+            (PathBuf::from("b.rs"), vec![b'b'; 50]),
+            (PathBuf::from("c.rs"), vec![b'c'; 40]),
+            (PathBuf::from("d.rs"), vec![b'd'; 20]),
+        ];
+        // Largest-first placement across 2 shards (with '\n' separators):
+        //   100 -> s0 (100)
+        //    50 -> s1 (50)
+        //    40 -> s1 (50 + 1 + 40 = 91)
+        //    20 -> s1 (91 + 1 + 20 = 112)
+        //    10 -> s0 (100 + 1 + 10 = 111)
+        let shards = partition_files_balanced(&files, 2);
+        assert_eq!(shards.len(), 2);
+        assert_eq!(shards[0].len(), 111);
+        assert_eq!(shards[1].len(), 112);
+        assert_eq!(shards[0][100], b'\n');
+        assert_eq!(shards[1][50], b'\n');
+        assert_eq!(shards[1][91], b'\n');
+
+        // k == 0 clamps to 1 shard; empty input yields k empty shards.
+        let single = partition_files_balanced(&files, 0);
+        assert_eq!(single.len(), 1);
+        assert_eq!(single[0].len(), 220 + 4);
+        let empty = partition_files_balanced(&[], 3);
+        assert_eq!(empty.len(), 3);
+        assert!(empty.iter().all(|s| s.is_empty()));
+    }
+
+    #[test]
+    fn test_expected_bench_val_and_verify_bench_execution() {
+        // idx=0 -> k=3, a=13, b=42:
+        //   acc = 16 + (42^0+13) + (42^1+13) + (42^2+13) + (42^3+13)
+        //       = 16 + 55 + 56 + 53 + 54 = 234
+        assert_eq!(expected_bench_val(0, 13, 42), 234);
+        assert_eq!(sample_bench_indices(0), Vec::<usize>::new());
+        assert_eq!(sample_bench_indices(1), vec![0]);
+        assert_eq!(sample_bench_indices(2), vec![0, 1]);
+        let s100 = sample_bench_indices(100);
+        assert_eq!(s100.len(), 8);
+        assert!(s100.iter().all(|&idx| idx < 100));
+
+        // Verify CPU-compiled benchmark source matches oracle via verify_bench_execution.
+        let num_funcs = 16usize;
+        let src = generate_bench_source(num_funcs);
+        let (res, label, _, _, _) =
+            compile_bytes(src.as_bytes(), "cpu", "auto", TargetAbi::host_default(), true)
+                .expect("CPU compile of bench source");
+        assert_eq!(label, "CPU-oracle");
+        verify_bench_execution(&res, num_funcs, 0).expect("bench exec oracle verify");
     }
 }

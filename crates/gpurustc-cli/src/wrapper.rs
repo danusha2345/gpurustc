@@ -24,9 +24,27 @@ use std::process::{Command, Stdio};
 use std::time::Instant;
 
 use gpurustc_codegen::{optimize_mir_module, write_coff_x64, write_elf64_x86_64};
-use gpurustc_ir::TargetAbi;
+use gpurustc_cuda::GpuCompilerContext;
+use gpurustc_ir::{CodegenResult, TargetAbi};
 
-use crate::{codegen_mir_module, mir_import};
+use crate::{codegen_mir_module, find_kernel_binary, mir_import, verify_gpu_vs_cpu_codegen};
+
+/// Deterministically map a crate name to a GPU index in `0..device_count`
+/// using 64-bit FNV-1a hashing so parallel `cargo build -j N` spreads crates
+/// across all available GPUs.
+pub(crate) fn select_gpu_for_crate(crate_name: &str, device_count: i32) -> i32 {
+    if device_count <= 1 {
+        return 0;
+    }
+    const FNV_OFFSET_BASIS: u64 = 0xcbf29ce484222325;
+    const FNV_PRIME: u64 = 0x100000001b3;
+    let mut hash = FNV_OFFSET_BASIS;
+    for &b in crate_name.as_bytes() {
+        hash ^= b as u64;
+        hash = hash.wrapping_mul(FNV_PRIME);
+    }
+    (hash % (device_count as u64)) as i32
+}
 
 /// Returns `true` if `arg` points to a `rustc` executable (`rustc` or `rustc.exe`).
 pub fn is_rustc_binary(arg: &str) -> bool {
@@ -1030,7 +1048,52 @@ fn try_offload_mir(rustc_path: &str, rustc_args: &[String]) {
     let mir_parse_ms = t_parse.elapsed().as_secs_f64() * 1000.0;
 
     let abi = TargetAbi::host_default();
-    match codegen_mir_module(&module, &backend, abi) {
+    let raw_gpu_spec = std::env::var("GPURUSTC_GPUS")
+        .ok()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty());
+    let use_auto_spread = match raw_gpu_spec.as_deref() {
+        None => true,
+        Some(s) => s.eq_ignore_ascii_case("auto") || s.eq_ignore_ascii_case("all"),
+    };
+
+    let codegen_out: Result<(CodegenResult, String, f64), String> =
+        if backend != "cpu" && use_auto_spread {
+            match GpuCompilerContext::device_count() {
+                Ok(count) if count > 1 => {
+                    let idx = select_gpu_for_crate(&crate_name, count);
+                    let kernel_path = find_kernel_binary();
+                    match GpuCompilerContext::try_new_on_device(&kernel_path, idx) {
+                        Ok(ctx) => {
+                            let t0 = Instant::now();
+                            let res = ctx.codegen_module_gpu(&module, abi).and_then(|gres| {
+                                if backend == "verify" {
+                                    verify_gpu_vs_cpu_codegen(&module, &gres, abi)?;
+                                }
+                                Ok(gres)
+                            });
+                            let cg_ms = t0.elapsed().as_secs_f64() * 1000.0;
+                            let label =
+                                format!("GPU ({} [GPU {}])", ctx.device_name, ctx.device_index);
+                            res.map(|r| (r, label, cg_ms))
+                        }
+                        Err(e) if backend == "gpu" || backend == "verify" => {
+                            Err(format!("GPU {idx} requested but unavailable: {e}"))
+                        }
+                        Err(_) => codegen_mir_module(&module, &backend, "auto", abi),
+                    }
+                }
+                _ => {
+                    let spec = raw_gpu_spec.as_deref().unwrap_or("auto");
+                    codegen_mir_module(&module, &backend, spec, abi)
+                }
+            }
+        } else {
+            let spec = raw_gpu_spec.as_deref().unwrap_or("auto");
+            codegen_mir_module(&module, &backend, spec, abi)
+        };
+
+    match codegen_out {
         Ok((res, label, cg_ms)) => {
             let mut offloaded_names = Vec::new();
             let mut code_bytes = 0usize;
@@ -1764,5 +1827,53 @@ fn main() {
         );
 
         let _ = std::fs::remove_dir_all(&work_dir);
+    }
+
+    #[test]
+    fn select_gpu_for_crate_is_deterministic_bounded_and_spreads() {
+        assert_eq!(select_gpu_for_crate("alpha", 0), 0);
+        assert_eq!(select_gpu_for_crate("alpha", -2), 0);
+        assert_eq!(select_gpu_for_crate("alpha", 1), 0);
+
+        let a1 = select_gpu_for_crate("serde_json", 2);
+        let a2 = select_gpu_for_crate("serde_json", 2);
+        assert_eq!(a1, a2);
+
+        let crates = [
+            "serde",
+            "serde_json",
+            "tokio",
+            "clap",
+            "regex",
+            "syn",
+            "quote",
+            "proc_macro2",
+            "anyhow",
+            "thiserror",
+            "bytes",
+            "hyper",
+            "axum",
+            "tracing",
+            "futures",
+            "rand",
+            "log",
+            "rayon",
+            "crossbeam",
+            "hashbrown",
+        ];
+
+        let mut seen_2 = [false; 2];
+        let mut seen_4 = [false; 4];
+        for name in &crates {
+            let g2 = select_gpu_for_crate(name, 2);
+            assert!((0..2).contains(&g2), "out of range GPU index {g2} for {name}");
+            seen_2[g2 as usize] = true;
+
+            let g4 = select_gpu_for_crate(name, 4);
+            assert!((0..4).contains(&g4), "out of range GPU index {g4} for {name}");
+            seen_4[g4 as usize] = true;
+        }
+        assert!(seen_2.iter().all(|&s| s), "expected crates to spread across 2 GPUs");
+        assert!(seen_4.iter().all(|&s| s), "expected crates to spread across 4 GPUs");
     }
 }

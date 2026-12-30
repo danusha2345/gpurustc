@@ -31,11 +31,16 @@ struct CudaApi {
     cu_device_get_name: unsafe extern "C" fn(*mut c_char, c_int, CuDevice) -> CuResult,
     cu_ctx_create: unsafe extern "C" fn(*mut CuContext, c_uint, CuDevice) -> CuResult,
     cu_ctx_destroy: unsafe extern "C" fn(CuContext) -> CuResult,
+    cu_ctx_set_current: unsafe extern "C" fn(CuContext) -> CuResult,
     cu_module_load_data: unsafe extern "C" fn(*mut CuModule, *const c_void) -> CuResult,
     cu_module_unload: unsafe extern "C" fn(CuModule) -> CuResult,
     cu_module_get_function: unsafe extern "C" fn(*mut CuFunction, CuModule, *const c_char) -> CuResult,
     cu_mem_alloc: unsafe extern "C" fn(*mut CuDevicePtr, usize) -> CuResult,
     cu_mem_free: unsafe extern "C" fn(CuDevicePtr) -> CuResult,
+    #[allow(dead_code)]
+    cu_mem_host_alloc: Option<unsafe extern "C" fn(*mut *mut c_void, usize, c_uint) -> CuResult>,
+    #[allow(dead_code)]
+    cu_mem_free_host: Option<unsafe extern "C" fn(*mut c_void) -> CuResult>,
     cu_memcpy_htod: unsafe extern "C" fn(CuDevicePtr, *const c_void, usize) -> CuResult,
     cu_memcpy_dtoh: unsafe extern "C" fn(*mut c_void, CuDevicePtr, usize) -> CuResult,
     cu_launch_kernel: unsafe extern "C" fn(
@@ -62,6 +67,17 @@ unsafe fn load_cuda_api() -> Result<CudaApi, String> {
             unsafe { core::mem::transmute(p) }
         }};
     }
+    macro_rules! sym_opt {
+        ($name:literal) => {{
+            let cname = CString::new($name).unwrap();
+            let p = unsafe { GetProcAddress(h, cname.as_ptr()) };
+            if p.is_null() {
+                None
+            } else {
+                Some(unsafe { core::mem::transmute(p) })
+            }
+        }};
+    }
     Ok(CudaApi {
         cu_init: sym!("cuInit"),
         cu_device_get_count: sym!("cuDeviceGetCount"),
@@ -69,11 +85,14 @@ unsafe fn load_cuda_api() -> Result<CudaApi, String> {
         cu_device_get_name: sym!("cuDeviceGetName"),
         cu_ctx_create: sym!("cuCtxCreate_v2"),
         cu_ctx_destroy: sym!("cuCtxDestroy_v2"),
+        cu_ctx_set_current: sym!("cuCtxSetCurrent"),
         cu_module_load_data: sym!("cuModuleLoadData"),
         cu_module_unload: sym!("cuModuleUnload"),
         cu_module_get_function: sym!("cuModuleGetFunction"),
         cu_mem_alloc: sym!("cuMemAlloc_v2"),
         cu_mem_free: sym!("cuMemFree_v2"),
+        cu_mem_host_alloc: sym_opt!("cuMemHostAlloc"),
+        cu_mem_free_host: sym_opt!("cuMemFreeHost"),
         cu_memcpy_htod: sym!("cuMemcpyHtoD_v2"),
         cu_memcpy_dtoh: sym!("cuMemcpyDtoH_v2"),
         cu_launch_kernel: sym!("cuLaunchKernel"),
@@ -90,6 +109,14 @@ unsafe fn load_cuda_api() -> Result<CudaApi, String> {
             unsafe { core::mem::transmute(p) }
         }};
     }
+    macro_rules! sym_opt {
+        ($name:literal) => {{
+            match unsafe { lib.symbol(concat!($name, "\0").as_bytes()) } {
+                Ok(p) => Some(unsafe { core::mem::transmute(p) }),
+                Err(_) => None,
+            }
+        }};
+    }
     Ok(CudaApi {
         cu_init: sym!("cuInit"),
         cu_device_get_count: sym!("cuDeviceGetCount"),
@@ -97,11 +124,14 @@ unsafe fn load_cuda_api() -> Result<CudaApi, String> {
         cu_device_get_name: sym!("cuDeviceGetName"),
         cu_ctx_create: sym!("cuCtxCreate_v2"),
         cu_ctx_destroy: sym!("cuCtxDestroy_v2"),
+        cu_ctx_set_current: sym!("cuCtxSetCurrent"),
         cu_module_load_data: sym!("cuModuleLoadData"),
         cu_module_unload: sym!("cuModuleUnload"),
         cu_module_get_function: sym!("cuModuleGetFunction"),
         cu_mem_alloc: sym!("cuMemAlloc_v2"),
         cu_mem_free: sym!("cuMemFree_v2"),
+        cu_mem_host_alloc: sym_opt!("cuMemHostAlloc"),
+        cu_mem_free_host: sym_opt!("cuMemFreeHost"),
         cu_memcpy_htod: sym!("cuMemcpyHtoD_v2"),
         cu_memcpy_dtoh: sym!("cuMemcpyDtoH_v2"),
         cu_launch_kernel: sym!("cuLaunchKernel"),
@@ -136,13 +166,44 @@ pub struct GpuCompilerContext {
     k_compact_code_copy: Option<CuFunction>,
     k_mir_x86: CuFunction,
     k_mir_x86_small: CuFunction,
+    pub device_index: i32,
     pub device_name: String,
 }
 
+// SAFETY: A CUDA context is not permanently bound to its creating host thread.
+// Moving `GpuCompilerContext` across threads is safe because every CUDA method
+// and `Drop` explicitly calls `bind_current()` (`cuCtxSetCurrent(self.ctx)`).
+// `GpuCompilerContext` intentionally remains `!Sync`: never share a single
+// `&GpuCompilerContext` concurrently across multiple threads.
+unsafe impl Send for GpuCompilerContext {}
+
 impl GpuCompilerContext {
+    /// Query the number of visible CUDA devices via `cuInit(0)` and `cuDeviceGetCount`.
+    pub fn device_count() -> Result<i32, String> {
+        unsafe {
+            let api = load_cuda_api()?;
+            let rc = (api.cu_init)(0);
+            if rc != 0 {
+                return Err(format!("cuInit failed (rc={rc})"));
+            }
+            let mut count = 0;
+            let rc = (api.cu_device_get_count)(&mut count);
+            if rc != 0 {
+                return Err(format!("cuDeviceGetCount failed (rc={rc})"));
+            }
+            Ok(count)
+        }
+    }
+
     /// Initialize CUDA device 0 and load a `.fatbin` (precompiled SASS + PTX fallback)
     /// or `.ptx` kernel module.
     pub fn try_new(kernel_path: &Path) -> Result<Self, String> {
+        Self::try_new_on_device(kernel_path, 0)
+    }
+
+    /// Initialize a specific CUDA device index and load a `.fatbin` (precompiled SASS +
+    /// PTX fallback) or `.ptx` kernel module.
+    pub fn try_new_on_device(kernel_path: &Path, device_index: i32) -> Result<Self, String> {
         let mut kernel_bytes = std::fs::read(kernel_path)
             .map_err(|e| format!("failed to read kernel module {}: {e}", kernel_path.display()))?;
         let is_binary_module = kernel_path
@@ -164,8 +225,14 @@ impl GpuCompilerContext {
             let mut count = 0;
             let rc = (api.cu_device_get_count)(&mut count);
             if rc != 0 || count <= 0 { return Err(format!("no CUDA GPU available (rc={rc}, count={count})")); }
+            if device_index < 0 || device_index >= count {
+                return Err(format!(
+                    "CUDA device index {device_index} out of range (available: 0..{count})"
+                ));
+            }
             let mut dev = 0;
-            if (api.cu_device_get)(&mut dev, 0) != 0 { return Err("cuDeviceGet(0) failed".into()); }
+            let rc = (api.cu_device_get)(&mut dev, device_index);
+            if rc != 0 { return Err(format!("cuDeviceGet({device_index}) failed (rc={rc})")); }
             let mut name_buf = [0u8; 128];
             let _ = (api.cu_device_get_name)(name_buf.as_mut_ptr() as *mut c_char, 128, dev);
             let nul = name_buf.iter().position(|&b| b == 0).unwrap_or(128);
@@ -210,13 +277,25 @@ impl GpuCompilerContext {
                 k_compact_code_copy: get_fn("k_compact_code_copy").ok(),
                 k_mir_x86,
                 k_mir_x86_small,
-                api, ctx, module, device_name,
+                api, ctx, module, device_index, device_name,
             })
         }
     }
 
+    fn bind_current(&self) -> Result<(), String> {
+        let rc = unsafe { (self.api.cu_ctx_set_current)(self.ctx) };
+        if rc != 0 {
+            return Err(format!(
+                "cuCtxSetCurrent(device {}) failed (rc={rc})",
+                self.device_index
+            ));
+        }
+        Ok(())
+    }
+
     /// Run the 3-pass block-level shared-memory 9-state DFA monoid lexer on CUDA cores.
     pub fn dfa_lex_gpu(&self, src: &[u8]) -> Result<Vec<u8>, String> {
+        self.bind_current()?;
         let n = src.len();
         if n == 0 { return Ok(Vec::new()); }
         let n_u32 = n as u32;
@@ -303,6 +382,7 @@ impl GpuCompilerContext {
         src: &[u8],
         copy_states_dtoh: bool,
     ) -> Result<(Vec<u8>, [u64; 4]), String> {
+        self.bind_current()?;
         let n = src.len();
         if n == 0 {
             return Ok((Vec::new(), [0u64; 4]));
@@ -442,6 +522,7 @@ impl GpuCompilerContext {
     /// Returns sorted `(start_byte, end_byte)` pairs (inclusive of closing `}`),
     /// where `start_byte` points directly to the `fn` keyword.
     pub fn find_fn_spans_gpu(&self, src: &[u8]) -> Result<Vec<(u32, u32)>, String> {
+        self.bind_current()?;
         let n = src.len();
         if n == 0 {
             return Ok(Vec::new());
@@ -766,6 +847,7 @@ impl GpuCompilerContext {
 
     /// Compile all functions in a `MirModule` in parallel on CUDA cores (1 thread per function).
     pub fn codegen_module_gpu(&self, module: &MirModule, abi: TargetAbi) -> Result<CodegenResult, String> {
+        self.bind_current()?;
         let nf = module.funcs.len();
         if nf == 0 {
             return Ok(CodegenResult { abi, func_names: Vec::new(), metas: Vec::new(), code: Vec::new() });
@@ -859,6 +941,7 @@ impl GpuCompilerContext {
         src: &[u8],
         abi: TargetAbi,
     ) -> Result<Option<(CodegenResult, f64, f64, f64)>, String> {
+        self.bind_current()?;
         let n = src.len();
         if n == 0 {
             return Ok(Some((
@@ -1447,9 +1530,540 @@ fn extract_fn_name_from_start(src: &[u8], start: u32) -> Option<String> {
 impl Drop for GpuCompilerContext {
     fn drop(&mut self) {
         unsafe {
+            let _ = (self.api.cu_ctx_set_current)(self.ctx);
             let _ = (self.api.cu_module_unload)(self.module);
             let _ = (self.api.cu_ctx_destroy)(self.ctx);
         }
+    }
+}
+
+/// Parse a user GPU selector string (`""`, `"auto"`, `"all"`, `"0"`, `"0,1"`, `"1,0,1"`)
+/// into deduplicated device indices in order, validating `0 <= idx < available`.
+pub(crate) fn parse_gpu_spec(gpu_spec: &str, available: i32) -> Result<Vec<i32>, String> {
+    if available <= 0 {
+        return Err(format!("no CUDA GPU available (available={available})"));
+    }
+    let trimmed = gpu_spec.trim();
+    if trimmed.is_empty()
+        || trimmed.eq_ignore_ascii_case("auto")
+        || trimmed.eq_ignore_ascii_case("all")
+    {
+        return Ok((0..available).collect());
+    }
+    let mut indices = Vec::new();
+    for part in trimmed.split(',') {
+        let tok = part.trim();
+        if tok.is_empty() {
+            return Err(format!("invalid GPU spec {gpu_spec:?}: empty device index"));
+        }
+        let idx: i32 = tok.parse().map_err(|_| {
+            format!("invalid GPU spec {gpu_spec:?}: {tok:?} is not a valid device index")
+        })?;
+        if idx < 0 || idx >= available {
+            return Err(format!(
+                "GPU index {idx} out of range (available: 0..{available})"
+            ));
+        }
+        if !indices.contains(&idx) {
+            indices.push(idx);
+        }
+    }
+    if indices.is_empty() {
+        return Err(format!("invalid GPU spec {gpu_spec:?}: no device indices specified"));
+    }
+    Ok(indices)
+}
+
+#[inline]
+fn is_top_level_fn_line_start(src: &[u8], pos: usize) -> bool {
+    pos > 0
+        && pos < src.len()
+        && src[pos - 1] == b'\n'
+        && (src[pos..].starts_with(b"pub fn ") || src[pos..].starts_with(b"fn "))
+}
+
+/// Split Rust source bytes into `k` contiguous slices at top-level `\npub fn ` or `\nfn `
+/// boundaries near `i * src.len() / k` (`i = 1..k`).
+/// Returns `None` if `k - 1` strictly ordered boundaries cannot be found.
+pub(crate) fn split_source_at_fn_boundaries(src: &[u8], k: usize) -> Option<Vec<&[u8]>> {
+    if k <= 1 {
+        return Some(vec![src]);
+    }
+    let n = src.len();
+    if n == 0 {
+        return None;
+    }
+
+    let window = (n / k).max(1);
+    let mut splits = Vec::with_capacity(k - 1);
+    let mut prev = 0usize;
+
+    for i in 1..k {
+        let target = (i.saturating_mul(n)) / k;
+        let lo = (prev + 1).max(target.saturating_sub(window));
+        let hi = (n - 1).min(target.saturating_add(window));
+        if lo > hi {
+            return None;
+        }
+        let max_d = target.saturating_sub(lo).max(hi.saturating_sub(target));
+        let mut found = None;
+        for d in 0..=max_d {
+            if d == 0 {
+                if target >= lo && target <= hi && is_top_level_fn_line_start(src, target) {
+                    found = Some(target);
+                    break;
+                }
+                continue;
+            }
+            if target >= d {
+                let back = target - d;
+                if back >= lo && back <= hi && is_top_level_fn_line_start(src, back) {
+                    found = Some(back);
+                    break;
+                }
+            }
+            if let Some(fwd) = target.checked_add(d) {
+                if fwd >= lo && fwd <= hi && is_top_level_fn_line_start(src, fwd) {
+                    found = Some(fwd);
+                    break;
+                }
+            }
+        }
+        let pos = found?;
+        splits.push(pos);
+        prev = pos;
+    }
+
+    let mut shards = Vec::with_capacity(k);
+    let mut start = 0usize;
+    for end in splits {
+        shards.push(&src[start..end]);
+        start = end;
+    }
+    shards.push(&src[start..]);
+    Some(shards)
+}
+
+fn merge_codegen_results(abi: TargetAbi, shard_results: Vec<CodegenResult>) -> CodegenResult {
+    let total_fns: usize = shard_results.iter().map(|r| r.metas.len()).sum();
+    let total_code: usize = shard_results.iter().map(|r| (r.code.len() + 15) & !15).sum();
+    let mut func_names = Vec::with_capacity(total_fns);
+    let mut metas = Vec::with_capacity(total_fns);
+    let mut code = Vec::with_capacity(total_code);
+
+    let last_idx = shard_results.len().saturating_sub(1);
+    for (i, shard_res) in shard_results.into_iter().enumerate() {
+        let base = code.len() as u32;
+        for mut meta in shard_res.metas {
+            meta.code_offset += base;
+            metas.push(meta);
+        }
+        code.extend_from_slice(&shard_res.code);
+        if i < last_idx {
+            let pad = (16 - (code.len() % 16)) % 16;
+            if pad > 0 {
+                code.resize(code.len() + pad, 0u8);
+            }
+        }
+        func_names.extend(shard_res.func_names);
+    }
+
+    CodegenResult { abi, func_names, metas, code }
+}
+
+struct ExclusiveCtx<'a>(&'a GpuCompilerContext);
+
+impl<'a> ExclusiveCtx<'a> {
+    #[inline]
+    fn get(&self) -> &'a GpuCompilerContext {
+        self.0
+    }
+}
+
+// SAFETY: `GpuCompilerContext` is `Send + !Sync`, so `GpuCompilerPool` is `!Sync`.
+// Within `&self` pool methods no other thread holds `&GpuCompilerPool`, and each
+// scoped worker receives a unique `contexts[i]` reference and calls `bind_current()`.
+unsafe impl Send for ExclusiveCtx<'_> {}
+
+/// Multi-GPU compiler pool holding one isolated `GpuCompilerContext` per selected device.
+pub struct GpuCompilerPool {
+    contexts: Vec<GpuCompilerContext>,
+}
+
+impl GpuCompilerPool {
+    /// Discover CUDA devices, parse `gpu_spec`, and initialize one `GpuCompilerContext`
+    /// per selected device (in parallel when multiple devices are selected).
+    pub fn try_new(kernel_path: &Path, gpu_spec: &str) -> Result<Self, String> {
+        let available = GpuCompilerContext::device_count()?;
+        let indices = parse_gpu_spec(gpu_spec, available)?;
+        if indices.len() == 1 {
+            let ctx = GpuCompilerContext::try_new_on_device(kernel_path, indices[0])?;
+            return Ok(Self { contexts: vec![ctx] });
+        }
+        let results: Vec<Result<GpuCompilerContext, String>> = std::thread::scope(|s| {
+            let handles: Vec<_> = indices
+                .iter()
+                .map(|&idx| s.spawn(move || GpuCompilerContext::try_new_on_device(kernel_path, idx)))
+                .collect();
+            handles
+                .into_iter()
+                .map(|h| h.join().unwrap_or_else(|_| Err("GPU init thread panicked".into())))
+                .collect()
+        });
+        let mut contexts = Vec::with_capacity(results.len());
+        for r in results {
+            contexts.push(r?);
+        }
+        Ok(Self { contexts })
+    }
+
+    pub fn device_count(&self) -> usize {
+        self.contexts.len()
+    }
+
+    pub fn primary(&self) -> &GpuCompilerContext {
+        &self.contexts[0]
+    }
+
+    pub fn contexts(&self) -> &[GpuCompilerContext] {
+        &self.contexts
+    }
+
+    pub fn label(&self) -> String {
+        if self.contexts.len() == 1 {
+            return self.contexts[0].device_name.clone();
+        }
+        let first = &self.contexts[0].device_name;
+        if self.contexts.iter().all(|c| &c.device_name == first) {
+            format!("{}x {first}", self.contexts.len())
+        } else {
+            self.contexts
+                .iter()
+                .map(|c| c.device_name.as_str())
+                .collect::<Vec<_>>()
+                .join(" + ")
+        }
+    }
+
+    /// Compile Rust source across all pool GPUs concurrently when `len >= 256 KB` and
+    /// clean top-level `fn` shard boundaries exist; otherwise delegates to device 0.
+    pub fn compile_source_multi_gpu_e2e(
+        &self,
+        src: &[u8],
+        abi: TargetAbi,
+    ) -> Result<Option<(CodegenResult, f64, f64, f64)>, String> {
+        if self.contexts.len() == 1 || src.len() < 262_144 {
+            return self.contexts[0].compile_source_gpu_e2e(src, abi);
+        }
+        let Some(shards) = split_source_at_fn_boundaries(src, self.contexts.len()) else {
+            return self.contexts[0].compile_source_gpu_e2e(src, abi);
+        };
+
+        let t_wall = std::time::Instant::now();
+        let results: Vec<Result<Option<(CodegenResult, f64, f64, f64)>, String>> =
+            std::thread::scope(|s| {
+                let handles: Vec<_> = self
+                    .contexts
+                    .iter()
+                    .zip(shards.iter())
+                    .map(|(ctx, &shard)| {
+                        let ectx = ExclusiveCtx(ctx);
+                        s.spawn(move || ectx.get().compile_source_gpu_e2e(shard, abi))
+                    })
+                    .collect();
+                handles
+                    .into_iter()
+                    .map(|h| {
+                        h.join()
+                            .unwrap_or_else(|_| Err("multi-GPU compile thread panicked".into()))
+                    })
+                    .collect()
+            });
+
+        let mut shard_codes = Vec::with_capacity(results.len());
+        let mut max_lex_ms = 0.0f64;
+        for r in results {
+            match r? {
+                Some((cr, lex_ms, _parse_ms, _cg_ms)) => {
+                    if lex_ms > max_lex_ms {
+                        max_lex_ms = lex_ms;
+                    }
+                    shard_codes.push(cr);
+                }
+                None => return Ok(None),
+            }
+        }
+        let merged = merge_codegen_results(abi, shard_codes);
+        let total_wall_ms = t_wall.elapsed().as_secs_f64() * 1000.0;
+        let lex_ms = max_lex_ms.min(total_wall_ms);
+        let cg_ms = (total_wall_ms - lex_ms).max(0.0);
+        Ok(Some((merged, lex_ms, 0.0, cg_ms)))
+    }
+
+    /// Run `corpus_stats_only_gpu` across pool GPUs concurrently and sum `[tokens, fn, struct, impl]`.
+    pub fn corpus_stats_multi_gpu(&self, shards: &[Vec<u8>]) -> Result<[u64; 4], String> {
+        if shards.is_empty() {
+            return Ok([0; 4]);
+        }
+        let workers = self.contexts.len().min(shards.len());
+        if workers == 1 {
+            let mut total = [0u64; 4];
+            for shard in shards {
+                let s = self.contexts[0].corpus_stats_only_gpu(shard)?;
+                for j in 0..4 {
+                    total[j] += s[j];
+                }
+            }
+            return Ok(total);
+        }
+
+        let results: Vec<Result<[u64; 4], String>> = std::thread::scope(|s| {
+            let handles: Vec<_> = self.contexts[..workers]
+                .iter()
+                .enumerate()
+                .map(|(w, ctx)| {
+                    let ectx = ExclusiveCtx(ctx);
+                    s.spawn(move || {
+                        let mut acc = [0u64; 4];
+                        let mut i = w;
+                        while i < shards.len() {
+                            let st = ectx.get().corpus_stats_only_gpu(&shards[i])?;
+                            for j in 0..4 {
+                                acc[j] += st[j];
+                            }
+                            i += workers;
+                        }
+                        Ok(acc)
+                    })
+                })
+                .collect();
+            handles
+                .into_iter()
+                .map(|h| {
+                    h.join()
+                        .unwrap_or_else(|_| Err("multi-GPU corpus stats thread panicked".into()))
+                })
+                .collect()
+        });
+
+        let mut total = [0u64; 4];
+        for r in results {
+            let st = r?;
+            for j in 0..4 {
+                total[j] += st[j];
+            }
+        }
+        Ok(total)
+    }
+
+    /// Run `corpus_lex_and_count_gpu` across pool GPUs concurrently, returning results
+    /// strictly in the original `shards` order `0..shards.len()`.
+    pub fn corpus_lex_and_count_multi_gpu(
+        &self,
+        shards: &[Vec<u8>],
+    ) -> Result<Vec<(Vec<u8>, [u64; 4])>, String> {
+        if shards.is_empty() {
+            return Ok(Vec::new());
+        }
+        let workers = self.contexts.len().min(shards.len());
+        if workers == 1 {
+            let mut out = Vec::with_capacity(shards.len());
+            for shard in shards {
+                out.push(self.contexts[0].corpus_lex_and_count_gpu(shard)?);
+            }
+            return Ok(out);
+        }
+
+        let results: Vec<Result<Vec<(usize, (Vec<u8>, [u64; 4]))>, String>> =
+            std::thread::scope(|s| {
+                let handles: Vec<_> = self.contexts[..workers]
+                    .iter()
+                    .enumerate()
+                    .map(|(w, ctx)| {
+                        let ectx = ExclusiveCtx(ctx);
+                        s.spawn(move || {
+                            let mut local = Vec::new();
+                            let mut i = w;
+                            while i < shards.len() {
+                                let res = ectx.get().corpus_lex_and_count_gpu(&shards[i])?;
+                                local.push((i, res));
+                                i += workers;
+                            }
+                            Ok(local)
+                        })
+                    })
+                    .collect();
+                handles
+                    .into_iter()
+                    .map(|h| {
+                        h.join().unwrap_or_else(|_| {
+                            Err("multi-GPU corpus lex thread panicked".into())
+                        })
+                    })
+                    .collect()
+            });
+
+        let mut ordered: Vec<Option<(Vec<u8>, [u64; 4])>> =
+            (0..shards.len()).map(|_| None).collect();
+        for r in results {
+            for (idx, val) in r? {
+                ordered[idx] = Some(val);
+            }
+        }
+        ordered
+            .into_iter()
+            .enumerate()
+            .map(|(i, opt)| opt.ok_or_else(|| format!("missing multi-GPU shard result {i}")))
+            .collect()
+    }
+
+    /// Codegen a `MirModule` across pool GPUs concurrently when `funcs.len() >= 128`
+    /// and the module contains no `MirOp::Call` (`op == 26`); otherwise delegates to device 0.
+    pub fn codegen_module_multi_gpu(
+        &self,
+        module: &MirModule,
+        abi: TargetAbi,
+    ) -> Result<CodegenResult, String> {
+        if self.contexts.len() == 1
+            || module.funcs.len() < 128
+            || module.insts.iter().any(|ins| ins.op == 26)
+        {
+            return self.contexts[0].codegen_module_gpu(module, abi);
+        }
+
+        let k = self.contexts.len();
+        let nf = module.funcs.len();
+        let base_chunk = nf / k;
+        let rem = nf % k;
+        let mut sub_modules = Vec::with_capacity(k);
+        let mut cursor = 0usize;
+        for i in 0..k {
+            let len = base_chunk + usize::from(i < rem);
+            let end = cursor + len;
+            let mut funcs = Vec::with_capacity(len);
+            let mut insts = Vec::new();
+            let mut func_names = Vec::with_capacity(len);
+            for fi in cursor..end {
+                let mut hdr = module.funcs[fi];
+                let src_start = hdr.inst_offset as usize;
+                let src_end = src_start.saturating_add(hdr.inst_count as usize);
+                if src_end > module.insts.len() {
+                    return Err(format!(
+                        "function {fi} inst slice {src_start}..{src_end} out of bounds (len={})",
+                        module.insts.len()
+                    ));
+                }
+                hdr.inst_offset = insts.len() as u32;
+                insts.extend_from_slice(&module.insts[src_start..src_end]);
+                funcs.push(hdr);
+                func_names.push(module.func_names.get(fi).cloned().unwrap_or_default());
+            }
+            sub_modules.push(MirModule { func_names, funcs, insts });
+            cursor = end;
+        }
+
+        let results: Vec<Result<CodegenResult, String>> = std::thread::scope(|s| {
+            let handles: Vec<_> = self
+                .contexts
+                .iter()
+                .zip(sub_modules.iter())
+                .map(|(ctx, sub_mod)| {
+                    let ectx = ExclusiveCtx(ctx);
+                    s.spawn(move || ectx.get().codegen_module_gpu(sub_mod, abi))
+                })
+                .collect();
+            handles
+                .into_iter()
+                .map(|h| {
+                    h.join()
+                        .unwrap_or_else(|_| Err("multi-GPU codegen thread panicked".into()))
+                })
+                .collect()
+        });
+
+        let mut shard_results = Vec::with_capacity(results.len());
+        for r in results {
+            shard_results.push(r?);
+        }
+        Ok(merge_codegen_results(abi, shard_results))
+    }
+}
+
+#[cfg(test)]
+mod pool_tests {
+    use super::*;
+
+    #[test]
+    fn parse_gpu_spec_handles_modes_dedup_and_errors() {
+        assert_eq!(parse_gpu_spec("", 3).unwrap(), vec![0, 1, 2]);
+        assert_eq!(parse_gpu_spec("  auto ", 2).unwrap(), vec![0, 1]);
+        assert_eq!(parse_gpu_spec("AUTO", 1).unwrap(), vec![0]);
+        assert_eq!(parse_gpu_spec("all", 4).unwrap(), vec![0, 1, 2, 3]);
+        assert_eq!(parse_gpu_spec("All", 2).unwrap(), vec![0, 1]);
+        assert_eq!(parse_gpu_spec("0", 2).unwrap(), vec![0]);
+        assert_eq!(parse_gpu_spec("1", 2).unwrap(), vec![1]);
+        assert_eq!(parse_gpu_spec("0,1", 2).unwrap(), vec![0, 1]);
+        assert_eq!(parse_gpu_spec("1, 0, 1", 3).unwrap(), vec![1, 0]);
+
+        assert!(parse_gpu_spec("auto", 0).is_err());
+        assert!(parse_gpu_spec("0", 0).is_err());
+        assert!(parse_gpu_spec("2", 2).is_err());
+        assert!(parse_gpu_spec("-1", 2).is_err());
+        assert!(parse_gpu_spec("0,,1", 2).is_err());
+        assert!(parse_gpu_spec("0,", 2).is_err());
+        assert!(parse_gpu_spec(",", 2).is_err());
+        assert!(parse_gpu_spec("gpu0", 2).is_err());
+        assert!(parse_gpu_spec("0,foo", 2).is_err());
+    }
+
+    #[test]
+    fn split_source_at_fn_boundaries_preserves_bytes_and_functions() {
+        let mut src = String::new();
+        let total_fns = 24usize;
+        for i in 0..total_fns {
+            let vis = if i % 2 == 0 { "pub " } else { "" };
+            src.push_str(&format!(
+                "{vis}fn func_{i:02}(a: i64, b: i64) -> i64 {{\n\
+                 \tlet x = a + b + {i};\n\
+                 \treturn x;\n\
+                 }}\n"
+            ));
+        }
+        let bytes = src.as_bytes();
+
+        for k in [1usize, 2, 3, 4] {
+            let shards = split_source_at_fn_boundaries(bytes, k)
+                .unwrap_or_else(|| panic!("expected split into {k} shards to succeed"));
+            assert_eq!(shards.len(), k);
+
+            let mut reassembled = Vec::with_capacity(bytes.len());
+            let mut fn_count = 0usize;
+            for (si, shard) in shards.iter().enumerate() {
+                assert!(!shard.is_empty(), "shard {si} for k={k} was empty");
+                assert!(
+                    shard.starts_with(b"pub fn ") || shard.starts_with(b"fn "),
+                    "shard {si} for k={k} started with {:?}",
+                    String::from_utf8_lossy(&shard[..shard.len().min(24)])
+                );
+                reassembled.extend_from_slice(shard);
+                let s = std::str::from_utf8(shard).unwrap();
+                fn_count += s.matches("fn func_").count();
+            }
+            assert_eq!(reassembled, bytes, "concatenation mismatch for k={k}");
+            assert_eq!(fn_count, total_fns, "fn count mismatch for k={k}");
+        }
+
+        // Not enough boundaries for 3 shards (only 2 top-level functions)
+        let two_fns = b"pub fn a(x: i64) -> i64 { x }\nfn b(y: i64) -> i64 { y }\n";
+        assert!(split_source_at_fn_boundaries(two_fns, 2).is_some());
+        assert!(split_source_at_fn_boundaries(two_fns, 3).is_none());
+        assert!(split_source_at_fn_boundaries(two_fns, 4).is_none());
+
+        // Single/empty edge cases
+        assert_eq!(split_source_at_fn_boundaries(b"", 1), Some(vec![&b""[..]]));
+        assert!(split_source_at_fn_boundaries(b"", 2).is_none());
+        let no_fn = b"const X: i64 = 1;\nconst Y: i64 = 2;\n";
+        assert!(split_source_at_fn_boundaries(no_fn, 2).is_none());
     }
 }
 

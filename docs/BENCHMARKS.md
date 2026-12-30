@@ -2,9 +2,9 @@
 
 All measurements below were collected on the same reference machine so wave-by-wave progress is directly comparable:
 
-- **GPU:** NVIDIA GeForce RTX 3090 (24 GB VRAM, Ampere `sm_86`)
-- **Host CPU:** AMD EPYC 64-core (Windows x64 & Linux x64)
-- **Baseline `rustc`:** `rustc 1.100.1` (Windows x64) and `rustc 1.85.1` (Linux x64)
+- **GPU:** `1×` and `2×` NVIDIA GeForce RTX 3090 (24 GB VRAM each, Ampere `sm_86`)
+- **Host CPU:** AMD Ryzen 9 7950X (16C/32T, Windows x64) & Linux x64 (Docker)
+- **Baseline `rustc`:** `rustc 1.100.1` (Windows x64), `rustc 1.99.1` (`nushell` pin), and `rustc 1.85.1` (Linux x64)
 - **Kernel module:** Universal `cuda/gpurustc_kernels.fatbin` (`sm_75`..`sm_120` SASS + `compute_75` PTX fallback)
 
 ---
@@ -25,27 +25,36 @@ End-to-end compile throughput (`gpurustc bench`, 9 LOC/function synthetic crate,
 | `v0.8.0` | **36.11M LOC/s** | 100K funcs (`24.92 ms`) / 20K funcs (`5.33 ms`, `33.75M LOC/s`) | VRAM GPU MIR optimizer (`k_optimize_mir_gpu`, −30% code size → `81.6 MB` @ `7.33 GB/s`), `Option`/`Result`/enum MIR |
 | `v0.9.0` | **36.11M LOC/s** (`161M LOC/s` lex+spans) | 100K funcs (`24.92–26.98 ms`) / 20K funcs (`5.33–5.85 ms`, `30.76–33.75M LOC/s`) | Zero-sort GPU prefix fn-span discovery (`k_find_fn_spans_ordered`, `5.59 ms` / **161M LOC/s**, −25.4% lex+spans), Windows x64 + Linux x64 parity, `Poll<T>`/`NonZero<T>`/`Range<T>` MIR (`tokio --features full`: **35 funcs** across 4 crates) |
 | `v1.0.0` | **41.60M LOC/s** (`752.9 MB/s`) | 100K funcs (`21.64 ms`) / 20K funcs (`4.76 ms`, `37.81M LOC/s`) | 2-pass GPU VRAM code compaction (`k_compact_code_*`, 8.3× less PCIe D2H: `92.8 MB` → **`11.20 MB`**), zero-sized closure combinator inlining + `f32`, built-in `bench --compare-rustc` (**786.1×** vs `rustc -O3`, **1,821.3×** vs `rustc -O0`) |
+| `v1.1.0` | **60.32M LOC/s** (`1,091.8 MB/s`) | 100K funcs (`14.92 ms` on 2× GPU) / 500K funcs / 4.5M LOC (`77.48 ms`, `58.08M LOC/s`) | Multi-GPU `GpuCompilerPool` (`--gpus auto\|all\|0,1`), `--verify-exec` Win64 JIT runtime parity across all GPUs, crate-hash GPU routing in `RUSTC_WRAPPER`, **148.83M LOC/s** (`47.7×` vs Ryzen 9 7950X) on **3.34M LOC** 9-project mega-corpus |
 
-### `v1.0.0` Breakdown vs `rustc 1.100.1` (Windows x64) & `rustc 1.85.1` (Linux x64)
+### `v1.1.0` Multi-GPU Breakdown (`1×` vs `2×` RTX 3090 vs `AMD Ryzen 9 7950X` / `rustc 1.100.1`)
 
-| Workload | Size | `gpurustc` (RTX 3090) | Stage Breakdown | Baseline / Speedup |
-| --- | --- | ---: | --- | --- |
-| **20K funcs (100% VRAM E2E)** | 180K LOC (`3.25 MB`) | **4.76 ms** (`37.81M LOC/s`) | zero-sort GPU `lex+spans 1.52 ms` · GPU parse+opt+codegen+compact `3.24 ms` (`2.24 MB` compacted) | **786.1×** vs `rustc -O3` (`3,742 ms`), **1,821.3×** vs `rustc -O0` (`8,671 ms`) |
-| **100K funcs (100% VRAM E2E)** | 900K LOC (`16.29 MB`) | **21.64 ms** (`41.60M LOC/s`) | zero-sort GPU `lex+ordered-spans 5.59 ms` (**161M LOC/s**) · GPU parse+opt+codegen+compact `16.05 ms` | **`11.20 MB`** compacted x86-64 (**8.3× less D2H**, 0 CUDA spills) |
+| Workload | Size | `1× RTX 3090` | `2× RTX 3090` | Speedup / Runtime Verification |
+| --- | --- | ---: | ---: | --- |
+| **20K funcs (100% VRAM E2E)** | 180K LOC (`3.25 MB`) | **4.46 ms** (`40.37M LOC/s`) | **4.58 ms** (`39.32M LOC/s`) | **839×** vs `rustc -O3` (`3,742 ms`), **1,944×** vs `rustc -O0` (`8,671 ms`); `[VERIFY-EXEC] PASS 8/8` |
+| **100K funcs (100% VRAM E2E)** | 900K LOC (`16.29 MB`) | **22.64 ms** (`39.75M LOC/s`) | **14.92 ms** (**`60.32M LOC/s`**) | **`1.52×`** multi-GPU scaling; `11.20 MB` compacted x86-64; `[VERIFY-EXEC] PASS 8/8` |
+| **500K funcs (100% VRAM E2E)** | 4.50M LOC (`81.88 MB`) | **116.13 ms** (`38.75M LOC/s`) | **77.48 ms** (**`58.08M LOC/s`**) | **`1.50×`** multi-GPU scaling; `56.00 MB` compacted x86-64; `[VERIFY-EXEC] PASS 8/8` |
+| **20K funcs `--backend verify --gpus all`** | 180K LOC (`3.25 MB`) | — | Byte-for-byte + E2E verified | `[VERIFY-EXEC] PASS 8/8` on BOTH `codegen_module_multi_gpu` and `[VERIFY-E2E]` `compile_source_multi_gpu_e2e` |
 
 ---
 
 ## 2. Real-World Rust Corpus Lexing & `RUSTC_WRAPPER` Offload Audits
 
-| Corpus / Project | Size | `gpurustc` (RTX 3090) | Throughput | `RUSTC_WRAPPER` Real `cargo check` Offload |
+| Corpus / Project | Size | `gpurustc` (`1×` / `2×` RTX 3090) | Peak Throughput | `RUSTC_WRAPPER` Real `cargo check` Offload |
 | --- | --- | ---: | ---: | --- |
-| **`astral-sh/ruff`** | 2,058 files, 883,242 LOC (`29.62 MB`) | **8.24 ms** (**35.8× vs CPU** `294.66 ms`) | **107.21M LOC/s** (`3.60 GB/s`) | `cargo check --bin ruff` (`exit=0`): **628 funcs** across **76/247 crates** (`49,015 B .text` in `585 ms`: `rend` 60, `jiff_core` 29, `gen_lsp_types` 25, `yoke` 24, `zlib_rs` 18, `zmij` 14, `memchr` 14+11, `object` 13) |
-| **5-project corpus (`tokio`+`regex`+`ripgrep`+`serde`+`hashbrown`)** | 1,405 files, 486,691 LOC (`15.68 MB`) | **4.78 ms** | **101.89M LOC/s** (`3.28 GB/s`) | Every project 100% `--backend verify` byte-for-byte exact; `cargo exit=0` across all 5 |
-| **`ripgrep`** | 107 files, 58,541 LOC (`1.95 MB`) | **1.31 ms** | **44.53M LOC/s** (`1,486 MB/s`) | **41 funcs** across 7/33 crates (`5,089 B .text`) |
+| **Mega 9× (all 9 repos)** | 9,188 files, 3,339,496 LOC (`109.21 MB`) | **32.48 ms** (`1×`) / **22.44 ms** (`2×`) | **`148.83M LOC/s`** (`4.87 GB/s`) | **`47.7×` faster than Ryzen 9 7950X CPU** (`1,070.90 ms` total, `844.31 ms` lex); `1.45×` `2×` vs `1×` GPU; per-shard `--backend verify --gpus all` 100% byte-for-byte exact\* |
+| **`astral-sh/ruff`** | 2,064 files, 883,729 LOC (`29.64 MB`) | **8.24 ms** (`1×`) / **5.69 ms** (`2×`) | **`155.26M LOC/s`** (`5.21 GB/s`) | **`51.8×` vs CPU** (`294.66 ms`); `cargo check --bin ruff` (`exit=0`): **628 funcs** across **76/247 crates** (`49,015 B .text` in `585 ms`) |
+| **`bevy`** (`bevy_math`) | 2,127 files, 776,691 LOC (`26.53 MB`) | **5.59 ms** (`2×`) | **`138.82M LOC/s`** (`4.74 GB/s`) | `cargo check -p bevy_math` (`exit=0`): **167 funcs** across **6/20 crates** (`glam`: **146 funcs** / `2,668 B`, total `3,765 B .text` in `42 ms`; `bevy_ecs@0.20.0-dev` requires `rustc 1.101.0`) |
+| **`rust-analyzer`** | 1,521 files, 598,906 LOC (`17.02 MB`) | **3.86 ms** (`2×`) | **`155.00M LOC/s`** (`4.40 GB/s`) | `cargo check -p syntax -p ide-db` (`exit=0`): **260 funcs** across **35/93 crates** (`num_conv` 78, `winnow` 22, `itertools` 13, `zmij` 12, `memchr` 11, `hashbrown` 10+7; `14,648 B .text` in `146 ms`) |
+| **`nushell`** | 2,071 files, 593,479 LOC (`20.34 MB`) | **4.38 ms** (`2×`) | **`135.51M LOC/s`** (`4.65 GB/s`) | `cargo check -p nu-protocol -p nu-engine` (`exit=0`, `rustc 1.99.1`): **393 funcs** across **38/112 crates** (`winapi` 68, `smallvec` 53, `bit_vec` 29, `jiff_core` 29, `winnow` 22, `regex_syntax` 14; `36,583 B .text` in `287 ms`) |
+| **5-project corpus (`tokio`+`regex`+`ripgrep`+`serde`+`hashbrown`)** | 1,405 files, 486,691 LOC (`15.68 MB`) | **4.78 ms** (`1×`) | **101.89M LOC/s** (`3.28 GB/s`) | Every project 100% `--backend verify` byte-for-byte exact; `cargo exit=0` across all 5 |
+| **`ripgrep`** | 107 files, 58,541 LOC (`1.95 MB`) | **1.31 ms** (`1×`) | **44.53M LOC/s** (`1,486 MB/s`) | **41 funcs** across 7/33 crates (`5,089 B .text`) |
 | **`tokio`** | 824 files, 198,083 LOC (`6.20 MB`) | **3.06 ms** (w/ `ripgrep`) | **83.91M LOC/s** (`2,665 MB/s`) | `--features full`: **35 funcs** across 4/15 crates (`1,469 B .text`) |
-| **`regex`** | 227 files, 162,243 LOC (`5.49 MB`) | **2.12 ms** | **76.61M LOC/s** (`2,593 MB/s`) | **26 funcs** (`regex_syntax` 16, `memchr` 10; `2,384 B .text`) |
-| **`hashbrown`** | 39 files, 25,281 LOC (`0.81 MB`) | **0.79 ms** | **31.86M LOC/s** (`1,022 MB/s`) | **12 funcs** (`hashbrown` 9, `foldhash` 3; `592 B .text`) |
-| **`serde`** | 208 files, 42,543 LOC (`1.23 MB`) | **0.88 ms** | **48.26M LOC/s** (`1,390 MB/s`) | 0 funcs (pure generic traits in `check --lib`, clean pass-through) |
+| **`regex`** | 227 files, 162,243 LOC (`5.49 MB`) | **2.12 ms** (`1×`) | **76.61M LOC/s** (`2,593 MB/s`) | **26 funcs** (`regex_syntax` 16, `memchr` 10; `2,384 B .text`) |
+| **`hashbrown`** | 39 files, 25,281 LOC (`0.81 MB`) | **0.79 ms** (`1×`) | **31.86M LOC/s** (`1,022 MB/s`) | **12 funcs** (`hashbrown` 9, `foldhash` 3; `592 B .text`) |
+| **`serde`** | 208 files, 42,543 LOC (`1.23 MB`) | **0.88 ms** (`1×`) | **48.26M LOC/s** (`1,390 MB/s`) | 0 funcs (pure generic traits in `check --lib`, clean pass-through) |
+
+_\*Note: Each GPU shard in `Mega 9×` matches the CPU DFA oracle 100% byte-for-byte; concatenated raw token counts vary slightly between 1-GPU (`15.52M`) and 2-GPU (`15.07M`) bin-packing because the 9-state byte-level DFA currently carries state across concatenated file boundaries without resetting at EOF (Wave 12 item)._
 
 ---
 

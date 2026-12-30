@@ -8,7 +8,7 @@ use std::process::{Command, Stdio};
 use gpurustc_codegen::{
     codegen_module_cpu, optimize_mir_module, write_coff_x64, write_elf64_x86_64,
 };
-use gpurustc_cuda::GpuCompilerContext;
+use gpurustc_cuda::GpuCompilerPool;
 use gpurustc_frontend::Parser;
 use gpurustc_ir::TargetAbi;
 use gpurustc_lexer::{dfa_monoid_scan_states, tokens_from_states};
@@ -122,14 +122,26 @@ pub fn run_doctor() -> i32 {
         "libcuda.so.1"
     };
 
-    let gpu_ctx = match &kernel_path {
-        Some(path) => match GpuCompilerContext::try_new(path) {
-            Ok(ctx) => {
+    let gpu_spec = std::env::var("GPURUSTC_GPUS")
+        .ok()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| "all".to_string());
+
+    let gpu_pool = match &kernel_path {
+        Some(path) => match GpuCompilerPool::try_new(path, &gpu_spec) {
+            Ok(pool) => {
+                let gpu_list = pool
+                    .contexts()
+                    .iter()
+                    .map(|c| format!("GPU {}", c.device_index))
+                    .collect::<Vec<_>>()
+                    .join(", ");
                 println!(
-                    "CUDA / GPU:    [OK] {} (CUDA Driver API ready via {driver_lib})",
-                    ctx.device_name
+                    "CUDA / GPU:    [OK] {} ({gpu_list}) (CUDA Driver API ready via {driver_lib})",
+                    pool.label()
                 );
-                Some(ctx)
+                Some(pool)
             }
             Err(reason) => {
                 println!(
@@ -208,36 +220,45 @@ pub fn run_doctor() -> i32 {
         }
     }
 
-    if let Some(ref gpu) = gpu_ctx {
-        match gpu.codegen_module_gpu(&module, abi) {
-            Ok(gpu_res) => {
-                let mut parity_ok = gpu_res.metas.len() == cpu_res.metas.len();
-                if parity_ok {
-                    for (gm, cm) in gpu_res.metas.iter().zip(cpu_res.metas.iter()) {
-                        let gb = &gpu_res.code
-                            [gm.code_offset as usize..(gm.code_offset + gm.code_len) as usize];
-                        let cb = &cpu_res.code
-                            [cm.code_offset as usize..(cm.code_offset + cm.code_len) as usize];
-                        if gm.status != 0 || gb != cb {
-                            parity_ok = false;
-                            break;
+    if let Some(ref pool) = gpu_pool {
+        for gpu in pool.contexts() {
+            match gpu.codegen_module_gpu(&module, abi) {
+                Ok(gpu_res) => {
+                    let mut parity_ok = gpu_res.metas.len() == cpu_res.metas.len();
+                    if parity_ok {
+                        for (gm, cm) in gpu_res.metas.iter().zip(cpu_res.metas.iter()) {
+                            let gb = &gpu_res.code
+                                [gm.code_offset as usize..(gm.code_offset + gm.code_len) as usize];
+                            let cb = &cpu_res.code
+                                [cm.code_offset as usize..(cm.code_offset + cm.code_len) as usize];
+                            if gm.status != 0 || gb != cb {
+                                parity_ok = false;
+                                break;
+                            }
                         }
                     }
+                    if parity_ok {
+                        println!(
+                            "  [OK]   GPU {} ({}) x86-64 codegen: bit-exact parity with CPU ({} B)",
+                            gpu.device_index,
+                            gpu.device_name,
+                            gpu_res.code.len()
+                        );
+                    } else {
+                        println!(
+                            "  [FAIL] GPU {} ({}) x86-64 output diverged from CPU oracle",
+                            gpu.device_index, gpu.device_name
+                        );
+                        failed = true;
+                    }
                 }
-                if parity_ok {
+                Err(e) => {
                     println!(
-                        "  [OK]   GPU x86-64 codegen ({}): bit-exact parity with CPU ({} B)",
-                        gpu.device_name,
-                        gpu_res.code.len()
+                        "  [FAIL] GPU {} ({}) x86-64 codegen failed: {e}",
+                        gpu.device_index, gpu.device_name
                     );
-                } else {
-                    println!("  [FAIL] GPU x86-64 output diverged from CPU oracle");
                     failed = true;
                 }
-            }
-            Err(e) => {
-                println!("  [FAIL] GPU x86-64 codegen failed: {e}");
-                failed = true;
             }
         }
     }
