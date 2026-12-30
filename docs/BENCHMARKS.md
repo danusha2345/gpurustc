@@ -27,26 +27,33 @@ End-to-end compile throughput (`gpurustc bench`, 9 LOC/function synthetic crate,
 | `v1.0.0` | **41.60M LOC/s** (`752.9 MB/s`) | 100K funcs (`21.64 ms`) / 20K funcs (`4.76 ms`, `37.81M LOC/s`) | 2-pass GPU VRAM code compaction (`k_compact_code_*`, 8.3× less PCIe D2H: `92.8 MB` → **`11.20 MB`**), zero-sized closure combinator inlining + `f32`, built-in `bench --compare-rustc` (**786.1×** vs `rustc -O3`, **1,821.3×** vs `rustc -O0`) |
 | `v1.1.0` | **60.32M LOC/s** (`1,091.8 MB/s`) | 100K funcs (`14.92 ms` on 2× GPU) / 500K funcs / 4.5M LOC (`77.48 ms`, `58.08M LOC/s`) | Multi-GPU `GpuCompilerPool` (`--gpus auto\|all\|0,1`), `--verify-exec` Win64 JIT runtime parity across all GPUs, crate-hash GPU routing in `RUSTC_WRAPPER`, **148.83M LOC/s** (`47.7×` vs Ryzen 9 7950X) on **3.34M LOC** 9-project mega-corpus |
 
-### `v1.1.0` Multi-GPU Breakdown (`1×` vs `2×` RTX 3090 vs `AMD Ryzen 9 7950X` / `rustc 1.100.1`)
+### `v1.1.0` Cold-Cache Live Sweep (`CPU` vs `1×` vs `2×` RTX 3090 vs `rustc 1.100.1` on `AMD Ryzen 9 7950X`)
 
-| Workload | Size | `1× RTX 3090` | `2× RTX 3090` | Speedup / Runtime Verification |
-| --- | --- | ---: | ---: | --- |
-| **20K funcs (100% VRAM E2E)** | 180K LOC (`3.25 MB`) | **4.46 ms** (`40.37M LOC/s`) | **4.58 ms** (`39.32M LOC/s`) | **839×** vs `rustc -O3` (`3,742 ms`), **1,944×** vs `rustc -O0` (`8,671 ms`); `[VERIFY-EXEC] PASS 8/8` |
-| **100K funcs (100% VRAM E2E)** | 900K LOC (`16.29 MB`) | **22.64 ms** (`39.75M LOC/s`) | **14.92 ms** (**`60.32M LOC/s`**) | **`1.52×`** multi-GPU scaling; `11.20 MB` compacted x86-64; `[VERIFY-EXEC] PASS 8/8` |
-| **500K funcs (100% VRAM E2E)** | 4.50M LOC (`81.88 MB`) | **116.13 ms** (`38.75M LOC/s`) | **77.48 ms** (**`58.08M LOC/s`**) | **`1.50×`** multi-GPU scaling; `56.00 MB` compacted x86-64; `[VERIFY-EXEC] PASS 8/8` |
-| **20K funcs `--backend verify --gpus all`** | 180K LOC (`3.25 MB`) | — | Byte-for-byte + E2E verified | `[VERIFY-EXEC] PASS 8/8` on BOTH `codegen_module_multi_gpu` and `[VERIFY-E2E]` `compile_source_multi_gpu_e2e` |
+**Cold-cache methodology:** `elevated_admin=True`, cleared **`110` files** from `C:\Users\Danik\AppData\Roaming\NVIDIA\ComputeCache`, set `CUDA_CACHE_DISABLE=1` and `CARGO_INCREMENTAL=0`, ran every benchmark in a **separate fresh process**, executed **GPU BEFORE CPU** on every workload, and used fresh `rustc -O0` / `-O3` runs via `--compare-rustc` (note: Windows OS standby list flush requires an external admin tool; source files are read cold by the first GPU run before CPU). All benchmarks run the same generic zero-project-tuning pipeline (DFA monoid lexer + flat MIR + universal `sm_75..sm_120` fatbin).
+
+| Workload | Size | `CPU gpurustc` (`Ryzen 9 7950X`) | `1× RTX 3090` | `2× RTX 3090` | Speedup / Notes |
+| --- | --- | ---: | ---: | ---: | --- |
+| **20K funcs (100% VRAM E2E)** | 180K LOC (`3.25 MB`) | `88.95 ms` (`2.02M LOC/s`) | **`4.64 ms`** (`38.79M LOC/s`) | **`4.33 ms`** (`41.55M LOC/s`) | `rustc -O0`: `8,671.20 ms`, `rustc -O3`: `3,701.37 ms`; **`797.7×` (`1×`) / `854.8×` (`2×`) vs `-O3`**, **`1,868.7×` / `2,002.6×` vs `-O0`**, `[VERIFY-EXEC] PASS 8/8` |
+| **100K funcs (100% VRAM E2E)** | 900K LOC (`16.29 MB`) | `450.15 ms` (`2.00M LOC/s`) | `23.08 ms` (`39.00M LOC/s`) | **`15.41 ms`** (**`58.42M LOC/s`**) | **`29.2×` vs CPU**, **`1.50×`** `2G/1G`; `11.20 MB` compacted x86-64; `[VERIFY-EXEC] PASS 8/8` |
+| **500K funcs (100% VRAM E2E)** | 4.50M LOC (`81.88 MB`) | `2,970.55 ms` (`1.51M LOC/s`) | `118.96 ms` (`37.83M LOC/s`) | **`81.30 ms`** (**`55.35M LOC/s`**) | **`36.5×` vs CPU**, **`1.46×`** `2G/1G`; `56.00 MB` compacted x86-64; `[VERIFY-EXEC] PASS 8/8` |
+| **20K funcs `--backend verify --gpus all`** | 180K LOC (`3.25 MB`) | — | — | Byte-for-byte + E2E verified | `[VERIFY-EXEC] PASS 8/8` on BOTH `codegen_module_multi_gpu` and `[VERIFY-E2E]` `compile_source_multi_gpu_e2e` |
+
+Visual comparison: [benchmarks_v1_1.png](benchmarks_v1_1.png)
 
 ---
 
 ## 2. Real-World Rust Corpus Lexing & `RUSTC_WRAPPER` Offload Audits
 
-| Corpus / Project | Size | `gpurustc` (`1×` / `2×` RTX 3090) | Peak Throughput | `RUSTC_WRAPPER` Real `cargo check` Offload |
-| --- | --- | ---: | ---: | --- |
-| **Mega 9× (all 9 repos)** | 9,188 files, 3,339,496 LOC (`109.21 MB`) | **32.48 ms** (`1×`) / **22.44 ms** (`2×`) | **`148.83M LOC/s`** (`4.87 GB/s`) | **`47.7×` faster than Ryzen 9 7950X CPU** (`1,070.90 ms` total, `844.31 ms` lex); `1.45×` `2×` vs `1×` GPU; per-shard `--backend verify --gpus all` 100% byte-for-byte exact\* |
-| **`astral-sh/ruff`** | 2,064 files, 883,729 LOC (`29.64 MB`) | **8.24 ms** (`1×`) / **5.69 ms** (`2×`) | **`155.26M LOC/s`** (`5.21 GB/s`) | **`51.8×` vs CPU** (`294.66 ms`); `cargo check --bin ruff` (`exit=0`): **628 funcs** across **76/247 crates** (`49,015 B .text` in `585 ms`) |
-| **`bevy`** (`bevy_math`) | 2,127 files, 776,691 LOC (`26.53 MB`) | **5.59 ms** (`2×`) | **`138.82M LOC/s`** (`4.74 GB/s`) | `cargo check -p bevy_math` (`exit=0`): **167 funcs** across **6/20 crates** (`glam`: **146 funcs** / `2,668 B`, total `3,765 B .text` in `42 ms`; `bevy_ecs@0.20.0-dev` requires `rustc 1.101.0`) |
-| **`rust-analyzer`** | 1,521 files, 598,906 LOC (`17.02 MB`) | **3.86 ms** (`2×`) | **`155.00M LOC/s`** (`4.40 GB/s`) | `cargo check -p syntax -p ide-db` (`exit=0`): **260 funcs** across **35/93 crates** (`num_conv` 78, `winnow` 22, `itertools` 13, `zmij` 12, `memchr` 11, `hashbrown` 10+7; `14,648 B .text` in `146 ms`) |
-| **`nushell`** | 2,071 files, 593,479 LOC (`20.34 MB`) | **4.38 ms** (`2×`) | **`135.51M LOC/s`** (`4.65 GB/s`) | `cargo check -p nu-protocol -p nu-engine` (`exit=0`, `rustc 1.99.1`): **393 funcs** across **38/112 crates** (`winapi` 68, `smallvec` 53, `bit_vec` 29, `jiff_core` 29, `winnow` 22, `regex_syntax` 14; `36,583 B .text` in `287 ms`) |
+Cold-cache `2× RTX 3090` → `1× RTX 3090` → `CPU` sweep (`AMD Ryzen 9 7950X`, `CUDA_CACHE_DISABLE=1`, zero states D2H on GPU, zero project-specific tuning):
+
+| Corpus / Project | Size | `CPU` (`Ryzen 9 7950X`) | `1× RTX 3090` | `2× RTX 3090` | Speedup (`2×` vs CPU / `2G/1G`) & `cargo check` Offload |
+| --- | --- | ---: | ---: | ---: | --- |
+| **Mega 9× (all 9 repos)** | 9,188 files, 3,339,496 LOC (`109.21 MB`) | `1,076.02 ms` (`3.10M LOC/s`) | `31.68 ms` (`105.40M LOC/s`) | **`19.57 ms`** (**`170.64M LOC/s`**, `5.58 GB/s`) | **`55.0×` vs CPU**, **`1.62×`** `2G/1G`; per-shard `--backend verify --gpus all` exact\* |
+| **`astral-sh/ruff`** | 2,064 files, 883,729 LOC (`29.64 MB`) | `294.76 ms` (`3.00M LOC/s`) | `9.07 ms` (`97.48M LOC/s`) | **`6.02 ms`** (**`146.79M LOC/s`**, `4.92 GB/s`) | **`49.0×` vs CPU**, **`1.51×`** `2G/1G`; `cargo check --bin ruff` (`exit=0`): **628 funcs / 76 crates** (`49,015 B .text`) |
+| **`bevy`** (`bevy_math`) | 2,127 files, 776,691 LOC (`26.53 MB`) | `263.62 ms` (`2.95M LOC/s`) | `8.36 ms` (`92.85M LOC/s`) | **`5.99 ms`** (**`129.70M LOC/s`**, `4.43 GB/s`) | **`44.0×` vs CPU**, **`1.40×`** `2G/1G`; `cargo check -p bevy_math` (`exit=0`): **167 funcs / 6 crates** (`glam`: 146 funcs, `3,765 B .text`) |
+| **`rust-analyzer`** | 1,521 files, 598,906 LOC (`17.02 MB`) | `166.14 ms` (`3.60M LOC/s`) | `5.48 ms` (`109.23M LOC/s`) | **`4.10 ms`** (**`146.15M LOC/s`**, `4.15 GB/s`) | **`40.5×` vs CPU**, **`1.34×`** `2G/1G`; `cargo check -p syntax -p ide-db` (`exit=0`): **260 funcs / 35 crates** (`14,648 B .text`) |
+| **`nushell`** | 2,071 files, 593,479 LOC (`20.34 MB`) | `203.94 ms` (`2.91M LOC/s`) | `6.15 ms` (`96.47M LOC/s`) | **`4.49 ms`** (**`132.25M LOC/s`**, `4.53 GB/s`) | **`45.4×` vs CPU**, **`1.37×`** `2G/1G`; `cargo check -p nu-protocol -p nu-engine` (`exit=0`, `rustc 1.99.1`): **393 funcs / 38 crates** (`36,583 B .text`) |
+| **`tokio`** | 824 files, 198,083 LOC (`6.20 MB`) | `61.66 ms` (`3.21M LOC/s`) | `2.32 ms` (`85.36M LOC/s`) | **`1.88 ms`** (**`105.62M LOC/s`**, `3.30 GB/s`) | **`32.8×` vs CPU**, **`1.23×`** `2G/1G`; `--features full`: **35 funcs / 4 crates** (`1,469 B .text`) |
 | **5-project corpus (`tokio`+`regex`+`ripgrep`+`serde`+`hashbrown`)** | 1,405 files, 486,691 LOC (`15.68 MB`) | **4.78 ms** (`1×`) | **101.89M LOC/s** (`3.28 GB/s`) | Every project 100% `--backend verify` byte-for-byte exact; `cargo exit=0` across all 5 |
 | **`ripgrep`** | 107 files, 58,541 LOC (`1.95 MB`) | **1.31 ms** (`1×`) | **44.53M LOC/s** (`1,486 MB/s`) | **41 funcs** across 7/33 crates (`5,089 B .text`) |
 | **`tokio`** | 824 files, 198,083 LOC (`6.20 MB`) | **3.06 ms** (w/ `ripgrep`) | **83.91M LOC/s** (`2,665 MB/s`) | `--features full`: **35 funcs** across 4/15 crates (`1,469 B .text`) |
