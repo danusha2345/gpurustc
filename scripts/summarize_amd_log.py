@@ -38,10 +38,11 @@ def main() -> int:
         first(r"^CPU\(s\):"),
         first(r"^gfx[0-9a-f]+$"),
         first(r"HIP version:"),
+        first(r"CUDA.*release|nvidia-smi.*Driver|RTX \d+|GeForce|Quadro|Tesla"),
         first(r"^rustc [0-9]"),
     ]
     print("HW:", " | ".join(p for p in hw_parts if p))
-    hsaco = first(r"==> OK:.*hsaco")
+    hsaco = first(r"==> OK:.*(hsaco|fatbin|ptx)")
     if hsaco:
         print("HSACO:", hsaco)
 
@@ -49,6 +50,7 @@ def main() -> int:
     knames = [
         "k_dfa_block_scan",
         "k_dfa_apply_and_brace_scan",
+        "k_dfa_apply_and_token_stats",
         "k_token_stats_gpu",
         "k_parse_fns_gpu",
         "k_optimize_mir_gpu",
@@ -81,7 +83,7 @@ def main() -> int:
 
     chk1 = [
         first(p)[:110]
-        for p in [r"AMD HIP/ROCm:", r"SysV x86-64 JIT exec:", r"x86-64 codegen: bit-exact"]
+        for p in [r"(AMD HIP/ROCm:|NVIDIA CUDA:)", r"SysV x86-64 JIT exec:", r"x86-64 codegen: bit-exact"]
     ]
     chk2 = [
         first(p)[:110]

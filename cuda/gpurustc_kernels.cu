@@ -82,7 +82,8 @@ static __device__ __forceinline__ DfaTrans block_inclusive_scan_256(
     return s_buf[cur][tid];
 }
 
-// Pass 1: Each 256-thread block loads 1024 bytes coalesced (4 bytes/thread),
+// Pass 1: Each 256-thread block loads 1024 bytes coalesced (4 bytes/thread via
+// 32-bit word loads on full blocks — zero s_src LDS, zero first barrier),
 // reduces its 4 bytes in registers, runs a 256-element shared-memory scan,
 // and writes the block's total DfaTrans to block_totals[blockIdx.x].
 __global__ void k_dfa_block_scan(
@@ -90,28 +91,28 @@ __global__ void k_dfa_block_scan(
     DfaTrans *block_totals,
     uint32_t n
 ) {
-    __shared__ uint8_t s_src[1024];
     __shared__ DfaTrans s_buf[2][256];
 
     uint32_t tid = threadIdx.x;
     uint32_t base = blockIdx.x * 1024u;
+    DfaTrans acc;
 
-    // Coalesced load of 1024 bytes into shared memory
-    #pragma unroll
-    for (uint32_t k = 0; k < 4; ++k) {
-        uint32_t off = tid + k * 256u;
-        uint32_t idx = base + off;
-        s_src[off] = (idx < n) ? src[idx] : 0;
-    }
-    __syncthreads();
-
-    // Compose 4 consecutive bytes per thread in registers
-    uint32_t local_off = tid * 4u;
-    DfaTrans acc = dfa_identity();
-    #pragma unroll
-    for (uint32_t k = 0; k < 4; ++k) {
-        if (base + local_off + k < n) {
-            acc = dfa_compose(acc, dfa_for_byte(s_src[local_off + k]));
+    if (base + 1024u <= n) {
+        uint32_t w = ((const uint32_t *)(src + base))[tid];
+        DfaTrans t0 = dfa_for_byte((uint8_t)(w & 0xFFu));
+        DfaTrans t1 = dfa_for_byte((uint8_t)((w >> 8) & 0xFFu));
+        DfaTrans t2 = dfa_for_byte((uint8_t)((w >> 16) & 0xFFu));
+        DfaTrans t3 = dfa_for_byte((uint8_t)((w >> 24) & 0xFFu));
+        acc = dfa_compose(dfa_compose(t0, t1), dfa_compose(t2, t3));
+    } else {
+        uint32_t local_off = tid * 4u;
+        acc = dfa_identity();
+        #pragma unroll
+        for (uint32_t k = 0; k < 4; ++k) {
+            uint32_t idx = base + local_off + k;
+            if (idx < n) {
+                acc = dfa_compose(acc, dfa_for_byte(src[idx]));
+            }
         }
     }
 
@@ -151,34 +152,38 @@ __global__ void k_dfa_scan_blocks(
 }
 
 // Pass 3: Each 256-thread block applies block_totals[blockIdx.x - 1] (initial state)
-// across its 1024 bytes via shared-memory scan and writes final uint8_t states[i] coalesced.
+// across its 1024 bytes via 32-bit coalesced word loads/stores and writes final uint8_t states[i].
 __global__ void k_dfa_apply_prefix(
     const uint8_t *src,
     const DfaTrans *block_totals,
     uint8_t *states,
     uint32_t n
 ) {
-    __shared__ uint8_t s_src[1024];
-    __shared__ uint8_t s_out[1024];
     __shared__ DfaTrans s_buf[2][256];
 
     uint32_t tid = threadIdx.x;
     uint32_t base = blockIdx.x * 1024u;
-
-    // Coalesced load of 1024 bytes
-    #pragma unroll
-    for (uint32_t k = 0; k < 4; ++k) {
-        uint32_t off = tid + k * 256u;
-        uint32_t idx = base + off;
-        s_src[off] = (idx < n) ? src[idx] : 0;
-    }
-    __syncthreads();
-
     uint32_t local_off = tid * 4u;
-    DfaTrans t0 = (base + local_off + 0 < n) ? dfa_for_byte(s_src[local_off + 0]) : dfa_identity();
-    DfaTrans t1 = (base + local_off + 1 < n) ? dfa_for_byte(s_src[local_off + 1]) : dfa_identity();
-    DfaTrans t2 = (base + local_off + 2 < n) ? dfa_for_byte(s_src[local_off + 2]) : dfa_identity();
-    DfaTrans t3 = (base + local_off + 3 < n) ? dfa_for_byte(s_src[local_off + 3]) : dfa_identity();
+    bool full = (base + 1024u <= n);
+
+    uint8_t b0 = 0u, b1 = 0u, b2 = 0u, b3 = 0u;
+    if (full) {
+        uint32_t w = ((const uint32_t *)(src + base))[tid];
+        b0 = (uint8_t)(w & 0xFFu);
+        b1 = (uint8_t)((w >> 8) & 0xFFu);
+        b2 = (uint8_t)((w >> 16) & 0xFFu);
+        b3 = (uint8_t)((w >> 24) & 0xFFu);
+    } else {
+        if (base + local_off + 0u < n) b0 = src[base + local_off + 0u];
+        if (base + local_off + 1u < n) b1 = src[base + local_off + 1u];
+        if (base + local_off + 2u < n) b2 = src[base + local_off + 2u];
+        if (base + local_off + 3u < n) b3 = src[base + local_off + 3u];
+    }
+
+    DfaTrans t0 = (full || base + local_off + 0u < n) ? dfa_for_byte(b0) : dfa_identity();
+    DfaTrans t1 = (full || base + local_off + 1u < n) ? dfa_for_byte(b1) : dfa_identity();
+    DfaTrans t2 = (full || base + local_off + 2u < n) ? dfa_for_byte(b2) : dfa_identity();
+    DfaTrans t3 = (full || base + local_off + 3u < n) ? dfa_for_byte(b3) : dfa_identity();
 
     DfaTrans acc = dfa_compose(dfa_compose(t0, t1), dfa_compose(t2, t3));
     block_inclusive_scan_256(acc, s_buf, tid);
@@ -186,26 +191,28 @@ __global__ void k_dfa_apply_prefix(
     uint8_t init_state = (blockIdx.x == 0u) ? 0u : (uint8_t)(block_totals[blockIdx.x - 1u] & 0xFull);
     uint8_t st = (tid == 0u) ? init_state : (uint8_t)((s_buf[0][tid - 1u] >> (init_state * 4u)) & 0xFull);
 
-    st = (uint8_t)((t0 >> (st * 4u)) & 0xFull); s_out[local_off + 0] = st;
-    st = (uint8_t)((t1 >> (st * 4u)) & 0xFull); s_out[local_off + 1] = st;
-    st = (uint8_t)((t2 >> (st * 4u)) & 0xFull); s_out[local_off + 2] = st;
-    st = (uint8_t)((t3 >> (st * 4u)) & 0xFull); s_out[local_off + 3] = st;
-    __syncthreads();
+    uint8_t st0 = (uint8_t)((t0 >> (st * 4u)) & 0xFull);
+    uint8_t st1 = (uint8_t)((t1 >> (st0 * 4u)) & 0xFull);
+    uint8_t st2 = (uint8_t)((t2 >> (st1 * 4u)) & 0xFull);
+    uint8_t st3 = (uint8_t)((t3 >> (st2 * 4u)) & 0xFull);
 
-    // Coalesced store of 1024 final states
-    #pragma unroll
-    for (uint32_t k = 0; k < 4; ++k) {
-        uint32_t off = tid + k * 256u;
-        uint32_t idx = base + off;
-        if (idx < n) {
-            states[idx] = s_out[off];
-        }
+    if (full) {
+        uint32_t st4 = (uint32_t)st0
+            | ((uint32_t)st1 << 8)
+            | ((uint32_t)st2 << 16)
+            | ((uint32_t)st3 << 24);
+        ((uint32_t *)(states + base))[tid] = st4;
+    } else {
+        if (base + local_off + 0u < n) states[base + local_off + 0u] = st0;
+        if (base + local_off + 1u < n) states[base + local_off + 1u] = st1;
+        if (base + local_off + 2u < n) states[base + local_off + 2u] = st2;
+        if (base + local_off + 3u < n) states[base + local_off + 3u] = st3;
     }
 }
 
-// Fused Pass 3+4: Applies block_totals prefix -> states[i] AND reduces net brace delta
-// (+1 '{', -1 '}' when state == 0) into block_deltas[blockIdx.x] while src & states
-// are already hot in registers / LDS (eliminates Pass 4 global VRAM read + launch).
+// Fused Pass 3+4: Applies block_totals prefix -> states[i] (32-bit coalesced) AND
+// reduces net brace delta (+1 '{', -1 '}' when state == 0) into block_deltas[blockIdx.x]
+// while src & states are already hot in registers (4 KiB LDS total, zero extra barriers).
 __global__ void k_dfa_apply_and_brace_scan(
     const uint8_t *src,
     const DfaTrans *block_totals,
@@ -213,31 +220,31 @@ __global__ void k_dfa_apply_and_brace_scan(
     int32_t *block_deltas,
     uint32_t n
 ) {
-    __shared__ uint8_t s_src[1024];
-    __shared__ uint8_t s_out[1024];
     __shared__ DfaTrans s_buf[2][256];
 
     uint32_t tid = threadIdx.x;
     uint32_t base = blockIdx.x * 1024u;
-
-    #pragma unroll
-    for (uint32_t k = 0; k < 4; ++k) {
-        uint32_t off = tid + k * 256u;
-        uint32_t idx = base + off;
-        s_src[off] = (idx < n) ? src[idx] : 0;
-    }
-    __syncthreads();
-
     uint32_t local_off = tid * 4u;
-    uint8_t b0 = s_src[local_off + 0];
-    uint8_t b1 = s_src[local_off + 1];
-    uint8_t b2 = s_src[local_off + 2];
-    uint8_t b3 = s_src[local_off + 3];
+    bool full = (base + 1024u <= n);
 
-    DfaTrans t0 = (base + local_off + 0 < n) ? dfa_for_byte(b0) : dfa_identity();
-    DfaTrans t1 = (base + local_off + 1 < n) ? dfa_for_byte(b1) : dfa_identity();
-    DfaTrans t2 = (base + local_off + 2 < n) ? dfa_for_byte(b2) : dfa_identity();
-    DfaTrans t3 = (base + local_off + 3 < n) ? dfa_for_byte(b3) : dfa_identity();
+    uint8_t b0 = 0u, b1 = 0u, b2 = 0u, b3 = 0u;
+    if (full) {
+        uint32_t w = ((const uint32_t *)(src + base))[tid];
+        b0 = (uint8_t)(w & 0xFFu);
+        b1 = (uint8_t)((w >> 8) & 0xFFu);
+        b2 = (uint8_t)((w >> 16) & 0xFFu);
+        b3 = (uint8_t)((w >> 24) & 0xFFu);
+    } else {
+        if (base + local_off + 0u < n) b0 = src[base + local_off + 0u];
+        if (base + local_off + 1u < n) b1 = src[base + local_off + 1u];
+        if (base + local_off + 2u < n) b2 = src[base + local_off + 2u];
+        if (base + local_off + 3u < n) b3 = src[base + local_off + 3u];
+    }
+
+    DfaTrans t0 = (full || base + local_off + 0u < n) ? dfa_for_byte(b0) : dfa_identity();
+    DfaTrans t1 = (full || base + local_off + 1u < n) ? dfa_for_byte(b1) : dfa_identity();
+    DfaTrans t2 = (full || base + local_off + 2u < n) ? dfa_for_byte(b2) : dfa_identity();
+    DfaTrans t3 = (full || base + local_off + 3u < n) ? dfa_for_byte(b3) : dfa_identity();
 
     DfaTrans acc = dfa_compose(dfa_compose(t0, t1), dfa_compose(t2, t3));
     block_inclusive_scan_256(acc, s_buf, tid);
@@ -246,31 +253,42 @@ __global__ void k_dfa_apply_and_brace_scan(
     uint8_t st = (tid == 0u) ? init_state : (uint8_t)((s_buf[0][tid - 1u] >> (init_state * 4u)) & 0xFull);
     int32_t local_delta = 0;
 
-    st = (uint8_t)((t0 >> (st * 4u)) & 0xFull); s_out[local_off + 0] = st;
-    if (base + local_off + 0 < n && st == 0u) local_delta += (b0 == '{') ? 1 : ((b0 == '}') ? -1 : 0);
+    uint8_t st0 = (uint8_t)((t0 >> (st * 4u)) & 0xFull);
+    uint8_t st1 = (uint8_t)((t1 >> (st0 * 4u)) & 0xFull);
+    uint8_t st2 = (uint8_t)((t2 >> (st1 * 4u)) & 0xFull);
+    uint8_t st3 = (uint8_t)((t3 >> (st2 * 4u)) & 0xFull);
 
-    st = (uint8_t)((t1 >> (st * 4u)) & 0xFull); s_out[local_off + 1] = st;
-    if (base + local_off + 1 < n && st == 0u) local_delta += (b1 == '{') ? 1 : ((b1 == '}') ? -1 : 0);
-
-    st = (uint8_t)((t2 >> (st * 4u)) & 0xFull); s_out[local_off + 2] = st;
-    if (base + local_off + 2 < n && st == 0u) local_delta += (b2 == '{') ? 1 : ((b2 == '}') ? -1 : 0);
-
-    st = (uint8_t)((t3 >> (st * 4u)) & 0xFull); s_out[local_off + 3] = st;
-    if (base + local_off + 3 < n && st == 0u) local_delta += (b3 == '{') ? 1 : ((b3 == '}') ? -1 : 0);
-
-    __syncthreads();
-
-    // Coalesced store of 1024 final states
-    #pragma unroll
-    for (uint32_t k = 0; k < 4; ++k) {
-        uint32_t off = tid + k * 256u;
-        uint32_t idx = base + off;
-        if (idx < n) {
-            states[idx] = s_out[off];
+    if (full) {
+        if (st0 == 0u) local_delta += (b0 == '{') ? 1 : ((b0 == '}') ? -1 : 0);
+        if (st1 == 0u) local_delta += (b1 == '{') ? 1 : ((b1 == '}') ? -1 : 0);
+        if (st2 == 0u) local_delta += (b2 == '{') ? 1 : ((b2 == '}') ? -1 : 0);
+        if (st3 == 0u) local_delta += (b3 == '{') ? 1 : ((b3 == '}') ? -1 : 0);
+        uint32_t st4 = (uint32_t)st0
+            | ((uint32_t)st1 << 8)
+            | ((uint32_t)st2 << 16)
+            | ((uint32_t)st3 << 24);
+        ((uint32_t *)(states + base))[tid] = st4;
+    } else {
+        if (base + local_off + 0u < n) {
+            states[base + local_off + 0u] = st0;
+            if (st0 == 0u) local_delta += (b0 == '{') ? 1 : ((b0 == '}') ? -1 : 0);
+        }
+        if (base + local_off + 1u < n) {
+            states[base + local_off + 1u] = st1;
+            if (st1 == 0u) local_delta += (b1 == '{') ? 1 : ((b1 == '}') ? -1 : 0);
+        }
+        if (base + local_off + 2u < n) {
+            states[base + local_off + 2u] = st2;
+            if (st2 == 0u) local_delta += (b2 == '{') ? 1 : ((b2 == '}') ? -1 : 0);
+        }
+        if (base + local_off + 3u < n) {
+            states[base + local_off + 3u] = st3;
+            if (st3 == 0u) local_delta += (b3 == '{') ? 1 : ((b3 == '}') ? -1 : 0);
         }
     }
 
     // Reuse s_buf[0] (2 KiB) for 256-thread brace-delta reduction
+    __syncthreads();
     int32_t *s_delta = (int32_t *)s_buf[0];
     s_delta[tid] = local_delta;
     __syncthreads();
@@ -285,6 +303,158 @@ __global__ void k_dfa_apply_and_brace_scan(
 
     if (tid == 0u) {
         block_deltas[blockIdx.x] = s_delta[0];
+    }
+}
+
+static __device__ __forceinline__ bool dfa_is_ident_byte(uint8_t b) {
+    return (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9') || b == '_';
+}
+
+// Fused Pass 3+4 for corpus_stats_only_gpu: applies DFA prefix and counts
+// [total_tokens, fn_count, struct_count, impl_count] directly in LDS with ZERO
+// global `states` buffer writes or reads (cuts corpus VRAM footprint in half!).
+__global__ void k_dfa_apply_and_token_stats(
+    const uint8_t *src,
+    const DfaTrans *block_totals,
+    uint32_t n,
+    uint64_t *stats_out
+) {
+    __shared__ uint32_t s_src32[256];
+    __shared__ DfaTrans s_buf[2][256];
+
+    uint32_t tid = threadIdx.x;
+    uint32_t base = blockIdx.x * 1024u;
+    uint32_t local_off = tid * 4u;
+    bool full = (base + 1024u <= n);
+
+    uint8_t b0 = 0u, b1 = 0u, b2 = 0u, b3 = 0u;
+    if (full) {
+        uint32_t w = ((const uint32_t *)(src + base))[tid];
+        s_src32[tid] = w;
+        b0 = (uint8_t)(w & 0xFFu);
+        b1 = (uint8_t)((w >> 8) & 0xFFu);
+        b2 = (uint8_t)((w >> 16) & 0xFFu);
+        b3 = (uint8_t)((w >> 24) & 0xFFu);
+    } else {
+        if (base + local_off + 0u < n) b0 = src[base + local_off + 0u];
+        if (base + local_off + 1u < n) b1 = src[base + local_off + 1u];
+        if (base + local_off + 2u < n) b2 = src[base + local_off + 2u];
+        if (base + local_off + 3u < n) b3 = src[base + local_off + 3u];
+        s_src32[tid] = (uint32_t)b0 | ((uint32_t)b1 << 8) | ((uint32_t)b2 << 16) | ((uint32_t)b3 << 24);
+    }
+
+    DfaTrans t0 = (full || base + local_off + 0u < n) ? dfa_for_byte(b0) : dfa_identity();
+    DfaTrans t1 = (full || base + local_off + 1u < n) ? dfa_for_byte(b1) : dfa_identity();
+    DfaTrans t2 = (full || base + local_off + 2u < n) ? dfa_for_byte(b2) : dfa_identity();
+    DfaTrans t3 = (full || base + local_off + 3u < n) ? dfa_for_byte(b3) : dfa_identity();
+
+    DfaTrans acc = dfa_compose(dfa_compose(t0, t1), dfa_compose(t2, t3));
+    block_inclusive_scan_256(acc, s_buf, tid);
+
+    uint8_t init_state = (blockIdx.x == 0u) ? 0u : (uint8_t)(block_totals[blockIdx.x - 1u] & 0xFull);
+    uint8_t prev_block_st = (tid == 0u) ? init_state : (uint8_t)((s_buf[0][tid - 1u] >> (init_state * 4u)) & 0xFull);
+
+    uint8_t st0 = (uint8_t)((t0 >> (prev_block_st * 4u)) & 0xFull);
+    uint8_t st1 = (uint8_t)((t1 >> (st0 * 4u)) & 0xFull);
+    uint8_t st2 = (uint8_t)((t2 >> (st1 * 4u)) & 0xFull);
+    uint8_t st3 = (uint8_t)((t3 >> (st2 * 4u)) & 0xFull);
+
+    const uint8_t *s_src = (const uint8_t *)s_src32;
+    uint8_t bs[4] = { b0, b1, b2, b3 };
+    uint8_t sts[4] = { st0, st1, st2, st3 };
+    uint8_t psts[4] = { prev_block_st, st0, st1, st2 };
+
+    uint32_t local_tok = 0u;
+    uint32_t local_fn = 0u;
+    uint32_t local_struct = 0u;
+    uint32_t local_impl = 0u;
+
+    #pragma unroll
+    for (uint32_t k = 0u; k < 4u; ++k) {
+        uint32_t off = local_off + k;
+        uint32_t idx = base + off;
+        if (full || idx < n) {
+            uint8_t st = sts[k];
+            uint8_t prev_st = psts[k];
+            uint8_t b = bs[k];
+
+            if (st == 1u) {
+                if (prev_st != 1u) {
+                    local_tok += 1u;
+                    if (b == 'f' && idx + 2u <= n) {
+                        uint8_t c1 = (off + 1u < 1024u) ? s_src[off + 1u] : src[idx + 1u];
+                        if (c1 == 'n') {
+                            bool end_ok = (idx + 2u == n)
+                                || !dfa_is_ident_byte((off + 2u < 1024u) ? s_src[off + 2u] : src[idx + 2u]);
+                            if (end_ok) local_fn += 1u;
+                        }
+                    } else if (b == 's' && idx + 6u <= n) {
+                        uint8_t c1 = (off + 1u < 1024u) ? s_src[off + 1u] : src[idx + 1u];
+                        uint8_t c2 = (off + 2u < 1024u) ? s_src[off + 2u] : src[idx + 2u];
+                        uint8_t c3 = (off + 3u < 1024u) ? s_src[off + 3u] : src[idx + 3u];
+                        uint8_t c4 = (off + 4u < 1024u) ? s_src[off + 4u] : src[idx + 4u];
+                        uint8_t c5 = (off + 5u < 1024u) ? s_src[off + 5u] : src[idx + 5u];
+                        if (c1 == 't' && c2 == 'r' && c3 == 'u' && c4 == 'c' && c5 == 't') {
+                            bool end_ok = (idx + 6u == n)
+                                || !dfa_is_ident_byte((off + 6u < 1024u) ? s_src[off + 6u] : src[idx + 6u]);
+                            if (end_ok) local_struct += 1u;
+                        }
+                    } else if (b == 'i' && idx + 4u <= n) {
+                        uint8_t c1 = (off + 1u < 1024u) ? s_src[off + 1u] : src[idx + 1u];
+                        uint8_t c2 = (off + 2u < 1024u) ? s_src[off + 2u] : src[idx + 2u];
+                        uint8_t c3 = (off + 3u < 1024u) ? s_src[off + 3u] : src[idx + 3u];
+                        if (c1 == 'm' && c2 == 'p' && c3 == 'l') {
+                            bool end_ok = (idx + 4u == n)
+                                || !dfa_is_ident_byte((off + 4u < 1024u) ? s_src[off + 4u] : src[idx + 4u]);
+                            if (end_ok) local_impl += 1u;
+                        }
+                    }
+                }
+            } else if (st == 2u) {
+                if (prev_st != 2u) local_tok += 1u;
+            } else if (st == 3u) {
+                if (prev_st != 3u && prev_st != 4u) local_tok += 1u;
+            } else if (st == 5u) {
+                uint8_t c1 = (idx + 1u < n) ? ((off + 1u < 1024u) ? s_src[off + 1u] : src[idx + 1u]) : 0u;
+                if (idx + 1u >= n || (c1 != '/' && c1 != '*')) local_tok += 1u;
+            } else if (st == 0u) {
+                bool is_ws = (b == ' ' || b == '\t' || b == '\n' || b == '\r' || b == 0x0C);
+                bool is_str_close = (b == '"' && prev_st == 3u);
+                bool is_blk_close = (b == '/' && prev_st == 8u);
+                if (!is_ws && !is_str_close && !is_blk_close) local_tok += 1u;
+            }
+        }
+    }
+
+    // Reuse s_buf (4 KiB = 4 x 256 x uint32_t) for block-level stats reduction
+    __syncthreads();
+    uint32_t *s_red = (uint32_t *)s_buf;
+    uint32_t *s_tok    = s_red;
+    uint32_t *s_fn     = s_red + 256u;
+    uint32_t *s_struct = s_red + 512u;
+    uint32_t *s_impl   = s_red + 768u;
+    s_tok[tid] = local_tok;
+    s_fn[tid] = local_fn;
+    s_struct[tid] = local_struct;
+    s_impl[tid] = local_impl;
+    __syncthreads();
+
+    #pragma unroll
+    for (uint32_t stride = 128u; stride > 0u; stride >>= 1) {
+        if (tid < stride) {
+            s_tok[tid]    += s_tok[tid + stride];
+            s_fn[tid]     += s_fn[tid + stride];
+            s_struct[tid] += s_struct[tid + stride];
+            s_impl[tid]   += s_impl[tid + stride];
+        }
+        __syncthreads();
+    }
+
+    if (tid == 0u) {
+        if (s_tok[0])    atomicAdd((unsigned long long *)&stats_out[0], (unsigned long long)s_tok[0]);
+        if (s_fn[0])     atomicAdd((unsigned long long *)&stats_out[1], (unsigned long long)s_fn[0]);
+        if (s_struct[0]) atomicAdd((unsigned long long *)&stats_out[2], (unsigned long long)s_struct[0]);
+        if (s_impl[0])   atomicAdd((unsigned long long *)&stats_out[3], (unsigned long long)s_impl[0]);
     }
 }
 
@@ -1110,30 +1280,32 @@ static __device__ __forceinline__ void emit_mov_imm64_reg(uint8_t *buf, uint32_t
     }
 }
 
-template <int MAX_REGS>
+template <int MAX_REGS, uint32_t LOC_STRIDE = 1u>
 struct GpuRegAlloc {
     static constexpr bool SMALL_LOC = (MAX_REGS <= 64);
     using LocT = typename VregLocType<SMALL_LOC>::type;
 
     // 2-bit saturating use counter per vreg (0, 1, 2, 3+): exact for ==0, >0, ==2 checks.
     uint32_t reg_uses_bits[MAX_REGS / 16];
-    // Combined phys/spill location:
+    // Combined phys/spill location (private array when LOC_STRIDE==1, transposed LDS when LOC_STRIDE==64):
     //   SMALL_LOC: 0..15 = phys reg, 16..79 = spill slot (v - 16), 0xFF = unassigned
     //   LARGE_LOC: 0..15 = phys reg, -1 = unassigned, <= -2 = spill slot (-v - 2)
-    LocT vreg_loc[MAX_REGS];
+    LocT vreg_loc_storage[LOC_STRIDE == 1u ? MAX_REGS : 1];
+    LocT *vreg_loc_ptr;
     uint8_t saved_regs[8];
     uint32_t n_saved;
     int32_t n_spills_tracked;
     int32_t sub_rsp;
 
-    __device__ __forceinline__ void init() {
+    __device__ __forceinline__ void init(LocT *ext_loc = nullptr) {
+        vreg_loc_ptr = (LOC_STRIDE == 1u) ? vreg_loc_storage : ext_loc;
         #pragma unroll
         for (int i = 0; i < MAX_REGS / 16; ++i) {
             reg_uses_bits[i] = 0u;
         }
         const LocT none = SMALL_LOC ? (LocT)0xFFu : (LocT)-1;
         for (int r = 0; r < MAX_REGS; ++r) {
-            vreg_loc[r] = none;
+            vreg_loc_ptr[(uint32_t)r * LOC_STRIDE] = none;
         }
         n_saved = 0;
         n_spills_tracked = 0;
@@ -1154,24 +1326,25 @@ struct GpuRegAlloc {
     }
 
     __device__ __forceinline__ bool is_unassigned(int r) const {
-        return SMALL_LOC ? (vreg_loc[r] == (LocT)0xFFu) : (vreg_loc[r] == (LocT)-1);
+        LocT v = vreg_loc_ptr[(uint32_t)r * LOC_STRIDE];
+        return SMALL_LOC ? (v == (LocT)0xFFu) : (v == (LocT)-1);
     }
 
     __device__ __forceinline__ void set_phys(int r, uint8_t p) {
-        vreg_loc[r] = (LocT)p;
+        vreg_loc_ptr[(uint32_t)r * LOC_STRIDE] = (LocT)p;
     }
 
     __device__ __forceinline__ void set_spill(int r, int32_t slot) {
-        vreg_loc[r] = SMALL_LOC ? (LocT)(16 + slot) : (LocT)(-2 - slot);
+        vreg_loc_ptr[(uint32_t)r * LOC_STRIDE] = SMALL_LOC ? (LocT)(16 + slot) : (LocT)(-2 - slot);
     }
 
     __device__ __forceinline__ int8_t phys(uint16_t reg) const {
         if (reg >= MAX_REGS) return (int8_t)-1;
         if (SMALL_LOC) {
-            uint8_t v = (uint8_t)vreg_loc[reg];
+            uint8_t v = (uint8_t)vreg_loc_ptr[(uint32_t)reg * LOC_STRIDE];
             return (v < 16u) ? (int8_t)v : (int8_t)-1;
         } else {
-            int16_t v = (int16_t)vreg_loc[reg];
+            int16_t v = (int16_t)vreg_loc_ptr[(uint32_t)reg * LOC_STRIDE];
             return (v >= 0) ? (int8_t)v : (int8_t)-1;
         }
     }
@@ -1180,10 +1353,10 @@ struct GpuRegAlloc {
         int32_t slot;
         if (reg < MAX_REGS) {
             if (SMALL_LOC) {
-                uint8_t v = (uint8_t)vreg_loc[reg];
+                uint8_t v = (uint8_t)vreg_loc_ptr[(uint32_t)reg * LOC_STRIDE];
                 slot = (v >= 16u && v != 0xFFu) ? ((int32_t)v - 16) : -1;
             } else {
-                int16_t v = (int16_t)vreg_loc[reg];
+                int16_t v = (int16_t)vreg_loc_ptr[(uint32_t)reg * LOC_STRIDE];
                 slot = (v <= -2) ? (-(int32_t)v - 2) : -1;
             }
         } else {
@@ -1193,13 +1366,13 @@ struct GpuRegAlloc {
     }
 };
 
-template <int MAX_REGS>
+template <int MAX_REGS, uint32_t LOC_STRIDE>
 static __device__ __forceinline__ bool is_foldable_const(
     const GpuMirInst *insts,
     uint32_t inst_offset,
     uint32_t inst_count,
     uint32_t k,
-    const GpuRegAlloc<MAX_REGS> &ra
+    const GpuRegAlloc<MAX_REGS, LOC_STRIDE> &ra
 ) {
     if (k + 1 >= inst_count) return false;
     GpuMirInst cur = insts[inst_offset + k];
@@ -1219,14 +1392,14 @@ static __device__ __forceinline__ bool is_foldable_const(
     }
 }
 
-template <int MAX_REGS>
+template <int MAX_REGS, uint32_t LOC_STRIDE>
 static __device__ __forceinline__ bool can_elide_spill_store(
     const GpuMirInst *insts,
     uint32_t inst_offset,
     uint32_t inst_count,
     uint32_t k,
     uint16_t dst,
-    const GpuRegAlloc<MAX_REGS> &ra
+    const GpuRegAlloc<MAX_REGS, LOC_STRIDE> &ra
 ) {
     if (dst >= MAX_REGS || ra.uses(dst) != 2u) return false;
     uint32_t nk = k + 1;
@@ -1243,8 +1416,8 @@ static __device__ __forceinline__ bool can_elide_spill_store(
     return false;
 }
 
-template <int MAX_REGS>
-static __device__ __forceinline__ void ra_emit_load(const GpuRegAlloc<MAX_REGS> &ra, uint8_t *buf, uint32_t &pos, uint32_t cap, uint8_t dst_phys, uint16_t vreg, int32_t &rax_vreg, uint32_t &err) {
+template <int MAX_REGS, uint32_t LOC_STRIDE>
+static __device__ __forceinline__ void ra_emit_load(const GpuRegAlloc<MAX_REGS, LOC_STRIDE> &ra, uint8_t *buf, uint32_t &pos, uint32_t cap, uint8_t dst_phys, uint16_t vreg, int32_t &rax_vreg, uint32_t &err) {
     if (dst_phys == 0 && rax_vreg == (int32_t)vreg) {
         return;
     }
@@ -1261,8 +1434,8 @@ static __device__ __forceinline__ void ra_emit_load(const GpuRegAlloc<MAX_REGS> 
     }
 }
 
-template <int MAX_REGS>
-static __device__ __forceinline__ void ra_emit_store(const GpuRegAlloc<MAX_REGS> &ra, uint8_t *buf, uint32_t &pos, uint32_t cap, uint16_t vreg, uint8_t src_phys, uint32_t &err) {
+template <int MAX_REGS, uint32_t LOC_STRIDE>
+static __device__ __forceinline__ void ra_emit_store(const GpuRegAlloc<MAX_REGS, LOC_STRIDE> &ra, uint8_t *buf, uint32_t &pos, uint32_t cap, uint16_t vreg, uint8_t src_phys, uint32_t &err) {
     int8_t p = ra.phys(vreg);
     if (p >= 0) {
         if ((uint8_t)p != src_phys) {
@@ -1273,9 +1446,9 @@ static __device__ __forceinline__ void ra_emit_store(const GpuRegAlloc<MAX_REGS>
     }
 }
 
-template <int MAX_REGS>
+template <int MAX_REGS, uint32_t LOC_STRIDE>
 static __device__ __forceinline__ void ra_emit_store_rax_or_elide(
-    const GpuRegAlloc<MAX_REGS> &ra,
+    const GpuRegAlloc<MAX_REGS, LOC_STRIDE> &ra,
     uint8_t *buf,
     uint32_t &pos,
     uint32_t cap,
@@ -1296,16 +1469,17 @@ static __device__ __forceinline__ void ra_emit_store_rax_or_elide(
     rax_vreg = (int32_t)dst;
 }
 
-template <int MAX_REGS>
-static __device__ __forceinline__ void bump_use(GpuRegAlloc<MAX_REGS> &ra, uint32_t *scores, uint16_t r, uint32_t w) {
+template <int MAX_REGS, uint32_t LOC_STRIDE>
+static __device__ __forceinline__ void bump_use(GpuRegAlloc<MAX_REGS, LOC_STRIDE> &ra, uint32_t *scores, uint16_t r, uint32_t w) {
     if (r < MAX_REGS) {
         ra.inc_use(r);
-        uint32_t ns = scores[r] + w;
-        scores[r] = (ns < scores[r]) ? 0xFFFFFFFFu : ns;
+        uint32_t &slot = scores[(uint32_t)r * LOC_STRIDE];
+        uint32_t ns = slot + w;
+        slot = (ns < slot) ? 0xFFFFFFFFu : ns;
     }
 }
 
-template <int MAX_REGS, typename OffsetT>
+template <int MAX_REGS, typename OffsetT, uint32_t LOC_STRIDE = 1u>
 static __device__ __forceinline__ void mir_to_x86_64_impl(
     const GpuMirFunc *funcs,
     const GpuMirInst *insts,
@@ -1313,7 +1487,9 @@ static __device__ __forceinline__ void mir_to_x86_64_impl(
     uint32_t abi,
     uint32_t stride_bytes,
     uint8_t *code_out,
-    GpuCodegenMeta *meta_out
+    GpuCodegenMeta *meta_out,
+    typename VregLocType<(MAX_REGS <= 64)>::type *lds_loc = nullptr,
+    uint32_t *lds_tbl = nullptr
 ) {
     uint32_t fid = blockIdx.x * blockDim.x + threadIdx.x;
     if (fid >= num_funcs) return;
@@ -1325,44 +1501,46 @@ static __device__ __forceinline__ void mir_to_x86_64_impl(
     uint32_t err = 0;
 
     // 1-pass loop-weighted frequency physical register allocation (matches CPU oracle byte-for-byte).
-    // Phase-A (regalloc) and Phase-B (codegen label/fixup) scratch arrays share a single union
-    // to minimize per-thread local memory stack frame.
-    GpuRegAlloc<MAX_REGS> ra;
-    ra.init();
+    // On AMDGPU small kernel (LOC_STRIDE==64), vreg_loc & label/score tables live in bank-conflict-free
+    // transposed LDS (20 KiB/WG, 3 WG/CU) to slash private scratch pressure.
+    GpuRegAlloc<MAX_REGS, LOC_STRIDE> ra;
+    ra.init(lds_loc);
 
     union Scratch {
         struct {
-            union {
-                OffsetT label_idx[64];
-                uint32_t reg_score[MAX_REGS];
-            } u;
+            uint32_t reg_score[LOC_STRIDE == 1u ? MAX_REGS : 1];
             OffsetT loop_start[16];
             OffsetT loop_end[16];
         } ra;
         struct {
-            OffsetT label_pos[64];
+            OffsetT label_pos[LOC_STRIDE == 1u ? 64 : 1];
             OffsetT fix_patch[128];
             uint8_t fix_lbl[128];
         } cg;
     } sc;
 
-    const OffsetT NO_LBL = (OffsetT)(~0u);
-    for (int l = 0; l < 64; ++l) sc.ra.u.label_idx[l] = NO_LBL;
+    uint32_t *tbl_ptr = (LOC_STRIDE == 1u) ? sc.ra.reg_score : lds_tbl;
+
+    const uint32_t NO_LBL32 = 0xFFFFFFFFu;
+    for (int l = 0; l < 64; ++l) tbl_ptr[(uint32_t)l * LOC_STRIDE] = NO_LBL32;
     uint32_t n_loops = 0;
     for (uint32_t k = 0; k < fn.inst_count; ++k) {
         GpuMirInst in = insts[fn.inst_offset + k];
         if (in.op == 20) {
-            if (in.imm >= 0 && in.imm < 64) sc.ra.u.label_idx[in.imm] = (OffsetT)k;
+            if (in.imm >= 0 && in.imm < 64) tbl_ptr[(uint32_t)in.imm * LOC_STRIDE] = k;
         } else if (in.op == 21) {
-            if (in.imm >= 0 && in.imm < 64 && sc.ra.u.label_idx[in.imm] != NO_LBL && (uint32_t)sc.ra.u.label_idx[in.imm] < k && n_loops < 16) {
-                sc.ra.loop_start[n_loops] = sc.ra.u.label_idx[in.imm];
-                sc.ra.loop_end[n_loops] = (OffsetT)k;
-                n_loops++;
+            if (in.imm >= 0 && in.imm < 64) {
+                uint32_t lidx = tbl_ptr[(uint32_t)in.imm * LOC_STRIDE];
+                if (lidx != NO_LBL32 && lidx < k && n_loops < 16) {
+                    sc.ra.loop_start[n_loops] = (OffsetT)lidx;
+                    sc.ra.loop_end[n_loops] = (OffsetT)k;
+                    n_loops++;
+                }
             }
         }
     }
 
-    for (int r = 0; r < MAX_REGS; ++r) sc.ra.u.reg_score[r] = 0u;
+    for (int r = 0; r < MAX_REGS; ++r) tbl_ptr[(uint32_t)r * LOC_STRIDE] = 0u;
 
     bool has_call = false;
     int64_t max_param = -1;
@@ -1376,36 +1554,36 @@ static __device__ __forceinline__ void mir_to_x86_64_impl(
         GpuMirInst in = insts[fn.inst_offset + k];
         switch (in.op) {
         case 0: case 20: case 21: break;
-        case 1: bump_use(ra, sc.ra.u.reg_score, in.dst, w); break;
+        case 1: bump_use(ra, tbl_ptr, in.dst, w); break;
         case 2: case 13: case 29: case 31: case 37: case 38:
-            bump_use(ra, sc.ra.u.reg_score, in.dst, w);
-            bump_use(ra, sc.ra.u.reg_score, in.lhs, w);
+            bump_use(ra, tbl_ptr, in.dst, w);
+            bump_use(ra, tbl_ptr, in.lhs, w);
             break;
         case 30: case 32:
-            bump_use(ra, sc.ra.u.reg_score, in.lhs, w);
-            bump_use(ra, sc.ra.u.reg_score, in.rhs, w);
+            bump_use(ra, tbl_ptr, in.lhs, w);
+            bump_use(ra, tbl_ptr, in.rhs, w);
             break;
         case 3: case 4: case 5: case 6: case 7: case 8: case 9: case 10: case 11: case 12:
         case 14: case 15: case 16: case 17: case 18: case 19:
         case 27: case 28: case 33: case 34: case 35: case 36: case 39:
-            bump_use(ra, sc.ra.u.reg_score, in.dst, w);
-            bump_use(ra, sc.ra.u.reg_score, in.lhs, w);
-            bump_use(ra, sc.ra.u.reg_score, in.rhs, w);
+            bump_use(ra, tbl_ptr, in.dst, w);
+            bump_use(ra, tbl_ptr, in.lhs, w);
+            bump_use(ra, tbl_ptr, in.rhs, w);
             break;
         case 22: case 23:
-            bump_use(ra, sc.ra.u.reg_score, in.lhs, w);
+            bump_use(ra, tbl_ptr, in.lhs, w);
             break;
         case 24:
             if (in.imm > max_param) max_param = in.imm;
-            bump_use(ra, sc.ra.u.reg_score, in.dst, w);
+            bump_use(ra, tbl_ptr, in.dst, w);
             break;
         case 25:
             has_call = true;
-            bump_use(ra, sc.ra.u.reg_score, in.lhs, w);
+            bump_use(ra, tbl_ptr, in.lhs, w);
             break;
         case 26:
             has_call = true;
-            bump_use(ra, sc.ra.u.reg_score, in.dst, w);
+            bump_use(ra, tbl_ptr, in.dst, w);
             break;
         default: break;
         }
@@ -1437,8 +1615,9 @@ static __device__ __forceinline__ void mir_to_x86_64_impl(
         int best_r = MAX_REGS;
         uint32_t best_s = 0;
         for (int r = 0; r < MAX_REGS; ++r) {
-            if (ra.is_unassigned(r) && sc.ra.u.reg_score[r] > best_s) {
-                best_s = sc.ra.u.reg_score[r];
+            uint32_t rs = tbl_ptr[(uint32_t)r * LOC_STRIDE];
+            if (ra.is_unassigned(r) && rs > best_s) {
+                best_s = rs;
                 best_r = r;
             }
         }
@@ -1761,7 +1940,10 @@ static __device__ __forceinline__ void mir_to_x86_64_impl(
             break;
         }
         case 20: // Label
-            if (in.imm >= 0 && in.imm < 64) sc.cg.label_pos[in.imm] = (OffsetT)pos; else err = 4;
+            if (in.imm >= 0 && in.imm < 64) {
+                if (LOC_STRIDE == 1u) sc.cg.label_pos[in.imm] = (OffsetT)pos;
+                else tbl_ptr[(uint32_t)in.imm * LOC_STRIDE] = pos;
+            } else err = 4;
             rax_vreg = -1;
             break;
         case 21: // Jmp
@@ -1913,7 +2095,10 @@ static __device__ __forceinline__ void mir_to_x86_64_impl(
     if (!err) {
         for (uint32_t f = 0; f < n_fix; ++f) {
             uint32_t p = (uint32_t)sc.cg.fix_patch[f];
-            int32_t rel = (int32_t)(uint32_t)sc.cg.label_pos[sc.cg.fix_lbl[f]] - (int32_t)(p + 4);
+            uint32_t lpos = (LOC_STRIDE == 1u)
+                ? (uint32_t)sc.cg.label_pos[sc.cg.fix_lbl[f]]
+                : tbl_ptr[(uint32_t)sc.cg.fix_lbl[f] * LOC_STRIDE];
+            int32_t rel = (int32_t)lpos - (int32_t)(p + 4);
             uint32_t u = (uint32_t)rel;
             buf[p + 0] = (uint8_t)(u & 0xFF);
             buf[p + 1] = (uint8_t)((u >> 8) & 0xFF);
@@ -1941,7 +2126,17 @@ __global__ GPURUSTC_LAUNCH_BOUNDS_64 void k_mir_to_x86_64_small(
     uint8_t *code_out,
     GpuCodegenMeta *meta_out
 ) {
-    mir_to_x86_64_impl<64, uint16_t>(funcs, insts, num_funcs, abi, stride_bytes, code_out, meta_out);
+#if defined(__HIP__) || defined(__HIPCC__) || defined(__HIP_PLATFORM_AMD__)
+    __shared__ uint8_t s_vreg_loc[64][64];
+    __shared__ uint32_t s_tbl[64][64];
+    uint32_t tid = threadIdx.x;
+    mir_to_x86_64_impl<64, uint16_t, 64u>(
+        funcs, insts, num_funcs, abi, stride_bytes, code_out, meta_out,
+        &s_vreg_loc[0][tid], &s_tbl[0][tid]
+    );
+#else
+    mir_to_x86_64_impl<64, uint16_t, 1u>(funcs, insts, num_funcs, abi, stride_bytes, code_out, meta_out);
+#endif
 }
 
 // Full-range kernel supporting up to 256 tracked vregs and >64 KiB per-function stride.
@@ -2769,7 +2964,8 @@ static __device__ __forceinline__ void opt_invalidate_reg(
     uint16_t r,
     uint64_t &has_const_mask,
     uint64_t &has_copy_mask,
-    uint8_t *copy_of
+    uint8_t *copy_of,
+    uint32_t copy_stride
 ) {
     if (r < 64u) {
         uint64_t bit = 1ull << r;
@@ -2780,7 +2976,7 @@ static __device__ __forceinline__ void opt_invalidate_reg(
     while (m != 0ull) {
         int j = gpurustc_ctz64(m);
         m &= (m - 1ull);
-        if ((uint16_t)copy_of[j] == r) {
+        if ((uint16_t)copy_of[(uint32_t)j * copy_stride] == r) {
             has_copy_mask &= ~(1ull << j);
         }
     }
@@ -2792,6 +2988,23 @@ __global__ GPURUSTC_LAUNCH_BOUNDS_64 void k_optimize_mir_gpu(
     uint32_t num_funcs,
     uint32_t inst_stride
 ) {
+#if defined(__HIP__) || defined(__HIPCC__) || defined(__HIP_PLATFORM_AMD__)
+    // Transposed bank-conflict-free LDS (20 KiB/workgroup, 3 WG/CU on RDNA3/4)
+    // eliminates 272 B/lane AMDGPU private scratch & cuts VGPR pressure drastically.
+    __shared__ int32_t s_cval[64][64];
+    __shared__ uint8_t s_copy_of[64][64];
+    uint32_t tid = threadIdx.x;
+    int32_t *cval_base = &s_cval[0][tid];
+    uint8_t *copy_base = &s_copy_of[0][tid];
+    constexpr uint32_t STRIDE = 64u;
+#else
+    int32_t cval_arr[64];
+    uint8_t copy_arr[64];
+    int32_t *cval_base = cval_arr;
+    uint8_t *copy_base = copy_arr;
+    constexpr uint32_t STRIDE = 1u;
+#endif
+
     uint32_t fid = blockIdx.x * blockDim.x + threadIdx.x;
     if (fid >= num_funcs) return;
 
@@ -2803,8 +3016,6 @@ __global__ GPURUSTC_LAUNCH_BOUNDS_64 void k_optimize_mir_gpu(
 
     uint64_t has_const_mask = 0ull;
     uint64_t has_copy_mask = 0ull;
-    int32_t cval[64];
-    uint8_t copy_of[64];
 
     // Pass 1: Intra-basic-block copy propagation, constant folding, algebraic identities
     for (uint32_t k = 0u; k < count; ++k) {
@@ -2822,26 +3033,26 @@ __global__ GPURUSTC_LAUNCH_BOUNDS_64 void k_optimize_mir_gpu(
         if (op == 2u || op == 13u || op == 22u || op == 23u || op == 25u
             || op == 29u || op == 31u || op == 37u || op == 38u) {
             if (in.lhs < 64u && ((has_copy_mask >> in.lhs) & 1ull)) {
-                in.lhs = (uint16_t)copy_of[in.lhs];
+                in.lhs = (uint16_t)copy_base[(uint32_t)in.lhs * STRIDE];
             }
         } else if ((op >= 3u && op <= 12u) || (op >= 14u && op <= 19u)
             || op == 27u || op == 30u || op == 32u
             || (op >= 33u && op <= 36u) || op == 39u) {
             if (in.lhs < 64u && ((has_copy_mask >> in.lhs) & 1ull)) {
-                in.lhs = (uint16_t)copy_of[in.lhs];
+                in.lhs = (uint16_t)copy_base[(uint32_t)in.lhs * STRIDE];
             }
             if (in.rhs < 64u && ((has_copy_mask >> in.rhs) & 1ull)) {
-                in.rhs = (uint16_t)copy_of[in.rhs];
+                in.rhs = (uint16_t)copy_base[(uint32_t)in.rhs * STRIDE];
             }
         } else if (op == 28u) { // Store64
             if (in.lhs < 64u && ((has_copy_mask >> in.lhs) & 1ull)) {
-                in.lhs = (uint16_t)copy_of[in.lhs];
+                in.lhs = (uint16_t)copy_base[(uint32_t)in.lhs * STRIDE];
             }
             if (in.rhs < 64u && ((has_copy_mask >> in.rhs) & 1ull)) {
-                in.rhs = (uint16_t)copy_of[in.rhs];
+                in.rhs = (uint16_t)copy_base[(uint32_t)in.rhs * STRIDE];
             }
             if (in.dst < 64u && ((has_copy_mask >> in.dst) & 1ull)) {
-                in.dst = (uint16_t)copy_of[in.dst];
+                in.dst = (uint16_t)copy_base[(uint32_t)in.dst * STRIDE];
             }
         }
 
@@ -2857,15 +3068,15 @@ __global__ GPURUSTC_LAUNCH_BOUNDS_64 void k_optimize_mir_gpu(
             continue;
         }
         if (op == 24u || op == 27u || op == 29u || op == 31u) { // Param, Load*
-            opt_invalidate_reg(in.dst, has_const_mask, has_copy_mask, copy_of);
+            opt_invalidate_reg(in.dst, has_const_mask, has_copy_mask, copy_base, STRIDE);
             fi[k] = in;
             continue;
         }
 
         bool has_l = (in.lhs < 64u) && (((has_const_mask >> in.lhs) & 1ull) != 0ull);
         bool has_r = (in.rhs < 64u) && (((has_const_mask >> in.rhs) & 1ull) != 0ull);
-        int64_t cl = has_l ? (int64_t)cval[in.lhs] : 0LL;
-        int64_t cr = has_r ? (int64_t)cval[in.rhs] : 0LL;
+        int64_t cl = has_l ? (int64_t)cval_base[(uint32_t)in.lhs * STRIDE] : 0LL;
+        int64_t cr = has_r ? (int64_t)cval_base[(uint32_t)in.rhs * STRIDE] : 0LL;
 
         bool folded = false;
         int64_t fval = 0LL;
@@ -3053,10 +3264,10 @@ __global__ GPURUSTC_LAUNCH_BOUNDS_64 void k_optimize_mir_gpu(
         }
 
         if (folded) {
-            opt_invalidate_reg(in.dst, has_const_mask, has_copy_mask, copy_of);
+            opt_invalidate_reg(in.dst, has_const_mask, has_copy_mask, copy_base, STRIDE);
             if (in.dst < 64u && fval >= -2147483648LL && fval <= 2147483647LL) {
                 has_const_mask |= (1ull << in.dst);
-                cval[in.dst] = (int32_t)fval;
+                cval_base[(uint32_t)in.dst * STRIDE] = (int32_t)fval;
             }
             in.op = 1u; in.lhs = 0u; in.rhs = 0u; in.imm = fval;
             fi[k] = in;
@@ -3065,16 +3276,16 @@ __global__ GPURUSTC_LAUNCH_BOUNDS_64 void k_optimize_mir_gpu(
                 in.op = 0u; in.dst = 0u; in.lhs = 0u; in.rhs = 0u; in.imm = 0LL;
                 fi[k] = in;
             } else {
-                opt_invalidate_reg(in.dst, has_const_mask, has_copy_mask, copy_of);
+                opt_invalidate_reg(in.dst, has_const_mask, has_copy_mask, copy_base, STRIDE);
                 if (in.dst < 64u && copy_src < 64u) {
                     has_copy_mask |= (1ull << in.dst);
-                    copy_of[in.dst] = (uint8_t)copy_src;
+                    copy_base[(uint32_t)in.dst * STRIDE] = (uint8_t)copy_src;
                 }
                 in.op = 2u; in.lhs = copy_src; in.rhs = 0u; in.imm = 0LL;
                 fi[k] = in;
             }
         } else {
-            opt_invalidate_reg(in.dst, has_const_mask, has_copy_mask, copy_of);
+            opt_invalidate_reg(in.dst, has_const_mask, has_copy_mask, copy_base, STRIDE);
             fi[k] = in;
         }
     }

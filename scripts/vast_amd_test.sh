@@ -178,7 +178,7 @@ if [[ -n "$FULL_SUITE_DIR" && -d "$FULL_SUITE_DIR" ]]; then
     if [[ "$GPU_COUNT" -gt 1 ]]; then
         "$BIN" corpus "$FULL_SUITE_DIR" --backend hip --gpus all
     fi
-    "$BIN" corpus "$FULL_SUITE_DIR" --backend hip --gpus 0
+    GPURUSTC_PROFILE=1 "$BIN" corpus "$FULL_SUITE_DIR" --backend hip --gpus 0
     echo ">>> REPO=mega_9x (CPU)"
     "$BIN" corpus "$FULL_SUITE_DIR" --backend cpu
 elif [[ -n "$CORPUS_DIR" && -d "$CORPUS_DIR" ]]; then
