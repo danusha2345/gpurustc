@@ -24,22 +24,28 @@ End-to-end compile throughput (`gpurustc bench`, 9 LOC/function synthetic crate,
 | `v0.7.0` | **31.38M LOC/s** | 100K funcs (`28.68 ms`) / 20K funcs (`6.41 ms`, `28.07M LOC/s`) | 100% VRAM-resident E2E GPU parser (`k_parse_fns_gpu`), zero MIR host roundtrip, MIR SROA/slices |
 | `v0.8.0` | **36.11M LOC/s** | 100K funcs (`24.92 ms`) / 20K funcs (`5.33 ms`, `33.75M LOC/s`) | VRAM GPU MIR optimizer (`k_optimize_mir_gpu`, −30% code size → `81.6 MB` @ `7.33 GB/s`), `Option`/`Result`/enum MIR |
 | `v0.9.0` | **36.11M LOC/s** (`161M LOC/s` lex+spans) | 100K funcs (`24.92–26.98 ms`) / 20K funcs (`5.33–5.85 ms`, `30.76–33.75M LOC/s`) | Zero-sort GPU prefix fn-span discovery (`k_find_fn_spans_ordered`, `5.59 ms` / **161M LOC/s**, −25.4% lex+spans), Windows x64 + Linux x64 parity, `Poll<T>`/`NonZero<T>`/`Range<T>` MIR (`tokio --features full`: **35 funcs** across 4 crates) |
+| `v1.0.0` | **41.60M LOC/s** (`752.9 MB/s`) | 100K funcs (`21.64 ms`) / 20K funcs (`4.76 ms`, `37.81M LOC/s`) | 2-pass GPU VRAM code compaction (`k_compact_code_*`, 8.3× less PCIe D2H: `92.8 MB` → **`11.20 MB`**), zero-sized closure combinator inlining + `f32`, built-in `bench --compare-rustc` (**786.1×** vs `rustc -O3`, **1,821.3×** vs `rustc -O0`) |
 
-### `v0.9.0` Breakdown vs `rustc 1.100.1` (Windows x64) & `rustc 1.85.1` (Linux x64)
+### `v1.0.0` Breakdown vs `rustc 1.100.1` (Windows x64) & `rustc 1.85.1` (Linux x64)
 
 | Workload | Size | `gpurustc` (RTX 3090) | Stage Breakdown | Baseline / Speedup |
 | --- | --- | ---: | --- | --- |
-| **20K funcs (100% VRAM E2E)** | 180K LOC (`3.25 MB`) | **5.33–5.85 ms** (`30.76–33.75M LOC/s`) | zero-sort GPU `lex+spans 1.43 ms` · GPU parse `1.42 ms` · GPU opt+codegen `2.16 ms` (`7.20 GB/s`) | **625×–687×** vs `rustc -O3` (`3,661 ms`), **1,560×–1,712×** vs `rustc -O0` (`9,126 ms`) |
-| **100K funcs (100% VRAM E2E)** | 900K LOC (`16.29 MB`) | **24.92–26.98 ms** (`33.36–36.11M LOC/s`) | zero-sort GPU `lex+ordered-spans 5.59 ms` (**161M LOC/s**, −25.4%) · GPU parse `6.81 ms` · GPU opt+codegen `10.62 ms` (`7.33 GB/s`) | `81.6 MB` optimized x86-64 (−30% size vs `v0.7.0` `116.8 MB`, 0 CUDA spills) |
+| **20K funcs (100% VRAM E2E)** | 180K LOC (`3.25 MB`) | **4.76 ms** (`37.81M LOC/s`) | zero-sort GPU `lex+spans 1.52 ms` · GPU parse+opt+codegen+compact `3.24 ms` (`2.24 MB` compacted) | **786.1×** vs `rustc -O3` (`3,742 ms`), **1,821.3×** vs `rustc -O0` (`8,671 ms`) |
+| **100K funcs (100% VRAM E2E)** | 900K LOC (`16.29 MB`) | **21.64 ms** (`41.60M LOC/s`) | zero-sort GPU `lex+ordered-spans 5.59 ms` (**161M LOC/s**) · GPU parse+opt+codegen+compact `16.05 ms` | **`11.20 MB`** compacted x86-64 (**8.3× less D2H**, 0 CUDA spills) |
 
 ---
 
-## 2. Real-World Rust Corpus Lexing & Analysis
+## 2. Real-World Rust Corpus Lexing & `RUSTC_WRAPPER` Offload Audits
 
-| Corpus | Size | `gpurustc` (RTX 3090) | Throughput | Mode / Notes |
+| Corpus / Project | Size | `gpurustc` (RTX 3090) | Throughput | `RUSTC_WRAPPER` Real `cargo check` Offload |
 | --- | --- | ---: | ---: | --- |
-| **`ripgrep` + `tokio`** | 931 files, 256,624 LOC (`8.15 MB`) | **3.06 ms** | **83.91M LOC/s** (`2,665 MB/s`) | `--backend gpu` (3-pass Blelloch DFA + VRAM token/keyword stats, zero `states` D2H) |
-| **`ripgrep` (verified)** | 107 files, 58,541 LOC (`1.95 MB`) | **1.31 ms** | **44.53M LOC/s** (`1,486 MB/s`) | `--backend verify` (100% byte-for-byte + stats parity with CPU oracle) |
+| **`astral-sh/ruff`** | 2,058 files, 883,242 LOC (`29.62 MB`) | **8.24 ms** (**35.8× vs CPU** `294.66 ms`) | **107.21M LOC/s** (`3.60 GB/s`) | `cargo check --bin ruff` (`exit=0`): **628 funcs** across **76/247 crates** (`49,015 B .text` in `585 ms`: `rend` 60, `jiff_core` 29, `gen_lsp_types` 25, `yoke` 24, `zlib_rs` 18, `zmij` 14, `memchr` 14+11, `object` 13) |
+| **5-project corpus (`tokio`+`regex`+`ripgrep`+`serde`+`hashbrown`)** | 1,405 files, 486,691 LOC (`15.68 MB`) | **4.78 ms** | **101.89M LOC/s** (`3.28 GB/s`) | Every project 100% `--backend verify` byte-for-byte exact; `cargo exit=0` across all 5 |
+| **`ripgrep`** | 107 files, 58,541 LOC (`1.95 MB`) | **1.31 ms** | **44.53M LOC/s** (`1,486 MB/s`) | **41 funcs** across 7/33 crates (`5,089 B .text`) |
+| **`tokio`** | 824 files, 198,083 LOC (`6.20 MB`) | **3.06 ms** (w/ `ripgrep`) | **83.91M LOC/s** (`2,665 MB/s`) | `--features full`: **35 funcs** across 4/15 crates (`1,469 B .text`) |
+| **`regex`** | 227 files, 162,243 LOC (`5.49 MB`) | **2.12 ms** | **76.61M LOC/s** (`2,593 MB/s`) | **26 funcs** (`regex_syntax` 16, `memchr` 10; `2,384 B .text`) |
+| **`hashbrown`** | 39 files, 25,281 LOC (`0.81 MB`) | **0.79 ms** | **31.86M LOC/s** (`1,022 MB/s`) | **12 funcs** (`hashbrown` 9, `foldhash` 3; `592 B .text`) |
+| **`serde`** | 208 files, 42,543 LOC (`1.23 MB`) | **0.88 ms** | **48.26M LOC/s** (`1,390 MB/s`) | 0 funcs (pure generic traits in `check --lib`, clean pass-through) |
 
 ---
 
