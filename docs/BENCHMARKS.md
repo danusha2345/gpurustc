@@ -1,11 +1,12 @@
 # gpurustc Benchmarks & Wave History
 
-All measurements below were collected on the same reference machine so wave-by-wave progress is directly comparable:
+All reference NVIDIA wave-by-wave measurements below were collected on the same bare-metal multi-GPU workstation so wave-by-wave progress is directly comparable, supplemented in `v1.2.0` by live cross-architecture sweeps across **AMD RDNA 3/4** and **NVIDIA Blackwell**:
 
-- **GPU:** `1×` and `2×` NVIDIA GeForce RTX 3090 (24 GB VRAM each, Ampere `sm_86`)
-- **Host CPU:** AMD Ryzen 9 7950X (16C/32T, Windows x64) & Linux x64 (Docker)
-- **Baseline `rustc`:** `rustc 1.100.1` (Windows x64), `rustc 1.99.1` (`nushell` pin), and `rustc 1.85.1` (Linux x64)
-- **Kernel module:** Universal `cuda/gpurustc_kernels.fatbin` (`sm_75`..`sm_120` SASS + `compute_75` PTX fallback)
+- **Reference bare-metal GPUs:** `1×` and `2×` NVIDIA GeForce RTX 3090 (24 GB VRAM each, Ampere `sm_86`)
+- **Additional `v1.2.0` verified GPUs:** AMD Radeon RX 7800 XT (`gfx1101`, RDNA 3), AMD Radeon RX 9070 XT (`gfx1201`, RDNA 4), AMD Radeon RX 7900 XTX (`gfx1100`, RDNA 3), NVIDIA GeForce RTX 5090 (`sm_120`, Blackwell) — full details in [AMD_HIP.md](AMD_HIP.md)
+- **Host CPUs:** AMD Ryzen 9 7950X (16C/32T, Windows x64), Ryzen 7 7700X / 7700 / 9800X3D, Ryzen 9 3900X, Core i5-14600K, Core i7-6700K
+- **Baseline `rustc`:** `rustc 1.100.1` / `1.101.0` (Windows & Linux x64), `rustc 1.99.1` (`nushell` pin), and `rustc 1.85.1` (Linux release container)
+- **Kernel modules:** Universal `cuda/gpurustc_kernels.fatbin` (`sm_75`..`sm_120` SASS + `compute_75` PTX fallback) & `cuda/gpurustc_kernels.hsaco` (AMD ROCm/HIP)
 
 ---
 
@@ -26,6 +27,21 @@ End-to-end compile throughput (`gpurustc bench`, 9 LOC/function synthetic crate,
 | `v0.9.0` | **36.11M LOC/s** (`161M LOC/s` lex+spans) | 100K funcs (`24.92–26.98 ms`) / 20K funcs (`5.33–5.85 ms`, `30.76–33.75M LOC/s`) | Zero-sort GPU prefix fn-span discovery (`k_find_fn_spans_ordered`, `5.59 ms` / **161M LOC/s**, −25.4% lex+spans), Windows x64 + Linux x64 parity, `Poll<T>`/`NonZero<T>`/`Range<T>` MIR (`tokio --features full`: **35 funcs** across 4 crates) |
 | `v1.0.0` | **41.60M LOC/s** (`752.9 MB/s`) | 100K funcs (`21.64 ms`) / 20K funcs (`4.76 ms`, `37.81M LOC/s`) | 2-pass GPU VRAM code compaction (`k_compact_code_*`, 8.3× less PCIe D2H: `92.8 MB` → **`11.20 MB`**), zero-sized closure combinator inlining + `f32`, built-in `bench --compare-rustc` (**786.1×** vs `rustc -O3`, **1,821.3×** vs `rustc -O0`) |
 | `v1.1.0` | **60.32M LOC/s** (`1,091.8 MB/s`) | 100K funcs (`14.92 ms` on 2× GPU) / 500K funcs / 4.5M LOC (`77.48 ms`, `58.08M LOC/s`) | Multi-GPU `GpuCompilerPool` (`--gpus auto\|all\|0,1`), `--verify-exec` Win64 JIT runtime parity across all GPUs, crate-hash GPU routing in `RUSTC_WRAPPER`, **148.83M LOC/s** (`47.7×` vs Ryzen 9 7950X) on **3.34M LOC** 9-project mega-corpus |
+| `v1.2.0` | **76.09M LOC/s** (`1,384.5 MB/s`) | 100K funcs (`13.76 ms` PTX / `14.61 ms` fatbin on 2× 3090) / 500K funcs (`59.14 ms` PTX / `60.91 ms` fatbin) | **Dual NVIDIA CUDA + AMD HIP/ROCm backend**, native Linux SysV x86-64 W^X JIT, Wave 4 32-bit coalesced 64-bit DFA + fused corpus/brace kernels (`-50%` corpus VRAM), AMDGPU zero-scratch LDS MIR optimizer (`141 → 32 VGPR`), async streams + batched D2H overlapped with parallel CPU name extraction. Verified live on **5 GPUs** (RX 7800 XT, RX 9070 XT, RX 7900 XTX, RTX 5090 `949.8×` vs `-O3`, 2× RTX 3090) |
+
+### `v1.2.0` Wave 4 — Cross-Vendor 5-GPU Summary (AMD RDNA 3/4 + NVIDIA Ampere & Blackwell)
+
+![gpurustc Wave 4 — AMD RDNA 3/4 & NVIDIA Blackwell Benchmarks](benchmarks_amd_hip.png)
+
+| GPU (Arch / Environment) | Host CPU | `20K` Cold (vs `rustc -O3`) | `100K` (ms / MLOC/s) | `500K` (ms / MLOC/s / vs CPU) | `Mega 9×` (3.36M LOC) |
+| --- | --- | ---: | ---: | ---: | ---: |
+| **AMD RX 7800 XT** (`gfx1101`, RDNA 3, WSL2) | Ryzen 7 7700X (16T) | **16.18 ms** (`148.6×`) | **38.35 ms** (`23.47M`) | **95.54 ms** (`47.10M` / **`32.2×`**) | **76.76 ms** (`43.72M`, **`11.78×`**) |
+| **AMD RX 9070 XT** (`gfx1201`, RDNA 4, WSL2) | Ryzen 7 7700 (16T) | **19.83 ms** (`113.6×`) | **37.49 ms** warm (`24.01M`) | **93.36 ms** (`48.20M` / **`33.5×`**) | **79.27 ms** (`42.34M`, **`10.80×`**) |
+| **AMD RX 7900 XTX** (`gfx1100`, RDNA 3, WSL2) | i5-14600K / 3900X | **26.98 ms** (`144.4×`, W4) | **50.36 ms** (W3) / `56.13 ms` | **116.59 ms** (`38.60M`, W3) / `128.72 ms` (`46.2×`, W4) | **54.81 ms** (`61.23M`, **`15.97×`**, W3) |
+| **NVIDIA RTX 5090** (`sm_120`, Blackwell, WSL2) | Core i7-6700K (8T) | **4.95 ms** (**`949.8×`**) | **21.42 ms** warm (`42.02M`) | **90.11 ms** warm (`49.94M` / **`66.3×`**) | **23.27 ms** (**`144.22M`**, **`65.71×`**) |
+| **2× NVIDIA RTX 3090** (`sm_86`, bare-metal) | Ryzen 9 7950X / EPYC | **4.33 ms** (**`854.8×`**) | **13.76 ms** (**`65.39M`**) | **59.14 ms** (**`76.09M`**) | **19.57 ms** (**`170.64M`**, **`55.0×`**) |
+
+Full per-repository breakdowns, `GPURUSTC_PROFILE=1` splits, and ROCm `VGPR`/`SGPR`/scratch metrics: [AMD_HIP.md](AMD_HIP.md).
 
 ### `v1.1.0` Cold-Cache Live Sweep (`CPU` vs `1×` vs `2×` RTX 3090 vs `rustc 1.100.1` on `AMD Ryzen 9 7950X`)
 
@@ -54,12 +70,17 @@ Cold-cache `2× RTX 3090` → `1× RTX 3090` → `CPU` sweep (`AMD Ryzen 9 7950X
 | **`rust-analyzer`** | 1,521 files, 598,906 LOC (`17.02 MB`) | `166.14 ms` (`3.60M LOC/s`) | `5.48 ms` (`109.23M LOC/s`) | **`4.10 ms`** (**`146.15M LOC/s`**, `4.15 GB/s`) | **`40.5×` vs CPU**, **`1.34×`** `2G/1G`; `cargo check -p syntax -p ide-db` (`exit=0`): **260 funcs / 35 crates** (`14,648 B .text`) |
 | **`nushell`** | 2,071 files, 593,479 LOC (`20.34 MB`) | `203.94 ms` (`2.91M LOC/s`) | `6.15 ms` (`96.47M LOC/s`) | **`4.49 ms`** (**`132.25M LOC/s`**, `4.53 GB/s`) | **`45.4×` vs CPU**, **`1.37×`** `2G/1G`; `cargo check -p nu-protocol -p nu-engine` (`exit=0`, `rustc 1.99.1`): **393 funcs / 38 crates** (`36,583 B .text`) |
 | **`tokio`** | 824 files, 198,083 LOC (`6.20 MB`) | `61.66 ms` (`3.21M LOC/s`) | `2.32 ms` (`85.36M LOC/s`) | **`1.88 ms`** (**`105.62M LOC/s`**, `3.30 GB/s`) | **`32.8×` vs CPU**, **`1.23×`** `2G/1G`; `--features full`: **35 funcs / 4 crates** (`1,469 B .text`) |
-| **5-project corpus (`tokio`+`regex`+`ripgrep`+`serde`+`hashbrown`)** | 1,405 files, 486,691 LOC (`15.68 MB`) | **4.78 ms** (`1×`) | **101.89M LOC/s** (`3.28 GB/s`) | Every project 100% `--backend verify` byte-for-byte exact; `cargo exit=0` across all 5 |
-| **`ripgrep`** | 107 files, 58,541 LOC (`1.95 MB`) | **1.31 ms** (`1×`) | **44.53M LOC/s** (`1,486 MB/s`) | **41 funcs** across 7/33 crates (`5,089 B .text`) |
-| **`tokio`** | 824 files, 198,083 LOC (`6.20 MB`) | **3.06 ms** (w/ `ripgrep`) | **83.91M LOC/s** (`2,665 MB/s`) | `--features full`: **35 funcs** across 4/15 crates (`1,469 B .text`) |
-| **`regex`** | 227 files, 162,243 LOC (`5.49 MB`) | **2.12 ms** (`1×`) | **76.61M LOC/s** (`2,593 MB/s`) | **26 funcs** (`regex_syntax` 16, `memchr` 10; `2,384 B .text`) |
-| **`hashbrown`** | 39 files, 25,281 LOC (`0.81 MB`) | **0.79 ms** (`1×`) | **31.86M LOC/s** (`1,022 MB/s`) | **12 funcs** (`hashbrown` 9, `foldhash` 3; `592 B .text`) |
-| **`serde`** | 208 files, 42,543 LOC (`1.23 MB`) | **0.88 ms** (`1×`) | **48.26M LOC/s** (`1,390 MB/s`) | 0 funcs (pure generic traits in `check --lib`, clean pass-through) |
+
+### 5-Project Single-GPU & Cargo Offload Baseline (`1× RTX 3090`, `rustc 1.100.1`)
+
+| Corpus / Project | Size | `1× RTX 3090` Latency | Throughput | `cargo check` Offload & Verification |
+| --- | --- | ---: | ---: | --- |
+| **5-project corpus (`tokio`+`regex`+`ripgrep`+`serde`+`hashbrown`)** | 1,405 files, 486,691 LOC (`15.68 MB`) | **4.78 ms** | **101.89M LOC/s** (`3.28 GB/s`) | Every project 100% `--backend verify` byte-for-byte exact; `cargo exit=0` across all 5 |
+| **`ripgrep`** | 107 files, 58,541 LOC (`1.95 MB`) | **1.31 ms** | **44.53M LOC/s** (`1,486 MB/s`) | **41 funcs** across 7/33 crates (`5,089 B .text`); **72 funcs** on `rustc 1.101` Linux/HIP |
+| **`tokio` + `ripgrep`** | 931 files, 256,624 LOC (`8.15 MB`) | **3.06 ms** | **83.91M LOC/s** (`2,665 MB/s`) | `tokio --features full`: **35 funcs** across 4/15 crates (`1,469 B .text`) |
+| **`regex`** | 227 files, 162,243 LOC (`5.49 MB`) | **2.12 ms** | **76.61M LOC/s** (`2,593 MB/s`) | **26 funcs** (`regex_syntax` 16, `memchr` 10; `2,384 B .text`) |
+| **`hashbrown`** | 39 files, 25,281 LOC (`0.81 MB`) | **0.79 ms** | **31.86M LOC/s** (`1,022 MB/s`) | **12 funcs** (`hashbrown` 9, `foldhash` 3; `592 B .text`) |
+| **`serde`** | 208 files, 42,543 LOC (`1.23 MB`) | **0.88 ms** | **48.26M LOC/s** (`1,390 MB/s`) | 0 funcs (pure generic traits in `check --lib`, clean pass-through) |
 
 _\*Note: Each GPU shard in `Mega 9×` matches the CPU DFA oracle 100% byte-for-byte; concatenated raw token counts vary slightly between 1-GPU (`15.52M`) and 2-GPU (`15.07M`) bin-packing because the 9-state byte-level DFA currently carries state across concatenated file boundaries without resetting at EOF (Wave 12 item)._
 
@@ -75,7 +96,7 @@ All kernels below are compiled from real `rustc 1.100.1 --emit=mir` output and v
 | **`dct_sad_4x4`** (`benchmarks/dct_sad_4x4.rs`) | **9.57 ms** | **2.77× faster than `rustc -O0`** (`1.32 ms` vs `3.65 ms`) | Bit-exact `bench_video_kernel(64, 1337)` |
 | **SROA struct (`struct Acc`)** | **0.62 ms** | Bit-exact `sroa_state_machine(16) == 389` | Scalar replacement of aggregates + loop state machine |
 | **IEEE-754 `f64` (SSE2)** | **0.91 ms** | Bit-exact `addsd`/`subsd`/`mulsd`/`divsd`/`ucomisd` | NaN-safe ordered/unordered comparisons |
-| **`Option` / `checked_*` MIR** | Bit-exact GPU verify | `option_checked_mix(10, 5) == 25` | Live `ripgrep` `cargo check` offloads **37 functions** (`4,106 B .text`, +37% funcs / +57% `.text`) across 7 crates (`regex_syntax`, `memchr`, `core_detect`, `shlex`, `anyhow`, `scopeguard`, `zmij`) |
+| **`Option` / `checked_*` MIR** | Bit-exact GPU verify | `option_checked_mix(10, 5) == 25` | Live `ripgrep` `cargo check` grew from **37 funcs** (`v0.8`) → **41 funcs** (`rustc 1.100` Win64) → **72 funcs / `7,236 B .text`** (`rustc 1.101` Linux/ROCm) across 7 crates (`libc`, `regex_syntax`, `memchr`, `core_detect`, `zmij`, `anyhow`, `scopeguard`) |
 | **`tokio` `Poll` + `Range` MIR** | **0.66 ms** | Bit-exact `tokio_poll_range_mix(5, 10) == 15` | Live `cargo build -p tokio --features full` offloads **35 functions** across **4 crates** (`tokio`, `bytes`, `socket2`, `mio`) on Windows x64 & Linux x64 |
 
 ---
@@ -93,14 +114,15 @@ cargo build --release --workspace
 
 (On Windows PowerShell, use `.\target\release\gpurustc.exe`.)
 
-### Scale Compile Benchmark (20K / 100K Functions)
+### Scale Compile Benchmark (20K / 100K / 500K Functions, Multi-GPU & AMD HIP)
 
 ```bash
 # 20,000 functions (180K LOC)
-./target/release/gpurustc bench --funcs 20000 --backend auto
+./target/release/gpurustc bench --funcs 20000 --backend auto --verify-exec
 
-# 100,000 functions (900K LOC)
-./target/release/gpurustc bench --funcs 100000 --backend auto
+# 100,000–500,000 functions across all detected NVIDIA or AMD GPUs
+./target/release/gpurustc bench --funcs 100000 --backend auto --gpus all --verify-exec
+./target/release/gpurustc bench --funcs 500000 --backend hip --verify-exec
 
 # CPU-only baseline for comparison
 ./target/release/gpurustc bench --funcs 20000 --backend cpu

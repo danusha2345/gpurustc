@@ -1,4 +1,4 @@
-# AMD HIP / ROCm Backend (`feat/amd-hip`)
+# AMD HIP / ROCm Backend (`v1.2.0`)
 
 ![AMD HIP & Multi-GPU Wave 4 Benchmarks](benchmarks_amd_hip.png)
 
@@ -12,12 +12,12 @@
 - **Native Linux SysV x86-64 W^X JIT:** `jit_exec_i64` (`mmap` RW → `mprotect` RX → `munmap`, zero external crates) enables live runtime execution parity in `gpurustc doctor`, `bench --verify-exec`, `run`, `bench-exec`, `mir-compile`, and all 21 real `rustc --emit=mir` unit tests on Linux x64.
 - **Multi-GPU ready:** `GpuCompilerPool` and `RUSTC_WRAPPER` crate-hash GPU routing work identically across multiple AMD or NVIDIA GPUs (`--gpus all`, `--gpus 0,1`, `GPURUSTC_GPUS`).
 
-> **Status (`feat/amd-hip`, commit `1f0c7d0` — Wave 4):** Verified live end-to-end (`RC=0`, `64/64` Linux tests, `68/68` Windows tests, live SysV x86-64 JIT `fib(20) == 6765` + `8/8` + `sha256_mix` + `dct_sad_4x4` + **100% exact token parity across all 9 CUDA repos + `Mega 9×`** + `RUSTC_WRAPPER cargo check ripgrep` offload of **72 real functions / 7 crates**) across **5 distinct GPUs & 4 architectures**:
+> **Status (`v1.2.0` on `main`, Wave 4 — merged from `feat/amd-hip`):** Verified live end-to-end (`RC=0`, `64/64` Linux tests, `68/68` Windows tests, live SysV x86-64 JIT `fib(20) == 6765` + `8/8` + `sha256_mix` + `dct_sad_4x4` + **100% exact token parity across all 9 CUDA repos + `Mega 9×`** + `RUSTC_WRAPPER cargo check ripgrep` offload of **72 real functions / 7 crates**) across **5 distinct GPUs & 4 architectures**:
 > - **AMD Radeon RX 7800 XT (`gfx1101`, RDNA 3, 16 GB)** — `20K` `16.18 ms` (`148.6×` vs `rustc -O3`), `100K` `38.35 ms`, `500K` **`95.54 ms`** (`47.10M LOC/s`, **`32.2×`** vs Ryzen 7 7700X), beats CPU on **9/10** repos (`Mega 9×` `11.78×`).
 > - **AMD Radeon RX 9070 XT (`gfx1201`, RDNA 4, 16 GB)** — `20K` `19.83 ms` (`113.6×` vs `-O3`), `100K` **`37.49 ms`** warm, `500K` **`93.36 ms`** (`48.20M LOC/s`, **`33.5×`** vs Ryzen 7 7700), beats CPU on **9/10** repos (`ruff` `10.60×`, `ripgrep` `1.54×`, `serde` `1.38×`).
 > - **AMD Radeon RX 7900 XTX (`gfx1100`, RDNA 3, 24 GB)** — Wave 4 verified on `gfx1100` (`20K` `26.98 ms` = `144.4×` vs `-O3`, `500K` warm `128.72 ms` = `46.2×` vs 24T Ryzen 9 3900X; Wave 3 on i5-14600K: `500K` `116.59 ms`, `Mega 9×` `54.81 ms` / `15.97×`).
 > - **NVIDIA GeForce RTX 5090 (`sm_120`, Blackwell, 32 GB)** — native `sm_120` fatbin: `20K` **`4.95 ms`** (`949.8×` vs `-O3`, `1,913.4×` vs `-O0`), `100K` **`21.42 ms`**, `500K` **`90.11 ms`** warm (`lk=2.2 ms, ck=14.2 ms`), **`Mega 9×` `23.27 ms` (`144.22 MLOC/s`, `65.71×` vs CPU!)**, beats CPU on **10/10** repos.
-> - **2× NVIDIA GeForce RTX 3090 (`sm_86`, bare-metal Windows EPYC)** — new all-time records with Wave 4 PTX: `100K` **`13.76 ms`** (**`65.39M LOC/s`**), `500K` **`59.14 ms`** (**`76.09M LOC/s`**, `1,384.45 MB/s`!) + zero regression on legacy `.fatbin` (`500K` `64.54 ms`).
+> - **2× NVIDIA GeForce RTX 3090 (`sm_86`, bare-metal Windows EPYC)** — new all-time records with Wave 4 PTX: `100K` **`13.76 ms`** (**`65.39M LOC/s`**), `500K` **`59.14 ms`** (**`76.09M LOC/s`**, `1,384.45 MB/s`!) and rebuilt universal 7-arch Wave 4 `fatbin` (`sm_75..sm_120`, `14.58 MB`): `100K` **`14.61 ms`** (`61.58M LOC/s`), `500K` **`60.91 ms`** (`73.88M LOC/s`).
 
 ---
 
@@ -186,29 +186,30 @@ Tested on **SaladCloud** (`rocm/dev-ubuntu-24.04:7.2.4`, node `87376480-03a0-365
 
 | Generation | Typical Cards | Offload Target (`gfx`) | Notes |
 | --- | --- | --- | --- |
-| **CDNA 1 / 2 / 3** | Instinct MI100 / MI210 / MI250X / **MI300X** | `gfx908`, `gfx90a`, `gfx942` | Best datacenter target on Vast.ai Linux |
+| **CDNA 1 / 2 / 3** | Instinct MI100 / MI210 / MI250X / **MI300X** | `gfx908`, `gfx90a`, `gfx942` | Supported via `--native` or `--all` on Linux ROCm |
 | **RDNA 2** | RX 6800 / 6800 XT / 6900 XT / 6950 XT | `gfx1030`, `gfx1031`, `gfx1032` | Supported on Linux ROCm & Windows HIP |
-| **RDNA 3** | RX 7800 XT / **7900 XT / 7900 XTX** | `gfx1100`, `gfx1101`, `gfx1102` | Great consumer target on Vast.ai |
-| **RDNA 4** | RX 9070 / 9070 XT | `gfx1200`, `gfx1201` | Requires newer ROCm toolchain |
+| **RDNA 3** | **RX 7800 XT** / 7900 XT / **7900 XTX** | `gfx1100`, `gfx1101`, `gfx1102` | **Verified live** on ROCm 7.2.4 (`gfx1100` & `gfx1101`) |
+| **RDNA 4** | RX 9070 / **9070 XT** | `gfx1200`, `gfx1201` | **Verified live** on ROCm 7.2.4 (`gfx1201`) |
 
 Desktop 2-CU Ryzen 7000/9000 iGPUs (`gfx1036`) are not targeted — they are slower than the host CPU and unsupported by AMD HIP on Windows.
 
 ---
 
-## Quick Start on a Rented Vast.ai AMD ROCm Instance
+## Quick Start on Linux AMD ROCm (Bare-Metal, SaladCloud, or Cloud GPU)
 
-Rent any Linux instance with an **AMD Instinct MI300X / MI210 / MI250X** or **Radeon RX 7900 XTX** using a ROCm Docker image (e.g. `rocm/dev-ubuntu-24.04` or `rocm/pytorch`), then run:
+On any Linux machine or ROCm container (`rocm/dev-ubuntu-24.04:7.2.4` or newer) with a supported AMD GPU, run:
 
 ```bash
-git clone -b feat/amd-hip https://github.com/danusha2345/gpurustc.git
+git clone https://github.com/danusha2345/gpurustc.git
 cd gpurustc
 chmod +x scripts/vast_amd_test.sh scripts/build_hip_kernels.sh
 ./scripts/vast_amd_test.sh
 ```
 
 Optional flags:
+- `./scripts/vast_amd_test.sh --full-cuda-suite` — run the full 9-repository real-world Rust suite (`ruff`, `bevy`, `rust-analyzer`, `nushell`, `tokio`, `regex`, `ripgrep`, `serde`, `hashbrown`, `mega_9x`) + `RUSTC_WRAPPER` cargo offload check.
 - `./scripts/vast_amd_test.sh --all-archs` — build a multi-arch `.hsaco` bundle covering every `gfx` target supported by the installed `hipcc`.
-- `./scripts/vast_amd_test.sh --corpus /path/to/rust-repo` — also run cold-cache corpus lexing on CPU vs 1× AMD GPU vs all AMD GPUs.
+- `./scripts/vast_amd_test.sh --corpus /path/to/rust-repo` — run cold-cache corpus lexing on CPU vs 1× AMD GPU vs all AMD GPUs.
 
 ---
 

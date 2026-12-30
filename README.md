@@ -35,7 +35,7 @@ Verified live across **5 GPUs & 4 architectures** (`100%` exact token parity `GP
 | **NVIDIA RTX 5090** (`sm_120`, Blackwell, WSL2) | Core i7-6700K (8T) | **4.95 ms** (**`949.8×`**) | **21.42 ms** warm (`42.02M`) | **90.11 ms** warm (`49.94M` / **`66.3×`**) | **23.27 ms** (**`144.22M`**, **`65.71×`**) |
 | **2× NVIDIA RTX 3090** (`sm_86`, bare-metal Win) | Ryzen 9 7950X / EPYC | **4.33 ms** (**`854.8×`**) | **13.76 ms** (**`65.39M`**) | **59.14 ms** (**`76.09M`**) | **19.57 ms** (**`170.64M`**, **`55.0×`**) |
 
-> On SaladCloud WSL2 (`/dev/dxg`), AMD RDNA 3/4 cards (`RX 7800 XT` & `RX 9070 XT`) beat 16-thread Ryzen 7 CPUs on **9 of 10** real repositories (`ruff` **`10.7×`**, `bevy` **`10.7×`**, `rust-analyzer` **`8.9×`**, `nushell` **`8.9×`**, `ripgrep` **`1.54×`**, `serde` **`1.38×`**), while `RTX 5090` beats CPU on **10 of 10** (`rust-analyzer` **`3.94 ms` / `152.09 MLOC/s`**, `hashbrown` **`0.68 ms` / `19.50×`**). Full per-repo & AMDGPU VGPR/scratch tables: [docs/AMD_HIP.md](docs/AMD_HIP.md).
+> On `2× RTX 3090`, Wave 4 peaks at **`13.76 ms` (`100K`) / `59.14 ms` (`500K`)** with PTX and **`14.61 ms` (`61.58M`) / `60.91 ms` (`73.88M`)** with the bundled universal 7-arch `fatbin`. On SaladCloud WSL2 (`/dev/dxg`), AMD RDNA 3/4 cards (`RX 7800 XT` & `RX 9070 XT`) beat 16-thread Ryzen 7 CPUs on **9 of 10** real repositories (`ruff` **`10.7×`**, `bevy` **`10.7×`**, `rust-analyzer` **`8.9×`**, `nushell` **`8.9×`**, `ripgrep` **`1.54×`**, `serde` **`1.38×`**), while `RTX 5090` beats CPU on **10 of 10** (`rust-analyzer` **`3.94 ms` / `152.09 MLOC/s`**, `hashbrown` **`0.68 ms` / `19.50×`**). Full per-repo & AMDGPU VGPR/scratch tables: [docs/AMD_HIP.md](docs/AMD_HIP.md).
 
 ---
 
@@ -43,7 +43,7 @@ Verified live across **5 GPUs & 4 architectures** (`100%` exact token parity `GP
 
 ![gpurustc — Bare-Metal CPU vs 1× GPU vs 2× GPU Benchmarks](docs/benchmarks_v1_1.png)
 
-Measured live in separate fresh processes (`110` files cleared from `NVIDIA\ComputeCache`, `CUDA_CACHE_DISABLE=1`, `CARGO_INCREMENTAL=0`, **GPU executed before CPU**) on **`1×` and `2×` NVIDIA GeForce RTX 3090** vs **`AMD Ryzen 9 7950X (16C/32T)`** (`rustc 1.100.1`, `nushell` pinned to `rustc 1.99.1`) and Linux x64 (`rustc 1.85.1`):
+Measured live (`v1.1.0` cold-cache baseline; Wave 4 in `v1.2.0` further accelerated `2× RTX 3090` `500K` from `81.30 ms` → **`59.14 ms`** PTX / **`60.91 ms`** fatbin) in separate fresh processes (`110` files cleared from `NVIDIA\ComputeCache`, `CUDA_CACHE_DISABLE=1`, `CARGO_INCREMENTAL=0`, **GPU executed before CPU**) on **`1×` and `2×` NVIDIA GeForce RTX 3090** vs **`AMD Ryzen 9 7950X (16C/32T)`** (`rustc 1.100.1`, `nushell` pinned to `rustc 1.99.1`) and Linux x64 (`rustc 1.85.1`):
 
 | Workload | Size | `CPU` (`Ryzen 9 7950X`) | `1× RTX 3090` | `2× RTX 3090` | Speedup / Notes |
 | --- | --- | ---: | ---: | ---: | --- |
@@ -61,7 +61,7 @@ Measured live in separate fresh processes (`110` files cleared from `NVIDIA\Comp
 
 | Workload | Input | Result | Notes |
 | --- | --- | --- | --- |
-| **5-project `cargo check` (`exit=0`)** | 1,405 files, 486,691 LOC | `4.78 ms` (`1×`, `101.89M LOC/s`) | Offloaded: **`ripgrep` 41 funcs**, **`tokio --features full` 35 funcs**, **`regex` 26 funcs**, **`hashbrown` 12 funcs**, `serde` 0 (pure generics) |
+| **5-project `cargo check` (`exit=0`)** | 1,405 files, 486,691 LOC | `4.78 ms` (`1×`, `101.89M LOC/s`) | Offloaded: **`ripgrep` 41 funcs** (`72` on `rustc 1.101` Linux/HIP), **`tokio --features full` 35 funcs**, **`regex` 26 funcs**, **`hashbrown` 12 funcs**, `serde` 0 (pure generics) |
 | **Closure + `f32` + `NonZero`** | `rustc 1.100.1` MIR | **bit-exact GPU verify** | `v10_closure_nonzero_f32(10) = 8` (`NonZeroU64::new.map(\|n\| n.get()*3).unwrap_or(7)` + `f32` + `div_ceil`) |
 | **`tokio` `Poll` + `Range`** | `rustc 1.100.1` MIR | **0.66 ms** GPU codegen | `--backend verify` bit-exact `tokio_poll_range_mix(5, 10) = 15`; live `tokio --features full` offloads **35 funcs / 4 crates** |
 | **`Option` / `checked_*`** | `rustc 1.100.1` MIR | **bit-exact GPU verify** | `option_checked_mix(10, 5) = 25`; live `ripgrep` offloads **41 funcs** |
@@ -117,6 +117,9 @@ Download `gpurustc-v1.2.0-win64.zip` (Windows) or `gpurustc-v1.2.0-linux-x64.tar
 
 # Multi-GPU scale benchmark (100,000–500,000 functions, verified runtime execution)
 .\gpurustc.exe bench --funcs 100000 --gpus all --verify-exec
+
+# Explicitly select AMD HIP or NVIDIA CUDA backend (default: auto)
+./gpurustc bench --funcs 100000 --backend hip --verify-exec
 
 # Compile & JIT-execute a Rust file on GPU (verified byte-for-byte vs CPU)
 .\gpurustc.exe run examples\fib.rs --fn fib --arg 20 --backend verify

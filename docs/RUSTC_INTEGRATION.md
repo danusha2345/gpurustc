@@ -1,12 +1,12 @@
 # `rustc` Integration Architecture
 
-`gpurustc` separates compiler integration into two layers so that GPU kernels and CUDA execution remain decoupled from `rustc`'s unstable internal APIs.
+`gpurustc` separates compiler integration into two layers so that GPU kernels and NVIDIA CUDA / AMD HIP execution remain decoupled from `rustc`'s unstable internal APIs.
 
 ---
 
 ## Layer 1: Universal `RUSTC_WRAPPER=gpurustc` (Recommended, Version-Independent)
 
-Works with **any** installed `rustc` toolchain (`stable`, `beta`, `nightly`, `1.75`..`1.100+`) with **zero `rustc_driver` ABI lock-in**.
+Works with **any** installed `rustc` toolchain (`stable`, `beta`, `nightly`, `1.75`..`1.101+`) with **zero `rustc_driver` ABI lock-in**.
 
 ### How It Works
 
@@ -98,18 +98,18 @@ Each line in `gpurustc_summary.ndjson` contains the crate name, `rustc` version,
 
 ### Self-Diagnostics (`gpurustc doctor`)
 
-Run `gpurustc doctor` before enabling `RUSTC_WRAPPER` to verify your toolchain, CUDA GPU / kernel binary, and live compiler parity:
+Run `gpurustc doctor` before enabling `RUSTC_WRAPPER` to verify your toolchain, NVIDIA CUDA / AMD HIP GPUs, kernel binaries, and live compiler parity:
 
-```powershell
+```bash
 gpurustc doctor
 ```
 
 `gpurustc doctor` checks:
 - `gpurustc` version, host OS/architecture, and target ABI (`Win64 COFF` or `SysV ELF64`).
 - Installed `rustc --version` and `cargo --version`.
-- Presence and size of `gpurustc_kernels.fatbin` / `gpurustc_kernels.ptx`.
-- CUDA Driver API / NVIDIA GPU detection (or clear CPU fallback status).
-- Live end-to-end self-test compiling `fib(20)` (verifying bit-exact GPU vs CPU x86-64 parity when a GPU is active, and JIT-executing `fib(20) == 6765` on Windows x64).
+- Presence and size of NVIDIA CUDA (`gpurustc_kernels.fatbin` / `.ptx`) and AMD HIP (`gpurustc_kernels.hsaco`) kernel modules.
+- Dynamic NVIDIA CUDA (`nvcuda.dll` / `libcuda.so.1`) & AMD HIP/ROCm (`amdhip64*.dll` / `libamdhip64.so`) multi-GPU detection (or clear CPU fallback status).
+- Live end-to-end self-test compiling `fib(20)` across **every detected GPU** (verifying bit-exact GPU vs CPU x86-64 parity, and JIT-executing `fib(20) == 6765` on both **Windows x64** and **Linux x64 SysV W^X JIT**).
 - Prints ready-to-paste PowerShell and Bash `RUSTC_WRAPPER` setup snippets.
 
 ### Usage
@@ -117,17 +117,28 @@ gpurustc doctor
 **PowerShell (Windows):**
 ```powershell
 # Transparent pass-through (any stable/beta/nightly rustc)
-$env:RUSTC_WRAPPER = "G:\gpurustc\target\release\gpurustc.exe"
+$env:RUSTC_WRAPPER = "C:\path\to\gpurustc.exe"
 cargo check
 
-# With GPU MIR offload enabled
+# With GPU MIR offload enabled (NVIDIA CUDA or AMD HIP)
 $env:GPURUSTC_MIR_OFFLOAD = "1"
-$env:GPURUSTC_BACKEND = "auto"   # auto | gpu | cpu | verify
-cargo check --manifest-path G:\gpurustc\crates\gpurustc-ir\Cargo.toml
+$env:GPURUSTC_BACKEND = "auto"       # auto | gpu | cpu | verify
+$env:GPURUSTC_GPU_BACKEND = "auto"   # auto | cuda | hip
+$env:GPURUSTC_GPUS = "auto"          # auto | all | 0,1
+cargo check
+```
+
+**Bash (Linux x64 — NVIDIA CUDA or AMD ROCm/HIP):**
+```bash
+export RUSTC_WRAPPER="/path/to/gpurustc"
+export GPURUSTC_MIR_OFFLOAD=1
+export GPURUSTC_GPU_BACKEND=auto     # auto | cuda | hip
+export GPURUSTC_GPUS=auto            # auto | all | 0,1
+cargo check
 ```
 
 **Explicit subcommand:**
-```powershell
+```bash
 gpurustc wrap rustc --crate-type lib src/lib.rs
 ```
 
@@ -135,14 +146,20 @@ gpurustc wrap rustc --crate-type lib src/lib.rs
 
 | Variable | Values | Description |
 |---|---|---|
-| `RUSTC_WRAPPER` | Path to `gpurustc.exe` | Enables Cargo wrapper mode automatically. |
-| `GPURUSTC_MIR_OFFLOAD` | `1` / `true` / `yes` | Enables shadow `--emit=mir` + GPU/CPU x86-64 offload and `.gpurustc.obj`/`.json` emission. |
+| `RUSTC_WRAPPER` | Path to `gpurustc` / `gpurustc.exe` | Enables Cargo wrapper mode automatically. |
+| `GPURUSTC_MIR_OFFLOAD` | `1` / `true` / `yes` | Enables shadow `--emit=mir` + GPU/CPU x86-64 offload and `.gpurustc.{obj,o}`/`.json` emission. |
 | `GPURUSTC_LINK_OBJ` | `1` / `true` / `yes` or `<path>[;<path>...]` | Opt-in link-time `.obj`/`.o` injection via `-C link-arg=<path>` on linking invocations (`bin`, `cdylib`, `dylib`, `--test`). |
 | `GPURUSTC_OFFLOAD_DIR` | Directory path | Overrides `--out-dir` as the destination for `<crate_name>.gpurustc.{obj,o}` and `<crate_name>.gpurustc.json` (and search dir for `GPURUSTC_LINK_OBJ=1`). |
 | `GPURUSTC_SUMMARY_LOG` | File path (`.ndjson`) | Appends one NDJSON summary line per compiled crate (`offloaded_funcs`, `text_bytes`, `obj_bytes`, `mir_parse_ms`, `codegen_ms`, `compile_ms`, `obj_path`). |
 | `GPURUSTC_WRAPPER_VERBOSE` | `1` / `true` / `yes` | Prints concise NDJSON summaries and injected `link-obj` object paths to stderr. |
-| `GPURUSTC_BACKEND` | `auto` (default), `gpu`, `cpu`, `verify` | Selects codegen backend during MIR offload. |
-| `GPURUSTC_KERNEL_PATH` | Path to `.fatbin` or `.ptx` | Overrides kernel binary discovery when running outside the repo root. |
+| `GPURUSTC_BACKEND` | `auto` (default), `gpu`, `cuda`, `hip`, `cpu`, `verify` | Selects codegen backend during MIR offload. |
+| `GPURUSTC_GPU_BACKEND` | `auto` (default), `cuda`, `hip` | Selects preferred GPU vendor for `auto`/`gpu`/`verify` and `RUSTC_WRAPPER`. |
+| `GPURUSTC_GPUS` | `auto`, `all`, `0`, `0,1` | Selects GPU devices for multi-GPU crate-hash routing and parallel compilation. |
+| `GPURUSTC_KERNEL_PATH` | Path to `.fatbin` or `.ptx` | Overrides NVIDIA CUDA kernel binary discovery when running outside the repo root. |
+| `GPURUSTC_HIP_KERNEL_PATH` | Path to `.hsaco` | Overrides AMD HIP/ROCm kernel binary discovery. |
+| `GPURUSTC_CHUNK_MB` | `24` (HIP default), `0` (CUDA default) | Function-boundary chunk size in MiB for VRAM scratch reuse. |
+| `GPURUSTC_PINNED_HOST` | `1` / `0` (default `1` on HIP, `0` on CUDA) | Enables cached pinned host staging (`hipHostMalloc` / `cuMemHostAlloc`). |
+| `GPURUSTC_PROFILE` | `0`, `1` | Prints per-stage `alloc`/`h2d`/`lex_k`/`cg_k`/`d2h` timings. |
 
 ---
 
@@ -157,10 +174,10 @@ rustc (nightly) -Z codegen-backend=gpurustc_backend
 gpurustc-ir  (stable repr(C) MirFuncHeader / MirInst / CodegenResult)
    │
    ▼  (stable C-ABI boundary — zero rustc_driver dependency)
-gpurustc-cuda  (dynamic nvcuda.dll / libcuda.so.1 loader)
+gpurustc-cuda  (dynamic NVIDIA nvcuda/libcuda + AMD amdhip64/libamdhip64 loader)
    │
    ▼
-cuda/gpurustc_kernels.fatbin  (universal SASS + PTX fallback)
+cuda/gpurustc_kernels.fatbin (NVIDIA sm_75..sm_120) / gpurustc_kernels.hsaco (AMD HIP)
 ```
 
 ### Why This Split Matters
