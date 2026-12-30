@@ -1,6 +1,9 @@
 #include <stdint.h>
 
-#ifdef __HIP_PLATFORM_AMD__
+#if defined(__HIP__) || defined(__HIPCC__) || defined(__HIP_PLATFORM_AMD__)
+#ifndef __HIP_PLATFORM_AMD__
+#define __HIP_PLATFORM_AMD__ 1
+#endif
 #include <hip/hip_runtime.h>
 #define GPURUSTC_LAUNCH_BOUNDS_64 __launch_bounds__(64, 4)
 #else
@@ -2675,7 +2678,7 @@ __global__ GPURUSTC_LAUNCH_BOUNDS_64 void k_parse_fns_gpu(
 // Ret/Call/Store barriers so loop-carried variables are never mis-folded.
 // ============================================================================
 static __device__ __forceinline__ int gpurustc_ctz64(uint64_t m) {
-#ifdef __HIP_PLATFORM_AMD__
+#if defined(__HIP__) || defined(__HIPCC__) || defined(__HIP_PLATFORM_AMD__)
     return __ffsll((unsigned long long)m) - 1;
 #else
     return __ffsll((long long)m) - 1;

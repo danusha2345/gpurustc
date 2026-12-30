@@ -67,7 +67,7 @@ check_arch_supported() {
     tmp_src="$(mktemp --suffix=.hip)"
     tmp_out="$(mktemp --suffix=.hsaco)"
     echo '__global__ void _probe() {}' > "$tmp_src"
-    if "$HIPCC_BIN" --genco -O1 -x hip --offload-arch="$arch" "$tmp_src" -o "$tmp_out" >/dev/null 2>&1; then
+    if "$HIPCC_BIN" --genco -O1 -x hip -D__HIP_PLATFORM_AMD__ --offload-arch="$arch" "$tmp_src" -o "$tmp_out" >/dev/null 2>&1; then
         rm -f "$tmp_src" "$tmp_out"
         return 0
     fi
@@ -112,7 +112,7 @@ echo "==> Building $OUT"
 echo "    source:  $SRC"
 echo "    targets: ${ARCH_LIST[*]}"
 
-"$HIPCC_BIN" --genco -O3 -x hip "${ARCH_FLAGS[@]}" "$SRC" -o "$OUT"
+"$HIPCC_BIN" --genco -O3 -x hip -D__HIP_PLATFORM_AMD__ "${ARCH_FLAGS[@]}" "$SRC" -o "$OUT"
 
 SIZE="$(stat -c%s "$OUT" 2>/dev/null || wc -c < "$OUT")"
 echo "==> OK: $OUT ($SIZE bytes)"

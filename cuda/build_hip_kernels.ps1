@@ -26,7 +26,7 @@ if ($Arch) {
     $archList = @("gfx1030", "gfx1031", "gfx1032", "gfx1100", "gfx1101", "gfx1102", "gfx1200", "gfx1201")
 }
 
-$flags = @("--genco", "-O3", "-x", "hip")
+$flags = @("--genco", "-O3", "-x", "hip", "-D__HIP_PLATFORM_AMD__")
 foreach ($a in $archList) {
     $flags += "--offload-arch=$a"
 }
