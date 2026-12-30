@@ -582,10 +582,43 @@ unsafe fn load_hip_api() -> Result<HipApi, String> {
     Err("AMD HIP dynamic loading is supported on Windows and Unix".into())
 }
 
+#[derive(Default)]
+struct VramScratchCache {
+    lex_ptr: CuDevicePtr,
+    lex_cap: usize,
+    cg_ptr: CuDevicePtr,
+    cg_cap: usize,
+}
+
+#[inline]
+fn profile_enabled() -> bool {
+    std::env::var("GPURUSTC_PROFILE")
+        .ok()
+        .map(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "true" | "yes"))
+        .unwrap_or(false)
+}
+
+#[inline]
+fn resolve_e2e_chunk_bytes(backend: ActiveGpuBackend, env_override: Option<&str>) -> usize {
+    if let Some(raw) = env_override {
+        let trimmed = raw.trim();
+        if !trimmed.is_empty() {
+            if let Ok(mb) = trimmed.parse::<usize>() {
+                return mb.saturating_mul(1024 * 1024);
+            }
+        }
+    }
+    match backend {
+        ActiveGpuBackend::Hip => 16 * 1024 * 1024, // 16 MiB fits RX 7900 XTX 96 MiB Infinity Cache
+        ActiveGpuBackend::Cuda => 0,               // Keep RTX 3090 single-shot path untouched
+    }
+}
+
 pub struct GpuCompilerContext {
     api: GpuApi,
     ctx: CuContext,
     module: CuModule,
+    scratch: std::sync::Mutex<VramScratchCache>,
     k_dfa_block_scan: CuFunction,
     k_dfa_scan_blocks: CuFunction,
     k_dfa_apply_prefix: CuFunction,
@@ -920,6 +953,7 @@ impl GpuCompilerContext {
                     api,
                     ctx,
                     module,
+                    scratch: std::sync::Mutex::new(VramScratchCache::default()),
                     device_index,
                     device_name,
                 })
@@ -937,6 +971,32 @@ impl GpuCompilerContext {
         self.api.bind_device(self.ctx, self.device_index)
     }
 
+    fn e2e_chunk_bytes(&self) -> usize {
+        let raw = std::env::var("GPURUSTC_CHUNK_MB").ok();
+        resolve_e2e_chunk_bytes(self.backend, raw.as_deref())
+    }
+
+    unsafe fn ensure_scratch_buf(
+        &self,
+        cur_ptr: &mut CuDevicePtr,
+        cur_cap: &mut usize,
+        needed: usize,
+    ) -> Result<CuDevicePtr, String> {
+        if *cur_ptr != 0 && *cur_cap >= needed {
+            return Ok(*cur_ptr);
+        }
+        if *cur_ptr != 0 {
+            unsafe { self.api.mem_free(*cur_ptr) };
+            *cur_ptr = 0;
+            *cur_cap = 0;
+        }
+        let alloc_sz = needed.max(4096).next_multiple_of(4096);
+        let ptr = unsafe { self.api.mem_alloc(alloc_sz)? };
+        *cur_ptr = ptr;
+        *cur_cap = alloc_sz;
+        Ok(ptr)
+    }
+
     /// Run the 3-pass block-level shared-memory 9-state DFA monoid lexer on CUDA cores.
     pub fn dfa_lex_gpu(&self, src: &[u8]) -> Result<Vec<u8>, String> {
         self.bind_current()?;
@@ -951,66 +1011,64 @@ impl GpuCompilerContext {
         let totals_bytes = (num_blocks as usize) * 9;
         let total_bytes = off_totals + totals_bytes;
 
+        let mut scratch_guard = self.scratch.lock().unwrap_or_else(|e| e.into_inner());
+        let scratch = &mut *scratch_guard;
         unsafe {
-            let d_buf: CuDevicePtr = self.api.mem_alloc(total_bytes)?;
+            let d_buf: CuDevicePtr =
+                self.ensure_scratch_buf(&mut scratch.lex_ptr, &mut scratch.lex_cap, total_bytes)?;
 
             let mut d_src = d_buf;
             let mut d_st = d_buf + off_st as u64;
             let mut d_totals = d_buf + off_totals as u64;
 
-            let res = (|| -> Result<Vec<u8>, String> {
-                self.api.memcpy_htod(d_src, src.as_ptr() as *const c_void, n).map_err(|e| format!("cuMemcpyHtoD(src): {e}"))?;
+            self.api.memcpy_htod(d_src, src.as_ptr() as *const c_void, n).map_err(|e| format!("cuMemcpyHtoD(src): {e}"))?;
 
-                // Pass 1: Block-level shared-memory reduction (1024 bytes/block, 256 threads)
-                let mut n_arg = n_u32;
-                let mut p_pass1: [*mut c_void; 3] = [
-                    &mut d_src as *mut _ as *mut c_void,
+            // Pass 1: Block-level shared-memory reduction (1024 bytes/block, 256 threads)
+            let mut n_arg = n_u32;
+            let mut p_pass1: [*mut c_void; 3] = [
+                &mut d_src as *mut _ as *mut c_void,
+                &mut d_totals as *mut _ as *mut c_void,
+                &mut n_arg as *mut _ as *mut c_void,
+            ];
+            let rc = self.api.launch_kernel(
+                self.k_dfa_block_scan, num_blocks, 1, 1, 256, 1, 1,
+                0, core::ptr::null_mut(), p_pass1.as_mut_ptr(), core::ptr::null_mut(),
+            );
+            if rc != 0 { return Err(format!("k_dfa_block_scan failed {}", self.api.fmt_rc(rc))); }
+
+            // Pass 2: Single-block inclusive scan over block_totals
+            if num_blocks > 1 {
+                let mut nb_arg = num_blocks;
+                let mut p_pass2: [*mut c_void; 2] = [
                     &mut d_totals as *mut _ as *mut c_void,
-                    &mut n_arg as *mut _ as *mut c_void,
+                    &mut nb_arg as *mut _ as *mut c_void,
                 ];
                 let rc = self.api.launch_kernel(
-                    self.k_dfa_block_scan, num_blocks, 1, 1, 256, 1, 1,
-                    0, core::ptr::null_mut(), p_pass1.as_mut_ptr(), core::ptr::null_mut(),
+                    self.k_dfa_scan_blocks, 1, 1, 1, 256, 1, 1,
+                    0, core::ptr::null_mut(), p_pass2.as_mut_ptr(), core::ptr::null_mut(),
                 );
-                if rc != 0 { return Err(format!("k_dfa_block_scan failed {}", self.api.fmt_rc(rc))); }
+                if rc != 0 { return Err(format!("k_dfa_scan_blocks failed {}", self.api.fmt_rc(rc))); }
+            }
 
-                // Pass 2: Single-block inclusive scan over block_totals
-                if num_blocks > 1 {
-                    let mut nb_arg = num_blocks;
-                    let mut p_pass2: [*mut c_void; 2] = [
-                        &mut d_totals as *mut _ as *mut c_void,
-                        &mut nb_arg as *mut _ as *mut c_void,
-                    ];
-                    let rc = self.api.launch_kernel(
-                        self.k_dfa_scan_blocks, 1, 1, 1, 256, 1, 1,
-                        0, core::ptr::null_mut(), p_pass2.as_mut_ptr(), core::ptr::null_mut(),
-                    );
-                    if rc != 0 { return Err(format!("k_dfa_scan_blocks failed {}", self.api.fmt_rc(rc))); }
-                }
+            // Pass 3: Apply block prefix and emit final uint8_t states
+            let mut n_arg3 = n_u32;
+            let mut p_pass3: [*mut c_void; 4] = [
+                &mut d_src as *mut _ as *mut c_void,
+                &mut d_totals as *mut _ as *mut c_void,
+                &mut d_st as *mut _ as *mut c_void,
+                &mut n_arg3 as *mut _ as *mut c_void,
+            ];
+            let rc = self.api.launch_kernel(
+                self.k_dfa_apply_prefix, num_blocks, 1, 1, 256, 1, 1,
+                0, core::ptr::null_mut(), p_pass3.as_mut_ptr(), core::ptr::null_mut(),
+            );
+            if rc != 0 { return Err(format!("k_dfa_apply_prefix failed {}", self.api.fmt_rc(rc))); }
 
-                // Pass 3: Apply block prefix and emit final uint8_t states
-                let mut n_arg3 = n_u32;
-                let mut p_pass3: [*mut c_void; 4] = [
-                    &mut d_src as *mut _ as *mut c_void,
-                    &mut d_totals as *mut _ as *mut c_void,
-                    &mut d_st as *mut _ as *mut c_void,
-                    &mut n_arg3 as *mut _ as *mut c_void,
-                ];
-                let rc = self.api.launch_kernel(
-                    self.k_dfa_apply_prefix, num_blocks, 1, 1, 256, 1, 1,
-                    0, core::ptr::null_mut(), p_pass3.as_mut_ptr(), core::ptr::null_mut(),
-                );
-                if rc != 0 { return Err(format!("k_dfa_apply_prefix failed {}", self.api.fmt_rc(rc))); }
+            self.api.synchronize().map_err(|e| format!("cuCtxSynchronize: {e}"))?;
 
-                self.api.synchronize().map_err(|e| format!("cuCtxSynchronize: {e}"))?;
-
-                let mut out = vec![0u8; n];
-                self.api.memcpy_dtoh(out.as_mut_ptr() as *mut c_void, d_st, n).map_err(|e| format!("cuMemcpyDtoH(states): {e}"))?;
-                Ok(out)
-            })();
-
-            self.api.mem_free(d_buf);
-            res
+            let mut out = vec![0u8; n];
+            self.api.memcpy_dtoh(out.as_mut_ptr() as *mut c_void, d_st, n).map_err(|e| format!("cuMemcpyDtoH(states): {e}"))?;
+            Ok(out)
         }
     }
 
@@ -1037,93 +1095,107 @@ impl GpuCompilerContext {
         let stats_bytes = 4 * core::mem::size_of::<u64>();
         let total_bytes = off_stats + stats_bytes;
 
+        let prof = profile_enabled();
+        let t_alloc = std::time::Instant::now();
+        let mut scratch_guard = self.scratch.lock().unwrap_or_else(|e| e.into_inner());
+        let scratch = &mut *scratch_guard;
         unsafe {
-            let d_buf: CuDevicePtr = self.api.mem_alloc(total_bytes)?;
+            let d_buf: CuDevicePtr =
+                self.ensure_scratch_buf(&mut scratch.lex_ptr, &mut scratch.lex_cap, total_bytes)?;
+            let alloc_ms = t_alloc.elapsed().as_secs_f64() * 1000.0;
 
             let mut d_src = d_buf;
             let mut d_st = d_buf + off_st as u64;
             let mut d_totals = d_buf + off_totals as u64;
             let mut d_stats = d_buf + off_stats as u64;
 
-            let res = (|| -> Result<(Vec<u8>, [u64; 4]), String> {
-                self.api.memcpy_htod(d_src, src.as_ptr() as *const c_void, n).map_err(|e| format!("cuMemcpyHtoD(src): {e}"))?;
+            let t_h2d = std::time::Instant::now();
+            self.api.memcpy_htod(d_src, src.as_ptr() as *const c_void, n).map_err(|e| format!("cuMemcpyHtoD(src): {e}"))?;
 
-                let zero_stats = [0u64; 4];
-                self.api.memcpy_htod(d_stats, zero_stats.as_ptr() as *const c_void, stats_bytes).map_err(|e| format!("cuMemcpyHtoD(stats_zero): {e}"))?;
+            let zero_stats = [0u64; 4];
+            self.api.memcpy_htod(d_stats, zero_stats.as_ptr() as *const c_void, stats_bytes).map_err(|e| format!("cuMemcpyHtoD(stats_zero): {e}"))?;
+            let h2d_ms = t_h2d.elapsed().as_secs_f64() * 1000.0;
 
-                // Pass 1: Block-level shared-memory reduction (1024 bytes/block, 256 threads)
-                let mut n_arg = n_u32;
-                let mut p_pass1: [*mut c_void; 3] = [
-                    &mut d_src as *mut _ as *mut c_void,
+            let t_k = std::time::Instant::now();
+            // Pass 1: Block-level shared-memory reduction (1024 bytes/block, 256 threads)
+            let mut n_arg = n_u32;
+            let mut p_pass1: [*mut c_void; 3] = [
+                &mut d_src as *mut _ as *mut c_void,
+                &mut d_totals as *mut _ as *mut c_void,
+                &mut n_arg as *mut _ as *mut c_void,
+            ];
+            let rc = self.api.launch_kernel(
+                self.k_dfa_block_scan, num_blocks, 1, 1, 256, 1, 1,
+                0, core::ptr::null_mut(), p_pass1.as_mut_ptr(), core::ptr::null_mut(),
+            );
+            if rc != 0 { return Err(format!("k_dfa_block_scan failed {}", self.api.fmt_rc(rc))); }
+
+            // Pass 2: Single-block inclusive scan over block_totals
+            if num_blocks > 1 {
+                let mut nb_arg = num_blocks;
+                let mut p_pass2: [*mut c_void; 2] = [
                     &mut d_totals as *mut _ as *mut c_void,
-                    &mut n_arg as *mut _ as *mut c_void,
+                    &mut nb_arg as *mut _ as *mut c_void,
                 ];
                 let rc = self.api.launch_kernel(
-                    self.k_dfa_block_scan, num_blocks, 1, 1, 256, 1, 1,
-                    0, core::ptr::null_mut(), p_pass1.as_mut_ptr(), core::ptr::null_mut(),
+                    self.k_dfa_scan_blocks, 1, 1, 1, 256, 1, 1,
+                    0, core::ptr::null_mut(), p_pass2.as_mut_ptr(), core::ptr::null_mut(),
                 );
-                if rc != 0 { return Err(format!("k_dfa_block_scan failed {}", self.api.fmt_rc(rc))); }
+                if rc != 0 { return Err(format!("k_dfa_scan_blocks failed {}", self.api.fmt_rc(rc))); }
+            }
 
-                // Pass 2: Single-block inclusive scan over block_totals
-                if num_blocks > 1 {
-                    let mut nb_arg = num_blocks;
-                    let mut p_pass2: [*mut c_void; 2] = [
-                        &mut d_totals as *mut _ as *mut c_void,
-                        &mut nb_arg as *mut _ as *mut c_void,
-                    ];
-                    let rc = self.api.launch_kernel(
-                        self.k_dfa_scan_blocks, 1, 1, 1, 256, 1, 1,
-                        0, core::ptr::null_mut(), p_pass2.as_mut_ptr(), core::ptr::null_mut(),
-                    );
-                    if rc != 0 { return Err(format!("k_dfa_scan_blocks failed {}", self.api.fmt_rc(rc))); }
-                }
+            // Pass 3: Apply block prefix and emit final uint8_t states
+            let mut n_arg3 = n_u32;
+            let mut p_pass3: [*mut c_void; 4] = [
+                &mut d_src as *mut _ as *mut c_void,
+                &mut d_totals as *mut _ as *mut c_void,
+                &mut d_st as *mut _ as *mut c_void,
+                &mut n_arg3 as *mut _ as *mut c_void,
+            ];
+            let rc = self.api.launch_kernel(
+                self.k_dfa_apply_prefix, num_blocks, 1, 1, 256, 1, 1,
+                0, core::ptr::null_mut(), p_pass3.as_mut_ptr(), core::ptr::null_mut(),
+            );
+            if rc != 0 { return Err(format!("k_dfa_apply_prefix failed {}", self.api.fmt_rc(rc))); }
 
-                // Pass 3: Apply block prefix and emit final uint8_t states
-                let mut n_arg3 = n_u32;
-                let mut p_pass3: [*mut c_void; 4] = [
-                    &mut d_src as *mut _ as *mut c_void,
-                    &mut d_totals as *mut _ as *mut c_void,
-                    &mut d_st as *mut _ as *mut c_void,
-                    &mut n_arg3 as *mut _ as *mut c_void,
-                ];
-                let rc = self.api.launch_kernel(
-                    self.k_dfa_apply_prefix, num_blocks, 1, 1, 256, 1, 1,
-                    0, core::ptr::null_mut(), p_pass3.as_mut_ptr(), core::ptr::null_mut(),
+            // Pass 4: Parallel GPU token & keyword scanner directly on (d_src, d_st) in VRAM
+            let mut n_arg4 = n_u32;
+            let mut p_pass4: [*mut c_void; 4] = [
+                &mut d_src as *mut _ as *mut c_void,
+                &mut d_st as *mut _ as *mut c_void,
+                &mut n_arg4 as *mut _ as *mut c_void,
+                &mut d_stats as *mut _ as *mut c_void,
+            ];
+            let rc = self.api.launch_kernel(
+                self.k_token_stats, num_blocks, 1, 1, 256, 1, 1,
+                0, core::ptr::null_mut(), p_pass4.as_mut_ptr(), core::ptr::null_mut(),
+            );
+            if rc != 0 { return Err(format!("k_token_stats_gpu failed {}", self.api.fmt_rc(rc))); }
+
+            self.api.synchronize().map_err(|e| format!("cuCtxSynchronize: {e}"))?;
+            let lex_k_ms = t_k.elapsed().as_secs_f64() * 1000.0;
+
+            let t_d2h = std::time::Instant::now();
+            let mut stats = [0u64; 4];
+            self.api.memcpy_dtoh(stats.as_mut_ptr() as *mut c_void, d_stats, stats_bytes).map_err(|e| format!("cuMemcpyDtoH(stats): {e}"))?;
+
+            let states = if copy_states_dtoh {
+                let mut out = vec![0u8; n];
+                self.api.memcpy_dtoh(out.as_mut_ptr() as *mut c_void, d_st, n).map_err(|e| format!("cuMemcpyDtoH(states): {e}"))?;
+                out
+            } else {
+                Vec::new()
+            };
+            let d2h_ms = t_d2h.elapsed().as_secs_f64() * 1000.0;
+
+            if prof {
+                eprintln!(
+                    "[gpurustc PROFILE] backend={} op=corpus n={n}B | alloc={alloc_ms:.2}ms h2d={h2d_ms:.2}ms lex_k={lex_k_ms:.2}ms d2h={d2h_ms:.2}ms",
+                    self.backend.as_str()
                 );
-                if rc != 0 { return Err(format!("k_dfa_apply_prefix failed {}", self.api.fmt_rc(rc))); }
+            }
 
-                // Pass 4: Parallel GPU token & keyword scanner directly on (d_src, d_st) in VRAM
-                let mut n_arg4 = n_u32;
-                let mut p_pass4: [*mut c_void; 4] = [
-                    &mut d_src as *mut _ as *mut c_void,
-                    &mut d_st as *mut _ as *mut c_void,
-                    &mut n_arg4 as *mut _ as *mut c_void,
-                    &mut d_stats as *mut _ as *mut c_void,
-                ];
-                let rc = self.api.launch_kernel(
-                    self.k_token_stats, num_blocks, 1, 1, 256, 1, 1,
-                    0, core::ptr::null_mut(), p_pass4.as_mut_ptr(), core::ptr::null_mut(),
-                );
-                if rc != 0 { return Err(format!("k_token_stats_gpu failed {}", self.api.fmt_rc(rc))); }
-
-                self.api.synchronize().map_err(|e| format!("cuCtxSynchronize: {e}"))?;
-
-                let mut stats = [0u64; 4];
-                self.api.memcpy_dtoh(stats.as_mut_ptr() as *mut c_void, d_stats, stats_bytes).map_err(|e| format!("cuMemcpyDtoH(stats): {e}"))?;
-
-                let states = if copy_states_dtoh {
-                    let mut out = vec![0u8; n];
-                    self.api.memcpy_dtoh(out.as_mut_ptr() as *mut c_void, d_st, n).map_err(|e| format!("cuMemcpyDtoH(states): {e}"))?;
-                    out
-                } else {
-                    Vec::new()
-                };
-
-                Ok((states, stats))
-            })();
-
-            self.api.mem_free(d_buf);
-            res
+            Ok((states, stats))
         }
     }
 
@@ -1532,6 +1604,39 @@ impl GpuCompilerContext {
         src: &[u8],
         abi: TargetAbi,
     ) -> Result<Option<(CodegenResult, f64, f64, f64)>, String> {
+        let chunk_bytes = self.e2e_chunk_bytes();
+        if chunk_bytes > 0 && src.len() > chunk_bytes {
+            let k = src.len().div_ceil(chunk_bytes);
+            if let Some(slices) = split_source_at_fn_boundaries(src, k) {
+                if slices.len() > 1 {
+                    let mut shard_codes = Vec::with_capacity(slices.len());
+                    let mut lex_sum = 0.0f64;
+                    let mut parse_sum = 0.0f64;
+                    let mut cg_sum = 0.0f64;
+                    for slice in slices {
+                        match self.compile_source_gpu_e2e_single(slice, abi)? {
+                            Some((cr, l, p, c)) => {
+                                lex_sum += l;
+                                parse_sum += p;
+                                cg_sum += c;
+                                shard_codes.push(cr);
+                            }
+                            None => return Ok(None),
+                        }
+                    }
+                    let merged = merge_codegen_results(abi, shard_codes);
+                    return Ok(Some((merged, lex_sum, parse_sum, cg_sum)));
+                }
+            }
+        }
+        self.compile_source_gpu_e2e_single(src, abi)
+    }
+
+    fn compile_source_gpu_e2e_single(
+        &self,
+        src: &[u8],
+        abi: TargetAbi,
+    ) -> Result<Option<(CodegenResult, f64, f64, f64)>, String> {
         self.bind_current()?;
         let n = src.len();
         if n == 0 {
@@ -1565,6 +1670,7 @@ impl GpuCompilerContext {
             return Ok(None);
         };
 
+        let prof = profile_enabled();
         let t0 = std::time::Instant::now();
         let n_u32 = n as u32;
         let num_blocks = (n_u32 + 1023) / 1024;
@@ -1587,8 +1693,16 @@ impl GpuCompilerContext {
         let off_ends = (off_starts + spans_bytes + 15) & !15;
         let lex_total_bytes = off_ends + spans_bytes;
 
+        let mut scratch_guard = self.scratch.lock().unwrap_or_else(|e| e.into_inner());
+        let scratch = &mut *scratch_guard;
         unsafe {
-            let d_lex_buf: CuDevicePtr = self.api.mem_alloc(lex_total_bytes)?;
+            let t_alloc1 = std::time::Instant::now();
+            let d_lex_buf: CuDevicePtr = self.ensure_scratch_buf(
+                &mut scratch.lex_ptr,
+                &mut scratch.lex_cap,
+                lex_total_bytes,
+            )?;
+            let mut alloc_ms = t_alloc1.elapsed().as_secs_f64() * 1000.0;
 
             let mut d_src = d_lex_buf;
             let mut d_st = d_lex_buf + off_st as u64;
@@ -1600,8 +1714,11 @@ impl GpuCompilerContext {
             let mut d_starts = d_lex_buf + off_starts as u64;
             let mut d_ends = d_lex_buf + off_ends as u64;
 
-            let res = (|| -> Result<Option<(CodegenResult, f64, f64, f64)>, String> {
-                self.api.memcpy_htod(d_src, src.as_ptr() as *const c_void, n).map_err(|e| format!("cuMemcpyHtoD(src): {e}"))?;
+            let t_h2d1 = std::time::Instant::now();
+            self.api.memcpy_htod(d_src, src.as_ptr() as *const c_void, n).map_err(|e| format!("cuMemcpyHtoD(src): {e}"))?;
+            let mut h2d_ms = t_h2d1.elapsed().as_secs_f64() * 1000.0;
+
+            let t_lex_k = std::time::Instant::now();
 
                 // Pass 1: DFA block scan
                 let mut n_arg1 = n_u32;
@@ -1739,10 +1856,13 @@ impl GpuCompilerContext {
                 }
 
                 self.api.synchronize().map_err(|e| format!("cuCtxSynchronize: {e}"))?;
+                let lex_k_ms = t_lex_k.elapsed().as_secs_f64() * 1000.0;
 
                 // Copy back ONLY 8 bytes (total_starts, total_ends) — zero span D2H/sort/H2D!
+                let t_d2h_cnt = std::time::Instant::now();
                 let mut counts = [0u32; 2];
                 self.api.memcpy_dtoh(counts.as_mut_ptr() as *mut c_void, d_counts, counts_bytes).map_err(|e| format!("cuMemcpyDtoH(counts): {e}"))?;
+                let mut d2h_ms = t_d2h_cnt.elapsed().as_secs_f64() * 1000.0;
                 let start_count = counts[0];
                 let end_count = counts[1];
                 if start_count == 0
@@ -1811,7 +1931,13 @@ impl GpuCompilerContext {
                 let off_compact_code = (off_compact_total + compact_total_bytes_sz + 15) & !15;
                 let cg_total_bytes = off_compact_code + extra_compact_code_bytes;
 
-                let d_cg_buf: CuDevicePtr = self.api.mem_alloc(cg_total_bytes)?;
+                let t_alloc2 = std::time::Instant::now();
+                let d_cg_buf: CuDevicePtr = self.ensure_scratch_buf(
+                    &mut scratch.cg_ptr,
+                    &mut scratch.cg_cap,
+                    cg_total_bytes,
+                )?;
+                alloc_ms += t_alloc2.elapsed().as_secs_f64() * 1000.0;
 
                 let mut d_funcs = d_cg_buf;
                 let mut d_insts = d_cg_buf + off_insts as u64;
@@ -1826,9 +1952,12 @@ impl GpuCompilerContext {
                     d_cg_buf + off_compact_code as u64
                 };
 
-                let cg_res = (|| -> Result<Option<(CodegenResult, f64, f64, f64)>, String> {
-                    let zero_fail = 0u32;
-                    self.api.memcpy_htod(d_fail, &zero_fail as *const u32 as *const c_void, fail_bytes).map_err(|e| format!("cuMemcpyHtoD(fail_zero): {e}"))?;
+                let t_h2d2 = std::time::Instant::now();
+                let zero_fail = 0u32;
+                self.api.memcpy_htod(d_fail, &zero_fail as *const u32 as *const c_void, fail_bytes).map_err(|e| format!("cuMemcpyHtoD(fail_zero): {e}"))?;
+                h2d_ms += t_h2d2.elapsed().as_secs_f64() * 1000.0;
+
+                let t_cg_k = std::time::Instant::now();
 
                     let mut nf_u32 = nf as u32;
                     let mut inst_stride_arg = inst_stride;
@@ -1938,6 +2067,8 @@ impl GpuCompilerContext {
                     }
 
                     self.api.synchronize().map_err(|e| format!("cuCtxSynchronize(e2e): {e}"))?;
+                    let cg_k_ms = t_cg_k.elapsed().as_secs_f64() * 1000.0;
+                    let t_d2h2 = std::time::Instant::now();
 
                     let mut fail_flag = 0u32;
                     self.api.memcpy_dtoh(&mut fail_flag as *mut u32 as *mut c_void, d_fail, fail_bytes).map_err(|e| format!("cuMemcpyDtoH(fail_flag): {e}"))?;
@@ -1989,7 +2120,14 @@ impl GpuCompilerContext {
                         }
                     }
 
+                    d2h_ms += t_d2h2.elapsed().as_secs_f64() * 1000.0;
                     let cg_ms = t1.elapsed().as_secs_f64() * 1000.0;
+                    if prof {
+                        eprintln!(
+                            "[gpurustc PROFILE] backend={} op=e2e n={n}B nf={nf} | alloc={alloc_ms:.2}ms h2d={h2d_ms:.2}ms lex_k={lex_k_ms:.2}ms cg_k={cg_k_ms:.2}ms d2h={d2h_ms:.2}ms",
+                            self.backend.as_str()
+                        );
+                    }
 
                     Ok(Some((
                         CodegenResult {
@@ -2002,14 +2140,6 @@ impl GpuCompilerContext {
                         0.0,
                         cg_ms,
                     )))
-                })();
-
-                self.api.mem_free(d_cg_buf);
-                cg_res
-            })();
-
-            self.api.mem_free(d_lex_buf);
-            res
         }
     }
 }
@@ -2054,6 +2184,21 @@ fn extract_fn_name_from_start(src: &[u8], start: u32) -> Option<String> {
 impl Drop for GpuCompilerContext {
     fn drop(&mut self) {
         unsafe {
+            if let Ok(mut scratch) = self.scratch.lock() {
+                if scratch.lex_ptr != 0 || scratch.cg_ptr != 0 {
+                    let _ = self.api.bind_device(self.ctx, self.device_index);
+                }
+                if scratch.lex_ptr != 0 {
+                    self.api.mem_free(scratch.lex_ptr);
+                    scratch.lex_ptr = 0;
+                    scratch.lex_cap = 0;
+                }
+                if scratch.cg_ptr != 0 {
+                    self.api.mem_free(scratch.cg_ptr);
+                    scratch.cg_ptr = 0;
+                    scratch.cg_cap = 0;
+                }
+            }
             self.api.unload_and_destroy(self.ctx, self.module, self.device_index);
         }
     }
@@ -2618,6 +2763,15 @@ mod pool_tests {
         assert!(is_binary_kernel_module(Path::new("k.bin"), b"__CLANG_OFFLOAD_BUNDLE__"));
         assert!(is_binary_kernel_module(Path::new("k.bin"), b"CCOB\x01\x00"));
         assert!(!is_binary_kernel_module(Path::new("k.ptx"), b".version 8.0\n"));
+    }
+
+    #[test]
+    fn e2e_chunk_bytes_defaults_and_overrides() {
+        assert_eq!(resolve_e2e_chunk_bytes(ActiveGpuBackend::Hip, None), 16 * 1024 * 1024);
+        assert_eq!(resolve_e2e_chunk_bytes(ActiveGpuBackend::Cuda, None), 0);
+        assert_eq!(resolve_e2e_chunk_bytes(ActiveGpuBackend::Hip, Some("0")), 0);
+        assert_eq!(resolve_e2e_chunk_bytes(ActiveGpuBackend::Cuda, Some("8")), 8 * 1024 * 1024);
+        assert_eq!(resolve_e2e_chunk_bytes(ActiveGpuBackend::Hip, Some("bad")), 16 * 1024 * 1024);
     }
 
     #[test]

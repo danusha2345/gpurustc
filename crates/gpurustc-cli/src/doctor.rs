@@ -288,26 +288,31 @@ pub fn run_doctor() -> i32 {
         }
     }
 
-    #[cfg(windows)]
+    #[cfg(any(windows, all(unix, target_arch = "x86_64")))]
     {
+        let jit_label = if cfg!(windows) {
+            "Win64 JIT exec"
+        } else {
+            "SysV x86-64 JIT exec"
+        };
         match gpurustc_codegen::jit_exec_i64(&cpu_res, "fib", &[20]) {
             Ok(6765) => {
-                println!("  [OK]   Win64 JIT exec: fib(20) == 6765");
+                println!("  [OK]   {jit_label}: fib(20) == 6765");
             }
             Ok(other) => {
-                println!("  [FAIL] Win64 JIT exec: expected fib(20) == 6765, got {other}");
+                println!("  [FAIL] {jit_label}: expected fib(20) == 6765, got {other}");
                 failed = true;
             }
             Err(e) => {
-                println!("  [FAIL] Win64 JIT exec error: {e}");
+                println!("  [FAIL] {jit_label} error: {e}");
                 failed = true;
             }
         }
     }
 
-    #[cfg(not(windows))]
+    #[cfg(not(any(windows, all(unix, target_arch = "x86_64"))))]
     {
-        println!("  [SKIP] In-memory JIT exec is Windows x64 only (SysV ELF64 .o codegen verified)");
+        println!("  [SKIP] In-memory JIT exec is x86-64 Windows/Unix only (ELF64 .o codegen verified)");
     }
 
     let exe_str = std::env::current_exe()

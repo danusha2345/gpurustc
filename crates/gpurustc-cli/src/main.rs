@@ -7,7 +7,7 @@ use std::time::Instant;
 use gpurustc_codegen::{codegen_module_cpu, optimize_mir_module, write_coff_x64, write_elf64_x86_64};
 use gpurustc_cuda::{ActiveGpuBackend, GpuBackend, GpuCompilerPool};
 use gpurustc_frontend::Parser;
-use gpurustc_ir::{CodegenResult, MirModule, TargetAbi, TokenKind};
+use gpurustc_ir::{CodegenResult, MirModule, TargetAbi};
 use gpurustc_lexer::{dfa_monoid_scan_states, tokens_from_states};
 
 pub(crate) fn find_cuda_kernel_binary() -> Option<PathBuf> {
@@ -284,7 +284,7 @@ fn generate_bench_source(num_funcs: usize) -> String {
     s
 }
 
-#[cfg(any(windows, test))]
+#[cfg(any(windows, all(unix, target_arch = "x86_64"), test))]
 fn expected_bench_val(idx: usize, a: i64, b: i64) -> i64 {
     let k = ((idx % 97) + 3) as i64;
     let mut acc = a + k;
@@ -294,7 +294,7 @@ fn expected_bench_val(idx: usize, a: i64, b: i64) -> i64 {
     acc
 }
 
-#[cfg(any(windows, test))]
+#[cfg(any(windows, all(unix, target_arch = "x86_64"), test))]
 fn sample_bench_indices(num_funcs: usize) -> Vec<usize> {
     if num_funcs == 0 {
         return Vec::new();
@@ -335,7 +335,7 @@ fn verify_bench_execution(
             m.status
         ));
     }
-    #[cfg(windows)]
+    #[cfg(any(windows, all(unix, target_arch = "x86_64")))]
     {
         let indices = sample_bench_indices(num_funcs);
         let inputs = [(13i64, 42i64), (-7i64, 99i64)];
@@ -357,13 +357,13 @@ fn verify_bench_execution(
         );
         Ok(())
     }
-    #[cfg(not(windows))]
+    #[cfg(not(any(windows, all(unix, target_arch = "x86_64"))))]
     {
         if num_funcs > 0 && res.code.is_empty() {
             return Err("bench execution verify failed: emitted code buffer is empty".to_string());
         }
         println!(
-            "  [VERIFY-EXEC] PASS (non-Windows metadata check): {num_funcs} functions across {gpu_count} GPU(s) emitted {} B with status=0 (Win64 JIT exec skipped)",
+            "  [VERIFY-EXEC] PASS (metadata check): {num_funcs} functions across {gpu_count} GPU(s) emitted {} B with status=0 (JIT skipped on this target)",
             res.code.len()
         );
         Ok(())
@@ -606,6 +606,101 @@ fn jit_bench_i64(
     }
 }
 
+/// Allocate executable memory once (POSIX W^X `mmap`/`mprotect`) and time `iters`
+/// invocations of a compiled x86-64 SysV function.
+#[cfg(all(unix, target_arch = "x86_64"))]
+fn jit_bench_i64(
+    res: &CodegenResult,
+    fn_name: &str,
+    args: &[i64],
+    iters: usize,
+) -> Result<(i64, f64), String> {
+    use core::ffi::{c_int, c_void};
+
+    unsafe extern "C" {
+        fn mmap(
+            addr: *mut c_void,
+            length: usize,
+            prot: c_int,
+            flags: c_int,
+            fd: c_int,
+            offset: i64,
+        ) -> *mut c_void;
+        fn mprotect(addr: *mut c_void, len: usize, prot: c_int) -> c_int;
+        fn munmap(addr: *mut c_void, length: usize) -> c_int;
+    }
+    const PROT_READ: c_int = 1;
+    const PROT_WRITE: c_int = 2;
+    const PROT_EXEC: c_int = 4;
+    const MAP_PRIVATE: c_int = 0x02;
+    #[cfg(target_os = "macos")]
+    const MAP_ANONYMOUS: c_int = 0x1000;
+    #[cfg(not(target_os = "macos"))]
+    const MAP_ANONYMOUS: c_int = 0x20;
+    const MAP_FAILED: *mut c_void = (!0usize) as *mut c_void;
+
+    let idx = res
+        .func_names
+        .iter()
+        .position(|n| n == fn_name)
+        .ok_or_else(|| format!("function '{fn_name}' not found"))?;
+    let meta = res.metas[idx];
+    if meta.status != 0 {
+        return Err(format!(
+            "function '{fn_name}' failed codegen with status {}",
+            meta.status
+        ));
+    }
+    let alloc_sz = res.code.len().max(4096);
+    let iters = iters.max(1);
+
+    unsafe {
+        let mem = mmap(
+            core::ptr::null_mut(),
+            alloc_sz,
+            PROT_READ | PROT_WRITE,
+            MAP_PRIVATE | MAP_ANONYMOUS,
+            -1,
+            0,
+        );
+        if mem.is_null() || mem == MAP_FAILED {
+            return Err("mmap(RW) failed for JIT benchmark buffer".into());
+        }
+        core::ptr::copy_nonoverlapping(res.code.as_ptr(), mem as *mut u8, res.code.len());
+        if mprotect(mem, alloc_sz, PROT_READ | PROT_EXEC) != 0 {
+            let _ = munmap(mem, alloc_sz);
+            return Err("mprotect(RX) failed for JIT benchmark buffer".into());
+        }
+        let entry = (mem as *const u8).add(meta.code_offset as usize);
+        let f: extern "C" fn(i64, i64, i64, i64) -> i64 = core::mem::transmute(entry);
+        let a0 = *args.first().unwrap_or(&0);
+        let a1 = *args.get(1).unwrap_or(&0);
+        let a2 = *args.get(2).unwrap_or(&0);
+        let a3 = *args.get(3).unwrap_or(&0);
+
+        let expected = std::hint::black_box(f(
+            std::hint::black_box(a0),
+            std::hint::black_box(a1),
+            std::hint::black_box(a2),
+            std::hint::black_box(a3),
+        ));
+
+        let t0 = Instant::now();
+        let mut last = expected;
+        for _ in 0..iters {
+            last = std::hint::black_box(f(
+                std::hint::black_box(a0),
+                std::hint::black_box(a1),
+                std::hint::black_box(a2),
+                std::hint::black_box(a3),
+            ));
+        }
+        let exec_ms = t0.elapsed().as_secs_f64() * 1000.0;
+        let _ = munmap(mem, alloc_sz);
+        Ok((last, exec_ms))
+    }
+}
+
 pub(crate) fn codegen_mir_module(
     module: &MirModule,
     backend: &str,
@@ -839,7 +934,7 @@ fn main() {
                         eprintln!("ERROR: {e}");
                         std::process::exit(1);
                     });
-            #[cfg(windows)]
+            #[cfg(any(windows, all(unix, target_arch = "x86_64")))]
             {
                 let val = gpurustc_codegen::jit_exec_i64(&res, &fn_name, &fn_args)
                     .unwrap_or_else(|e| {
@@ -849,10 +944,10 @@ fn main() {
                 println!("[gpurustc] {label} | lex={lex_ms:.2}ms parse={parse_ms:.2}ms codegen={cg_ms:.2}ms");
                 println!("{fn_name}({fn_args:?}) = {val}");
             }
-            #[cfg(not(windows))]
+            #[cfg(not(any(windows, all(unix, target_arch = "x86_64"))))]
             {
                 let _ = (res, label, lex_ms, parse_ms, cg_ms, fn_name, fn_args);
-                eprintln!("ERROR: in-memory JIT execution is currently implemented on Windows x64");
+                eprintln!("ERROR: in-memory JIT execution is implemented on x86-64 Windows/Unix");
                 std::process::exit(1);
             }
         }
@@ -897,7 +992,7 @@ fn main() {
                         std::process::exit(1);
                     });
             let compile_ms = lex_ms + parse_ms + cg_ms;
-            #[cfg(windows)]
+            #[cfg(any(windows, all(unix, target_arch = "x86_64")))]
             {
                 let (val, exec_ms) = jit_bench_i64(&res, &fn_name, &fn_args, iters)
                     .unwrap_or_else(|e| {
@@ -917,10 +1012,10 @@ fn main() {
                     "  exec={exec_ms:.3} ms ({us_per_iter:.3} us/iter) | result={val}"
                 );
             }
-            #[cfg(not(windows))]
+            #[cfg(not(any(windows, all(unix, target_arch = "x86_64"))))]
             {
                 let _ = (res, label, compile_ms, fn_name, fn_args, iters);
-                eprintln!("ERROR: bench-exec JIT is currently implemented on Windows x64");
+                eprintln!("ERROR: bench-exec JIT is implemented on x86-64 Windows/Unix");
                 std::process::exit(1);
             }
         }
@@ -1273,22 +1368,12 @@ fn main() {
                         let lex_ms = t_lex.elapsed().as_secs_f64() * 1000.0;
 
                         let t_tok = Instant::now();
-                        let toks = tokens_from_states(&buf, &states);
+                        let cpu_stats = gpurustc_lexer::dfa_token_stats(&buf, &states);
                         let tok_ms = t_tok.elapsed().as_secs_f64() * 1000.0;
-
-                        let mut fn_count = 0usize;
-                        let mut struct_count = 0usize;
-                        let mut impl_count = 0usize;
-                        for tok in &toks {
-                            if tok.kind == TokenKind::KwFn as u16 {
-                                fn_count += 1;
-                            } else if tok.kind == TokenKind::KwStruct as u16 {
-                                struct_count += 1;
-                            } else if tok.kind == TokenKind::KwImpl as u16 {
-                                impl_count += 1;
-                            }
-                        }
-                        let total_tokens = toks.len().saturating_sub(1);
+                        let total_tokens = cpu_stats[0] as usize;
+                        let fn_count = cpu_stats[1] as usize;
+                        let struct_count = cpu_stats[2] as usize;
+                        let impl_count = cpu_stats[3] as usize;
                         (
                             total_bytes,
                             total_tokens,
@@ -1297,7 +1382,7 @@ fn main() {
                             impl_count,
                             lex_ms,
                             tok_ms,
-                            "CPU-oracle".to_string(),
+                            "CPU-oracle (DFA stats)".to_string(),
                         )
                     }
                 };
@@ -1421,7 +1506,7 @@ fn main() {
             }
 
             if let Some(ref target_fn) = fn_name {
-                #[cfg(windows)]
+                #[cfg(any(windows, all(unix, target_arch = "x86_64")))]
                 {
                     let val = gpurustc_codegen::jit_exec_i64(&res, target_fn, &fn_args)
                         .unwrap_or_else(|e| {
@@ -1437,10 +1522,10 @@ fn main() {
                     }
                     println!("{target_fn}({fn_args:?}) = {val}");
                 }
-                #[cfg(not(windows))]
+                #[cfg(not(any(windows, all(unix, target_arch = "x86_64"))))]
                 {
                     let _ = (target_fn, fn_args);
-                    eprintln!("ERROR: in-memory JIT execution is currently implemented on Windows x64");
+                    eprintln!("ERROR: in-memory JIT execution is implemented on x86-64 Windows/Unix");
                     std::process::exit(1);
                 }
             } else if out_path.is_none() {

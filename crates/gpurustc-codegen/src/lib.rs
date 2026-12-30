@@ -1577,6 +1577,13 @@ pub fn write_elf64_x86_64(res: &CodegenResult) -> Vec<u8> {
 /// Copies the entire module buffer so intra-module calls & recursion work seamlessly.
 #[cfg(windows)]
 pub fn jit_exec_i64(res: &CodegenResult, fn_name: &str, args: &[i64]) -> Result<i64, String> {
+    if res.abi != TargetAbi::host_default() {
+        return Err(format!(
+            "JIT ABI mismatch: code compiled for {:?}, host expects {:?}",
+            res.abi,
+            TargetAbi::host_default()
+        ));
+    }
     unsafe extern "system" {
         fn VirtualAlloc(addr: *mut u8, size: usize, fl_alloc: u32, fl_prot: u32) -> *mut u8;
         fn VirtualFree(addr: *mut u8, size: usize, fl_free: u32) -> i32;
@@ -1625,6 +1632,88 @@ pub fn jit_exec_i64(res: &CodegenResult, fn_name: &str, args: &[i64]) -> Result<
     }
 }
 
+/// Execute a compiled x86-64 function directly in memory (POSIX SysV AMD64 JIT, W^X).
+/// Copies the entire module buffer into an anonymous `mmap` region, transitions it
+/// from `PROT_READ|PROT_WRITE` to `PROT_READ|PROT_EXEC`, invokes it, and unmaps it.
+#[cfg(all(unix, target_arch = "x86_64"))]
+pub fn jit_exec_i64(res: &CodegenResult, fn_name: &str, args: &[i64]) -> Result<i64, String> {
+    use core::ffi::{c_int, c_void};
+
+    if res.abi != TargetAbi::host_default() {
+        return Err(format!(
+            "JIT ABI mismatch: code compiled for {:?}, host expects {:?}",
+            res.abi,
+            TargetAbi::host_default()
+        ));
+    }
+    unsafe extern "C" {
+        fn mmap(
+            addr: *mut c_void,
+            length: usize,
+            prot: c_int,
+            flags: c_int,
+            fd: c_int,
+            offset: i64,
+        ) -> *mut c_void;
+        fn mprotect(addr: *mut c_void, len: usize, prot: c_int) -> c_int;
+        fn munmap(addr: *mut c_void, length: usize) -> c_int;
+    }
+    const PROT_READ: c_int = 1;
+    const PROT_WRITE: c_int = 2;
+    const PROT_EXEC: c_int = 4;
+    const MAP_PRIVATE: c_int = 0x02;
+    #[cfg(target_os = "macos")]
+    const MAP_ANONYMOUS: c_int = 0x1000;
+    #[cfg(not(target_os = "macos"))]
+    const MAP_ANONYMOUS: c_int = 0x20;
+    const MAP_FAILED: *mut c_void = (!0usize) as *mut c_void;
+
+    let idx = res
+        .func_names
+        .iter()
+        .position(|n| n == fn_name)
+        .ok_or_else(|| format!("function '{fn_name}' not found"))?;
+    let meta = res.metas[idx];
+    if meta.status != 0 {
+        return Err(format!(
+            "function '{fn_name}' failed codegen with status {}",
+            meta.status
+        ));
+    }
+    let end = (meta.code_offset as usize).saturating_add(meta.code_len as usize);
+    if end > res.code.len() || res.code.is_empty() {
+        return Err(format!("function '{fn_name}' code range out of bounds"));
+    }
+    let alloc_sz = res.code.len().max(4096);
+    unsafe {
+        let mem = mmap(
+            core::ptr::null_mut(),
+            alloc_sz,
+            PROT_READ | PROT_WRITE,
+            MAP_PRIVATE | MAP_ANONYMOUS,
+            -1,
+            0,
+        );
+        if mem.is_null() || mem == MAP_FAILED {
+            return Err("mmap(RW) failed for JIT buffer".into());
+        }
+        core::ptr::copy_nonoverlapping(res.code.as_ptr(), mem as *mut u8, res.code.len());
+        if mprotect(mem, alloc_sz, PROT_READ | PROT_EXEC) != 0 {
+            let _ = munmap(mem, alloc_sz);
+            return Err("mprotect(RX) failed for JIT buffer".into());
+        }
+        let entry = (mem as *const u8).add(meta.code_offset as usize);
+        let f: extern "C" fn(i64, i64, i64, i64) -> i64 = core::mem::transmute(entry);
+        let a0 = *args.first().unwrap_or(&0);
+        let a1 = *args.get(1).unwrap_or(&0);
+        let a2 = *args.get(2).unwrap_or(&0);
+        let a3 = *args.get(3).unwrap_or(&0);
+        let ret = f(a0, a1, a2, a3);
+        let _ = munmap(mem, alloc_sz);
+        Ok(ret)
+    }
+}
+
 #[cfg(test)]
 #[allow(unused_variables)]
 mod tests {
@@ -1665,7 +1754,7 @@ mod tests {
         let coff = write_coff_x64(&res);
         assert_eq!(&coff[0..2], &0x8664u16.to_le_bytes());
 
-        #[cfg(windows)]
+        #[cfg(any(windows, all(unix, target_arch = "x86_64")))]
         {
             assert_eq!(jit_exec_i64(&res, "fib", &[0]).unwrap(), 0);
             assert_eq!(jit_exec_i64(&res, "fib", &[10]).unwrap(), 55);
@@ -1705,7 +1794,7 @@ mod tests {
         m.insts = insts;
 
         let res = codegen_module_cpu(&m, TargetAbi::host_default()).unwrap();
-        #[cfg(windows)]
+        #[cfg(any(windows, all(unix, target_arch = "x86_64")))]
         {
             assert_eq!(jit_exec_i64(&res, "fib_rec", &[0]).unwrap(), 0);
             assert_eq!(jit_exec_i64(&res, "fib_rec", &[1]).unwrap(), 1);
@@ -1764,7 +1853,7 @@ mod tests {
         m.insts.extend(helper_insts);
 
         let res = codegen_module_cpu(&m, TargetAbi::host_default()).unwrap();
-        #[cfg(windows)]
+        #[cfg(any(windows, all(unix, target_arch = "x86_64")))]
         {
             // helper(6, 7, 10, 20) + 1 = (42 + 10 - 20) + 1 = 33
             assert_eq!(jit_exec_i64(&res, "main", &[6, 7]).unwrap(), 33);
@@ -1814,7 +1903,7 @@ mod tests {
         m.insts = insts;
 
         let res = codegen_module_cpu(&m, TargetAbi::host_default()).unwrap();
-        #[cfg(windows)]
+        #[cfg(any(windows, all(unix, target_arch = "x86_64")))]
         {
             let mut data: [i64; 5] = [10, 20, 30, 40, 50];
             let ptr = data.as_mut_ptr() as i64;
@@ -1926,7 +2015,7 @@ mod tests {
         optimize_mir_module(&mut m_rec);
         let res_rec = codegen_module_cpu(&m_rec, TargetAbi::host_default()).unwrap();
 
-        #[cfg(windows)]
+        #[cfg(any(windows, all(unix, target_arch = "x86_64")))]
         {
             assert_eq!(jit_exec_i64(&res_fib, "fib", &[0]).unwrap(), 0);
             assert_eq!(jit_exec_i64(&res_fib, "fib", &[10]).unwrap(), 55);
@@ -2014,7 +2103,7 @@ mod tests {
             opt_res.code.len(),
             unopt_res.code.len()
         );
-        #[cfg(windows)]
+        #[cfg(any(windows, all(unix, target_arch = "x86_64")))]
         {
             for x in [-100i64, -1, 0, 5, 42] {
                 let expected = x * 8 + 27;
@@ -2066,7 +2155,7 @@ mod tests {
         let res = codegen_module_cpu(&m, TargetAbi::host_default()).unwrap();
         let _sysv = codegen_module_cpu(&m, TargetAbi::SysV).unwrap();
 
-        #[cfg(windows)]
+        #[cfg(any(windows, all(unix, target_arch = "x86_64")))]
         {
             let mut bytes: [u8; 4] = [0xFF, 0x11, 0x22, 0x33];
             let mut words: [u32; 2] = [0xDEAD_BEEF, 0xCAFE_BABE];
@@ -2138,7 +2227,7 @@ mod tests {
         let res = codegen_module_cpu(&m, TargetAbi::host_default()).unwrap();
         let _sysv = codegen_module_cpu(&m, TargetAbi::SysV).unwrap();
 
-        #[cfg(windows)]
+        #[cfg(any(windows, all(unix, target_arch = "x86_64")))]
         {
             // (((10 + 5) * 3.5) - 1.25) / 2.0 = (52.5 - 1.25) / 2.0 = 25.625 -> 25
             assert_eq!(jit_exec_i64(&res, "f64_formula", &[10, 5]).unwrap(), 25);

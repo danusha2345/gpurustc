@@ -19,6 +19,30 @@ struct DfaTrans {
     uint8_t t[9];
 };
 
+// 12-byte (3x32-bit) shared-memory layout to eliminate unaligned 9-byte LDS bank conflicts on AMD.
+// Global `block_totals` remains compact 9-byte `DfaTrans` for host ABI compatibility.
+struct DfaTransSmem {
+    uint8_t t[9];
+    uint8_t pad[3];
+};
+
+static __device__ __forceinline__ DfaTransSmem dfa_to_smem(DfaTrans a) {
+    DfaTransSmem s;
+    #pragma unroll
+    for (int i = 0; i < 9; ++i) s.t[i] = a.t[i];
+    s.pad[0] = 0u;
+    s.pad[1] = 0u;
+    s.pad[2] = 0u;
+    return s;
+}
+
+static __device__ __forceinline__ DfaTrans dfa_from_smem(DfaTransSmem s) {
+    DfaTrans a;
+    #pragma unroll
+    for (int i = 0; i < 9; ++i) a.t[i] = s.t[i];
+    return a;
+}
+
 static __device__ __forceinline__ DfaTrans dfa_for_byte(uint8_t b) {
     bool is_alpha = (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || b == '_';
     bool is_digit = (b >= '0' && b <= '9');
@@ -67,24 +91,24 @@ static __device__ __forceinline__ DfaTrans dfa_compose(DfaTrans a, DfaTrans b) {
 // Preserves exact left-to-right non-commutative composition order.
 static __device__ __forceinline__ DfaTrans block_inclusive_scan_256(
     DfaTrans val,
-    DfaTrans s_buf[2][256],
+    DfaTransSmem s_buf[2][256],
     uint32_t tid
 ) {
     int cur = 0;
-    s_buf[0][tid] = val;
+    s_buf[0][tid] = dfa_to_smem(val);
     __syncthreads();
     #pragma unroll
     for (uint32_t offset = 1; offset < 256; offset <<= 1) {
         int nxt = cur ^ 1;
-        DfaTrans v = s_buf[cur][tid];
+        DfaTrans v = dfa_from_smem(s_buf[cur][tid]);
         if (tid >= offset) {
-            v = dfa_compose(s_buf[cur][tid - offset], v);
+            v = dfa_compose(dfa_from_smem(s_buf[cur][tid - offset]), v);
         }
-        s_buf[nxt][tid] = v;
+        s_buf[nxt][tid] = dfa_to_smem(v);
         __syncthreads();
         cur = nxt;
     }
-    return s_buf[cur][tid];
+    return dfa_from_smem(s_buf[cur][tid]);
 }
 
 // Pass 1: Each 256-thread block loads 1024 bytes coalesced (4 bytes/thread),
@@ -96,7 +120,7 @@ __global__ void k_dfa_block_scan(
     uint32_t n
 ) {
     __shared__ uint8_t s_src[1024];
-    __shared__ DfaTrans s_buf[2][256];
+    __shared__ DfaTransSmem s_buf[2][256];
 
     uint32_t tid = threadIdx.x;
     uint32_t base = blockIdx.x * 1024u;
@@ -131,7 +155,7 @@ __global__ void k_dfa_scan_blocks(
     DfaTrans *block_totals,
     uint32_t num_blocks
 ) {
-    __shared__ DfaTrans s_buf[2][256];
+    __shared__ DfaTransSmem s_buf[2][256];
 
     uint32_t tid = threadIdx.x;
     uint32_t chunk = (num_blocks + 255u) / 256u;
@@ -148,7 +172,7 @@ __global__ void k_dfa_scan_blocks(
     block_inclusive_scan_256(acc, s_buf, tid);
 
     if (tid > 0 && start < end) {
-        DfaTrans prefix = s_buf[0][tid - 1];
+        DfaTrans prefix = dfa_from_smem(s_buf[0][tid - 1]);
         for (uint32_t i = start; i < end; ++i) {
             block_totals[i] = dfa_compose(prefix, block_totals[i]);
         }
@@ -165,7 +189,7 @@ __global__ void k_dfa_apply_prefix(
 ) {
     __shared__ uint8_t s_src[1024];
     __shared__ uint8_t s_out[1024];
-    __shared__ DfaTrans s_buf[2][256];
+    __shared__ DfaTransSmem s_buf[2][256];
 
     uint32_t tid = threadIdx.x;
     uint32_t base = blockIdx.x * 1024u;

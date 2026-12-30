@@ -6743,7 +6743,7 @@ fn mask_and_invert(_1: i64) -> i64 {
         assert_eq!(res.metas[0].status, 0);
         assert!(res.metas[0].code_len > 0);
 
-        #[cfg(windows)]
+        #[cfg(any(windows, all(unix, target_arch = "x86_64")))]
         {
             let v0 = gpurustc_codegen::jit_exec_i64(&res, "fib", &[0]).unwrap();
             let v1 = gpurustc_codegen::jit_exec_i64(&res, "fib", &[1]).unwrap();
@@ -6766,7 +6766,7 @@ fn mask_and_invert(_1: i64) -> i64 {
             .expect("codegen arith MIR");
         assert_eq!(res.metas[0].status, 0);
 
-        #[cfg(windows)]
+        #[cfg(any(windows, all(unix, target_arch = "x86_64")))]
         {
             // a = 10, b = 3: (13 * 7) ^ 7 = 91 ^ 7 = 92; 92 << 1 = 184; 10 > 3 => 184
             let r1 = gpurustc_codegen::jit_exec_i64(&res, "arith_mix", &[10, 3]).unwrap();
@@ -6787,7 +6787,7 @@ fn mask_and_invert(_1: i64) -> i64 {
             .expect("codegen mixed/ripgrep MIR");
         assert!(res.metas.iter().all(|m| m.status == 0));
 
-        #[cfg(windows)]
+        #[cfg(any(windows, all(unix, target_arch = "x86_64")))]
         {
             assert_eq!(
                 gpurustc_codegen::jit_exec_i64(&res, "is_space", &[b' ' as i64]).unwrap(),
@@ -6835,7 +6835,7 @@ fn mask_and_invert(_1: i64) -> i64 {
             );
         }
 
-        #[cfg(windows)]
+        #[cfg(any(windows, all(unix, target_arch = "x86_64")))]
         {
             let got = gpurustc_codegen::jit_exec_i64(&res, "bench_hash", &[16, 42]).unwrap();
             assert_eq!(got, -5720842180902144626);
@@ -6873,7 +6873,7 @@ fn mask_and_invert(_1: i64) -> i64 {
             );
         }
 
-        #[cfg(windows)]
+        #[cfg(any(windows, all(unix, target_arch = "x86_64")))]
         {
             let got =
                 gpurustc_codegen::jit_exec_i64(&res, "bench_video_kernel", &[64, 1337]).unwrap();
@@ -6922,7 +6922,7 @@ fn mask_and_invert(_1: i64) -> i64 {
             assert_eq!(m.status, 0, "codegen failed for {}", module.func_names[i]);
         }
 
-        #[cfg(windows)]
+        #[cfg(any(windows, all(unix, target_arch = "x86_64")))]
         {
             assert_eq!(
                 gpurustc_codegen::jit_exec_i64(&res, "is_space", &[b' ' as i64]).unwrap(),
@@ -7008,7 +7008,7 @@ fn test_saturating(_1: i64, _2: i64, _3: u32, _4: u32) -> i64 {
             .expect("codegen wrapping/saturating MIR");
         assert!(res.metas.iter().all(|m| m.status == 0));
 
-        #[cfg(windows)]
+        #[cfg(any(windows, all(unix, target_arch = "x86_64")))]
         {
             // (i64::MAX.wrapping_add(5).wrapping_sub(5).wrapping_mul(3)).wrapping_neg()
             let expected = i64::MAX
@@ -7084,7 +7084,7 @@ fn test_rotate_u64(_1: u64, _2: u32) -> u64 {
             .expect("codegen rotate MIR");
         assert!(res.metas.iter().all(|m| m.status == 0));
 
-        #[cfg(windows)]
+        #[cfg(any(windows, all(unix, target_arch = "x86_64")))]
         {
             for &(x, n) in &[
                 (0x1234_5678u32, 0u32),
@@ -7211,7 +7211,7 @@ fn test_lshr_bool_casts(_1: u32, _2: u64, _3: bool, _4: bool) -> i64 {
             .expect("codegen min/max/disc/lshr MIR");
         assert!(res.metas.iter().all(|m| m.status == 0));
 
-        #[cfg(windows)]
+        #[cfg(any(windows, all(unix, target_arch = "x86_64")))]
         {
             // min(-10, 50) = -10; max(100u32, 25u32) = 100; max(-10, 100) = 100
             assert_eq!(
@@ -7333,7 +7333,7 @@ fn unpack(_1: usize, _2: usize, _3: u32) -> usize {
             .expect("codegen tokio bit.rs MIR");
         assert!(res.metas.iter().all(|m| m.status == 0));
 
-        #[cfg(windows)]
+        #[cfg(any(windows, all(unix, target_arch = "x86_64")))]
         {
             assert_eq!(
                 gpurustc_codegen::jit_exec_i64(&res, "mask_for", &[8]).unwrap(),
@@ -7433,7 +7433,7 @@ pub unsafe fn write_u8_u32_u64(p8: *mut u8, p32: *mut u32, p64: *mut u64) -> u64
             .expect("codegen real rustc f64/ptr MIR");
         assert!(res.metas.iter().all(|m| m.status == 0));
 
-        #[cfg(windows)]
+        #[cfg(any(windows, all(unix, target_arch = "x86_64")))]
         {
             // Reference Rust computation for f64_horner_loop
             let ref_f64 = |x: i64, n: i64| -> i64 {
@@ -7583,7 +7583,7 @@ pub fn tuple_param_dot(a: (i64, i64), b: (i64, i64)) -> i64 {
             .expect("codegen real rustc SROA MIR");
         assert!(res.metas.iter().all(|m| m.status == 0));
 
-        #[cfg(windows)]
+        #[cfg(any(windows, all(unix, target_arch = "x86_64")))]
         {
             let ref_acc = |n: i64, seed: i64| -> i64 {
                 let mut sum = seed;
@@ -7762,7 +7762,7 @@ pub fn narrow_cast_mix(x: i64) -> i64 {
             .expect("codegen real rustc slices MIR");
         assert!(res.metas.iter().all(|m| m.status == 0));
 
-        #[cfg(windows)]
+        #[cfg(any(windows, all(unix, target_arch = "x86_64")))]
         {
             // count_byte(&[u8], u8)
             let hay = b"ripgrep searches fast and tokio schedules async tasks!";
@@ -7884,7 +7884,7 @@ fn slice_len_legacy(_1: &[i64]) -> usize {
             .expect("codegen Len((*_1)) MIR");
         assert_eq!(res.metas[0].status, 0);
 
-        #[cfg(windows)]
+        #[cfg(any(windows, all(unix, target_arch = "x86_64")))]
         {
             let xs = [1i64, 2, 3, 4, 5, 6];
             let got = gpurustc_codegen::jit_exec_i64(
@@ -8006,7 +8006,7 @@ pub fn enum_state_machine(n: i64) -> i64 {
             .expect("codegen real rustc w8 enum MIR");
         assert!(res.metas.iter().all(|m| m.status == 0));
 
-        #[cfg(windows)]
+        #[cfg(any(windows, all(unix, target_arch = "x86_64")))]
         {
             // Option<usize>: tag=0 (None), tag=1 (Some)
             // None, y=5 -> Some(5) -> bonus=10, b=5, checked_sub(1)=Some(4) -> 14
@@ -8171,7 +8171,7 @@ pub unsafe fn ptr_cast_read_u32(p: *const u8) -> u32 {
             .expect("codegen real rustc w8 intrinsics MIR");
         assert!(res.metas.iter().all(|m| m.status == 0));
 
-        #[cfg(windows)]
+        #[cfg(any(windows, all(unix, target_arch = "x86_64")))]
         {
             let ref_ascii = |b: u8| -> i64 {
                 let mut mask: i64 = 0;
@@ -8327,7 +8327,7 @@ pub fn poll_state_machine(p: Poll<usize>, step: usize) -> usize {
             .expect("codegen real rustc w9 poll MIR");
         assert!(res.metas.iter().all(|m| m.status == 0));
 
-        #[cfg(windows)]
+        #[cfg(any(windows, all(unix, target_arch = "x86_64")))]
         {
             // Poll::Ready(v) has tag=0; Poll::Pending has tag=1
             // Ready(100), step=7 -> Ready(107) -> 107
@@ -8421,7 +8421,7 @@ pub fn range_param_contains(r: Range<usize>, probe: usize) -> bool {
             .expect("codegen real rustc w9 nz/range MIR");
         assert!(res.metas.iter().all(|m| m.status == 0));
 
-        #[cfg(windows)]
+        #[cfg(any(windows, all(unix, target_arch = "x86_64")))]
         {
             // NonZeroU64::new + new_unchecked + unwrap_or + get
             assert_eq!(
@@ -8559,7 +8559,7 @@ pub fn ord_cmp_i64(a: i64, b: i64) -> i64 {
             .expect("codegen real rustc w9 bytes/ord MIR");
         assert!(res.metas.iter().all(|m| m.status == 0));
 
-        #[cfg(windows)]
+        #[cfg(any(windows, all(unix, target_arch = "x86_64")))]
         {
             for &x in &[0x0000u16, 0x1234, 0xABCD, 0xFF01] {
                 let got = gpurustc_codegen::jit_exec_i64(&res, "swap_u16_be", &[x as i64])
@@ -8699,7 +8699,7 @@ pub fn res_map_unwrap_or_else(r: Result<i64, i64>) -> i64 {
             .expect("codegen real rustc 2024 closure combinators MIR");
         assert!(res.metas.iter().all(|m| m.status == 0));
 
-        #[cfg(windows)]
+        #[cfg(any(windows, all(unix, target_arch = "x86_64")))]
         {
             // NonZeroU64::new(v).map(|n| n.get()).unwrap_or(1) and match downcast
             for &(v, exp) in &[(0u64, 1u64), (1, 1), (42, 42), (u64::MAX, u64::MAX)] {
@@ -8837,7 +8837,7 @@ pub fn then_some_and_ord(a: u64, b: u64, flag: bool) -> u64 {
             .expect("codegen real rustc 2024 f32/div_ceil/then_some MIR");
         assert!(res.metas.iter().all(|m| m.status == 0));
 
-        #[cfg(windows)]
+        #[cfg(any(windows, all(unix, target_arch = "x86_64")))]
         {
             let ref_f32 = |a_int: i64, b_int: i64| -> i64 {
                 let a: f32 = a_int as f32;

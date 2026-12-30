@@ -14,17 +14,19 @@ ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 SRC="$ROOT_DIR/cuda/gpurustc_kernels.cu"
 OUT="${OUT_PATH:-$ROOT_DIR/cuda/gpurustc_kernels.hsaco}"
 MODE="auto"
+REPORT_REGS="${HIP_REPORT_REGS:-0}"
 
 for arg in "$@"; do
     case "$arg" in
         --native) MODE="native" ;;
         --all)    MODE="all" ;;
+        --report-regs) REPORT_REGS="1" ;;
         -h|--help)
             sed -n '2,10p' "$0"
             exit 0
             ;;
         *)
-            echo "ERROR: unknown argument '$arg' (expected --native or --all)" >&2
+            echo "ERROR: unknown argument '$arg' (expected --native, --all, or --report-regs)" >&2
             exit 1
             ;;
     esac
@@ -108,11 +110,19 @@ for a in "${ARCH_LIST[@]}"; do
     ARCH_FLAGS+=("--offload-arch=$a")
 done
 
+EXTRA_FLAGS=()
+if [[ "$REPORT_REGS" == "1" ]]; then
+    EXTRA_FLAGS+=("-Rpass-analysis=kernel-resource-usage")
+fi
+
 echo "==> Building $OUT"
 echo "    source:  $SRC"
 echo "    targets: ${ARCH_LIST[*]}"
+if [[ "$REPORT_REGS" == "1" ]]; then
+    echo "    flags:   -Rpass-analysis=kernel-resource-usage"
+fi
 
-"$HIPCC_BIN" --genco -O3 -x hip -D__HIP_PLATFORM_AMD__ "${ARCH_FLAGS[@]}" "$SRC" -o "$OUT"
+"$HIPCC_BIN" --genco -O3 -x hip -D__HIP_PLATFORM_AMD__ "${EXTRA_FLAGS[@]}" "${ARCH_FLAGS[@]}" "$SRC" -o "$OUT"
 
 SIZE="$(stat -c%s "$OUT" 2>/dev/null || wc -c < "$OUT")"
 echo "==> OK: $OUT ($SIZE bytes)"
