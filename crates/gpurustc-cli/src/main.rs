@@ -769,7 +769,7 @@ fn collect_rs_files(dir: &Path, out: &mut Vec<PathBuf>) -> Result<(), String> {
 }
 
 fn print_usage() {
-    eprintln!("gpurustc v1.1.0 — GPU-Accelerated Rust Compiler (NVIDIA CUDA + AMD HIP)");
+    eprintln!("gpurustc v1.2.0 — GPU-Accelerated Rust Compiler (NVIDIA CUDA + AMD HIP)");
     eprintln!("Usage:");
     eprintln!("  gpurustc compile <file.rs> -o <out.obj> [--emit coff|elf] [--backend auto|gpu|cuda|hip|cpu|verify] [--gpu-backend auto|cuda|hip] [--gpus auto|all|0|0,1] [--no-opt]");
     eprintln!("  gpurustc run <file.rs> --fn <name> [--arg <i64> ...] [--backend auto|gpu|cuda|hip|cpu|verify] [--gpu-backend auto|cuda|hip] [--gpus auto|all|0|0,1] [--no-opt]");

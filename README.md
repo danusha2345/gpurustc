@@ -106,7 +106,7 @@ Rust Source (.rs) ──► [Phase 1: 3-Pass 64-bit DFA Monoid Lexer (CUDA / AMD
 
 ### 1. Use Prebuilt Release (Windows x64 & Linux x64)
 
-Download `gpurustc-v1.1.0-win64.zip` (Windows) or `gpurustc-v1.1.0-linux-x64.tar.gz` (Linux) from Releases — both include the `gpurustc` binary and universal `sm_75`..`sm_120` `gpurustc_kernels.fatbin`:
+Download `gpurustc-v1.2.0-win64.zip` (Windows) or `gpurustc-v1.2.0-linux-x64.tar.gz` (Linux) from Releases — both include the `gpurustc` binary, universal NVIDIA `sm_75`..`sm_120` `gpurustc_kernels.fatbin`, and shared `cuda/gpurustc_kernels.cu` + AMD ROCm/HIP build scripts:
 
 ```powershell
 # Self-diagnostic across ALL detected GPUs (CUDA fatbin, rustc, live fib(20) parity check)

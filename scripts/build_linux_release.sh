@@ -88,13 +88,17 @@ fi
 # 4. Stage release archive contents.
 echo "==> Staging $PKG_NAME..."
 rm -rf "$STAGE_DIR"
-mkdir -p "$STAGE_DIR/docs" "$STAGE_DIR/examples"
+mkdir -p "$STAGE_DIR/docs" "$STAGE_DIR/examples" "$STAGE_DIR/cuda" "$STAGE_DIR/scripts"
 
 cp "$BIN_SRC" "$STAGE_DIR/gpurustc"
 chmod +x "$STAGE_DIR/gpurustc"
 cp "$FATBIN_SRC" "$STAGE_DIR/gpurustc_kernels.fatbin"
+cp "$ROOT_DIR/cuda/gpurustc_kernels.cu" "$STAGE_DIR/cuda/gpurustc_kernels.cu"
+cp "$ROOT_DIR/scripts/build_hip_kernels.sh" "$STAGE_DIR/scripts/build_hip_kernels.sh"
+chmod +x "$STAGE_DIR/scripts/build_hip_kernels.sh"
 cp "$ROOT_DIR/README.md" "$STAGE_DIR/README.md"
 cp "$ROOT_DIR/docs/RUSTC_INTEGRATION.md" "$STAGE_DIR/docs/RUSTC_INTEGRATION.md"
+cp "$ROOT_DIR/docs/AMD_HIP.md" "$STAGE_DIR/docs/AMD_HIP.md"
 cp -r "$ROOT_DIR/examples/." "$STAGE_DIR/examples/"
 
 # 5. Package tarball and generate SHA256SUMS.txt.
