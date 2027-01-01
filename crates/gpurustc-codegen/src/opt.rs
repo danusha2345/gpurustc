@@ -10,6 +10,7 @@ use gpurustc_ir::{MirInst, MirModule, MirOp, OptLevel};
 use crate::{MAX_LABELS, MAX_TRACKED_REGS};
 
 const DEFAULT_INLINE_MAX_INSTS: usize = 24;
+const DEFAULT_OS_INLINE_MAX_INSTS: usize = 4;
 const CSE_TABLE_CAP: usize = 64;
 
 fn inline_max_insts() -> usize {
@@ -30,6 +31,7 @@ fn is_pure_op(op: u16) -> bool {
         || (op >= MirOp::FAdd64 as u16 && op <= MirOp::FCmpLt64 as u16)
         || op == MirOp::ShrU as u16
         || op == MirOp::Rotr32 as u16
+        || (op >= MirOp::CmpLtU as u16 && op <= MirOp::CmpGeU as u16)
 }
 
 #[inline]
@@ -51,6 +53,7 @@ fn is_cse_eligible(op: u16) -> bool {
         || (op >= MirOp::BitAnd as u16 && op <= MirOp::CmpGe as u16)
         || op == MirOp::ShrU as u16
         || op == MirOp::Rotr32 as u16
+        || (op >= MirOp::CmpLtU as u16 && op <= MirOp::CmpGeU as u16)
 }
 
 #[inline]
@@ -67,6 +70,7 @@ fn writes_dst(op: u16) -> bool {
             || x == MirOp::Store8 as u16
             || x == MirOp::Store32 as u16
             || x == MirOp::Store16 as u16
+            || x == MirOp::Fence as u16
     )
 }
 
@@ -94,6 +98,7 @@ fn for_each_read_reg(inst: &MirInst, mut f: impl FnMut(u16)) {
         || (op >= MirOp::FAdd64 as u16 && op <= MirOp::FDiv64 as u16)
         || op == MirOp::FCmpLt64 as u16
         || op == MirOp::ShrU as u16
+        || (op >= MirOp::DivU as u16 && op <= MirOp::CmpGeU as u16)
     {
         f(inst.lhs);
         f(inst.rhs);
@@ -128,6 +133,7 @@ fn remap_read_regs(inst: &mut MirInst, mut f: impl FnMut(u16) -> u16) {
         || (op >= MirOp::FAdd64 as u16 && op <= MirOp::FDiv64 as u16)
         || op == MirOp::FCmpLt64 as u16
         || op == MirOp::ShrU as u16
+        || (op >= MirOp::DivU as u16 && op <= MirOp::CmpGeU as u16)
     {
         inst.lhs = f(inst.lhs);
         inst.rhs = f(inst.rhs);
@@ -257,6 +263,7 @@ pub fn strip_64bit_norm_for_mcu(module: &mut MirModule) {
         // Propagate copies, re-fold, and DCE away dead Shl(_, 32) / ConstI64(32|0xFFFFFFFF).
         fi = opt_local_pass(&fi, &mut next_reg, true);
         eliminate_dead_code(&mut fi, next_reg);
+        compact_vregs(&mut fi, &mut next_reg);
 
         let new_off = new_insts.len() as u32;
         for inst in fi {
@@ -274,8 +281,10 @@ pub fn strip_64bit_norm_for_mcu(module: &mut MirModule) {
 /// Optimize `module` according to `level`:
 /// - `O0`: untouched
 /// - `O1`: fast intra-block copy/const prop, algebraic folds, DCE
-/// - `O2`: small leaf-function inlining, `O1`, CSE/GVN, CFG simplification,
+/// - `O2`: small leaf-function inlining (`<= 24` insts), `O1`, CSE/GVN, CFG simplification,
 ///   32-bit rotate recognition, safe unsigned div/rem strength reduction, LICM
+/// - `Os`: size-driven (tiny leaf-inlining `<= 4` insts, NO LICM to minimize reg pressure/spills,
+///   full const/copy/CSE/CFG/DCE/rotr32)
 pub fn optimize_mir_module_with_level(module: &mut MirModule, level: OptLevel) {
     if level == OptLevel::O0 {
         return;
@@ -283,6 +292,15 @@ pub fn optimize_mir_module_with_level(module: &mut MirModule, level: OptLevel) {
 
     if level == OptLevel::O2 {
         let max_inline = inline_max_insts();
+        if max_inline > 0 {
+            inline_small_leaf_functions(module, max_inline);
+        }
+    } else if level == OptLevel::Os {
+        let max_inline = std::env::var("GPURUSTC_INLINE_MAX_INSTS")
+            .ok()
+            .and_then(|s| s.trim().parse::<usize>().ok())
+            .unwrap_or(DEFAULT_OS_INLINE_MAX_INSTS)
+            .min(DEFAULT_OS_INLINE_MAX_INSTS);
         if max_inline > 0 {
             inline_small_leaf_functions(module, max_inline);
         }
@@ -297,21 +315,26 @@ pub fn optimize_mir_module_with_level(module: &mut MirModule, level: OptLevel) {
         let mut func_insts = module.insts[start..end].to_vec();
         let mut next_reg = max_reg_in(&func_insts, func.reg_count);
 
-        if level == OptLevel::O2 {
+        if level == OptLevel::O2 || level == OptLevel::Os {
             // Pass A: CFG cleanup + local opts + CSE + rotate recognition
             func_insts = opt_local_pass(&func_insts, &mut next_reg, true);
             simplify_cfg(&mut func_insts);
             recognize_rotr32(&mut func_insts);
             func_insts = opt_local_pass(&func_insts, &mut next_reg, true);
-            // Pass B: Loop-invariant code motion (pure ops only, never Load/Store/Call/Div/Rem)
-            hoist_loop_invariants(&mut func_insts, next_reg);
-            // Pass C: Re-run local opts after hoisting & block merging, then DCE
-            simplify_cfg(&mut func_insts);
-            func_insts = opt_local_pass(&func_insts, &mut next_reg, true);
+            if level == OptLevel::O2 {
+                // Pass B: LICM only at -O2 (skip at -Os to avoid extra live regs / stack spills)
+                hoist_loop_invariants(&mut func_insts, next_reg);
+                simplify_cfg(&mut func_insts);
+                func_insts = opt_local_pass(&func_insts, &mut next_reg, true);
+            } else {
+                simplify_cfg(&mut func_insts);
+            }
             eliminate_dead_code(&mut func_insts, next_reg);
+            compact_vregs(&mut func_insts, &mut next_reg);
         } else {
             func_insts = opt_local_pass(&func_insts, &mut next_reg, false);
             eliminate_dead_code(&mut func_insts, next_reg);
+            compact_vregs(&mut func_insts, &mut next_reg);
         }
 
         let new_offset = new_insts.len() as u32;
@@ -623,6 +646,7 @@ fn opt_local_pass(src_slice: &[MirInst], next_reg: &mut usize, enable_o2: bool) 
             || op == MirOp::Store8 as u16
             || op == MirOp::Store16 as u16
             || op == MirOp::Store32 as u16
+            || op == MirOp::Fence as u16
         {
             reset_block(&mut const_val, &mut copy_of, &mut non_neg, &mut cse);
             func_insts.push(inst);
@@ -887,6 +911,41 @@ fn opt_local_pass(src_slice: &[MirInst], next_reg: &mut usize, enable_o2: bool) 
                     }
                 }
             },
+            x if x == MirOp::DivU as u16 => match (cl, cr) {
+                (Some(a), Some(b)) if b != 0 => {
+                    folded_const = Some(((a as u64) / (b as u64)) as i64);
+                }
+                (_, Some(1)) => {
+                    simplified_copy = Some(inst.lhs);
+                    result_non_neg = lhs_nn;
+                }
+                (_, Some(c))
+                    if enable_o2
+                        && (c as u64) > 1
+                        && (c as u64).is_power_of_two()
+                        && max_reg < MAX_TRACKED_REGS =>
+                {
+                    emit_shift_pair = Some((MirOp::ShrU, inst.lhs, (c as u64).trailing_zeros() as i64));
+                    result_non_neg = true;
+                }
+                _ => {}
+            },
+            x if x == MirOp::RemU as u16 => match (cl, cr) {
+                (Some(a), Some(b)) if b != 0 => {
+                    folded_const = Some(((a as u64) % (b as u64)) as i64);
+                }
+                (_, Some(1)) => folded_const = Some(0),
+                (_, Some(c))
+                    if enable_o2
+                        && (c as u64) > 1
+                        && (c as u64).is_power_of_two()
+                        && max_reg < MAX_TRACKED_REGS =>
+                {
+                    emit_and_imm = Some((inst.lhs, ((c as u64) - 1) as i64));
+                    result_non_neg = is_non_neg(inst.rhs, &const_val, &non_neg);
+                }
+                _ => {}
+            },
             x if x >= MirOp::CmpEq as u16 && x <= MirOp::CmpGe as u16 => {
                 result_non_neg = true;
                 if let (Some(a), Some(b)) = (cl, cr) {
@@ -897,6 +956,19 @@ fn opt_local_pass(src_slice: &[MirInst], next_reg: &mut usize, enable_o2: bool) 
                         o if o == MirOp::CmpLe as u16 => a <= b,
                         o if o == MirOp::CmpGt as u16 => a > b,
                         _ => a >= b,
+                    };
+                    folded_const = Some(cond as i64);
+                }
+            }
+            x if x >= MirOp::CmpLtU as u16 && x <= MirOp::CmpGeU as u16 => {
+                result_non_neg = true;
+                if let (Some(a), Some(b)) = (cl, cr) {
+                    let (ua, ub) = (a as u64, b as u64);
+                    let cond = match x {
+                        o if o == MirOp::CmpLtU as u16 => ua < ub,
+                        o if o == MirOp::CmpLeU as u16 => ua <= ub,
+                        o if o == MirOp::CmpGtU as u16 => ua > ub,
+                        _ => ua >= ub,
                     };
                     folded_const = Some(cond as i64);
                 }
@@ -1140,7 +1212,16 @@ fn compute_u32_clean_regs(insts: &[MirInst]) -> Vec<bool> {
                     || x == MirOp::Load32 as u16
                     || x == MirOp::Rotr32 as u16
                     || (x >= MirOp::CmpEq as u16 && x <= MirOp::CmpGe as u16)
+                    || (x >= MirOp::CmpLtU as u16 && x <= MirOp::CmpGeU as u16)
                     || x == MirOp::FCmpLt64 as u16 => true,
+                x if x == MirOp::DivU as u16 => {
+                    (inst.lhs as usize) < clean.len() && clean[inst.lhs as usize]
+                }
+                x if x == MirOp::RemU as u16 => {
+                    is_const_u32(inst.rhs)
+                        || ((inst.lhs as usize) < clean.len() && clean[inst.lhs as usize])
+                        || ((inst.rhs as usize) < clean.len() && clean[inst.rhs as usize])
+                }
                 x if x == MirOp::BitAnd as u16 => {
                     is_const_u32(inst.lhs)
                         || is_const_u32(inst.rhs)
@@ -1202,6 +1283,7 @@ fn recognize_rotr32(insts: &mut [MirInst]) {
             || op == MirOp::Store8 as u16
             || op == MirOp::Store16 as u16
             || op == MirOp::Store32 as u16
+            || op == MirOp::Fence as u16
         {
             track.fill(Track::None);
             continue;
@@ -1488,4 +1570,40 @@ fn eliminate_dead_code(func_insts: &mut [MirInst], next_reg: usize) {
             break;
         }
     }
+}
+
+/// Remap sparse virtual register IDs left behind by DCE/inlining/strength-reduction
+/// into dense `0..next_id` slots so MCU backends (64-vreg GPU kernels) keep full
+/// register-allocation and byte-exact GPU<->CPU parity.
+fn compact_vregs(func_insts: &mut [MirInst], next_reg: &mut usize) {
+    let max_r = max_reg_in(func_insts, 0).max(*next_reg);
+    if max_r >= u16::MAX as usize {
+        return;
+    }
+    let mut map = vec![u16::MAX; max_r];
+    let mut next_id: u16 = 0;
+
+    let mut get_or_alloc = |r: u16| -> u16 {
+        let idx = r as usize;
+        if idx >= map.len() {
+            return r;
+        }
+        if map[idx] == u16::MAX {
+            map[idx] = next_id;
+            next_id = next_id.saturating_add(1);
+        }
+        map[idx]
+    };
+
+    for inst in func_insts.iter_mut() {
+        if inst.op == MirOp::Nop as u16 {
+            continue;
+        }
+        remap_read_regs(inst, |r| get_or_alloc(r));
+        if writes_dst(inst.op) {
+            inst.dst = get_or_alloc(inst.dst);
+        }
+    }
+
+    *next_reg = next_id as usize;
 }

@@ -132,6 +132,13 @@ pub enum MirOp {
     Rotr32 = 41,    // dst = (lhs as u32).rotate_right((imm as u32) & 31) as u64
     Load16 = 42,    // dst = *(u16*)lhs (zero-extended)
     Store16 = 43,   // *(u16*)lhs = rhs as u16
+    DivU = 44,      // dst = (lhs as u64) / (rhs as u64) (unsigned)
+    RemU = 45,      // dst = (lhs as u64) % (rhs as u64) (unsigned)
+    CmpLtU = 46,    // dst = ((lhs as u64) < (rhs as u64))
+    CmpLeU = 47,    // dst = ((lhs as u64) <= (rhs as u64))
+    CmpGtU = 48,    // dst = ((lhs as u64) > (rhs as u64))
+    CmpGeU = 49,    // dst = ((lhs as u64) >= (rhs as u64))
+    Fence = 50,     // compiler/hardware memory barrier (never reordered/hoisted/DCE'd)
 }
 
 /// Optimization level shared by CPU/GPU optimizer and daemon cache keys.
@@ -142,6 +149,7 @@ pub enum OptLevel {
     O1 = 1,
     #[default]
     O2 = 2,
+    Os = 3,
 }
 
 impl OptLevel {
@@ -149,6 +157,7 @@ impl OptLevel {
         match v {
             0 => Self::O0,
             1 => Self::O1,
+            3 => Self::Os,
             _ => Self::O2,
         }
     }
@@ -158,7 +167,8 @@ impl OptLevel {
             "0" | "o0" | "-o0" | "none" => Ok(Self::O0),
             "1" | "o1" | "-o1" => Ok(Self::O1),
             "2" | "o2" | "-o2" | "3" | "o3" | "-o3" => Ok(Self::O2),
-            other => Err(format!("unsupported opt-level '{other}' (expected 0, 1, or 2)")),
+            "s" | "os" | "-os" | "z" | "oz" | "-oz" => Ok(Self::Os),
+            other => Err(format!("unsupported opt-level '{other}' (expected 0, 1, 2, or s)")),
         }
     }
 }

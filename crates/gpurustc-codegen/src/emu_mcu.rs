@@ -244,6 +244,106 @@ fn exec_rv32(code: &[u8], entry_pc: u32, args: &[i32], mmio: &mut MmioBank) -> R
                     x[rd] = x[rd].wrapping_add(imm as u32);
                 }
                 pc = next_pc;
+            } else if (hw & 0xEF83) == 0x6101 {
+                // c.addi16sp imm
+                let imm10 = (((hw >> 12) & 1) << 9)
+                    | (((hw >> 3) & 3) << 7)
+                    | (((hw >> 5) & 1) << 6)
+                    | (((hw >> 2) & 1) << 5)
+                    | (((hw >> 6) & 1) << 4);
+                let imm = sext(imm10 as u32, 10);
+                x[2] = x[2].wrapping_add(imm as u32);
+                pc = next_pc;
+            } else if (hw & 0xE003) == 0x0002 {
+                // c.slli rd, shamt
+                let rd = ((hw >> 7) & 31) as usize;
+                let sh = ((hw >> 2) & 31) as u32;
+                if rd != 0 {
+                    x[rd] = x[rd].wrapping_shl(sh);
+                }
+                pc = next_pc;
+            } else if (hw & 0xE003) == 0x4002 {
+                // c.lwsp rd, off(sp)
+                let rd = ((hw >> 7) & 31) as usize;
+                let off = (((hw >> 2) & 3) << 6) | (((hw >> 12) & 1) << 5) | (((hw >> 4) & 7) << 2);
+                if rd != 0 {
+                    x[rd] = mem.load_u32(x[2].wrapping_add(off as u32));
+                }
+                pc = next_pc;
+            } else if (hw & 0xE003) == 0xC002 {
+                // c.swsp rs2, off(sp)
+                let rs2 = ((hw >> 2) & 31) as usize;
+                let off = (((hw >> 7) & 3) << 6) | (((hw >> 9) & 15) << 2);
+                mem.store_u32(x[2].wrapping_add(off as u32), x[rs2]);
+                pc = next_pc;
+            } else if (hw & 0xE003) == 0x4000 {
+                // c.lw rd', off(rs1')
+                let rs1 = (((hw >> 7) & 7) + 8) as usize;
+                let rd = (((hw >> 2) & 7) + 8) as usize;
+                let off = (((hw >> 5) & 1) << 6) | (((hw >> 10) & 7) << 3) | (((hw >> 6) & 1) << 2);
+                x[rd] = mem.load_u32(x[rs1].wrapping_add(off as u32));
+                pc = next_pc;
+            } else if (hw & 0xE003) == 0xC000 {
+                // c.sw rs2', off(rs1')
+                let rs1 = (((hw >> 7) & 7) + 8) as usize;
+                let rs2 = (((hw >> 2) & 7) + 8) as usize;
+                let off = (((hw >> 5) & 1) << 6) | (((hw >> 10) & 7) << 3) | (((hw >> 6) & 1) << 2);
+                mem.store_u32(x[rs1].wrapping_add(off as u32), x[rs2]);
+                pc = next_pc;
+            } else if (hw & 0xEC03) == 0x8001 {
+                // c.srli / c.srai rd', shamt
+                let rd = (((hw >> 7) & 7) + 8) as usize;
+                let sh = ((hw >> 2) & 31) as u32;
+                if (hw & 0x0400) == 0 {
+                    x[rd] = x[rd].wrapping_shr(sh);
+                } else {
+                    x[rd] = ((x[rd] as i32).wrapping_shr(sh)) as u32;
+                }
+                pc = next_pc;
+            } else if (hw & 0xEC03) == 0x8801 {
+                // c.andi rd', imm6
+                let rd = (((hw >> 7) & 7) + 8) as usize;
+                let imm = sext((((hw >> 12) & 1) << 5 | ((hw >> 2) & 0x1F)) as u32, 6);
+                x[rd] &= imm as u32;
+                pc = next_pc;
+            } else if (hw & 0xFC03) == 0x8C01 {
+                // c.sub / c.xor / c.or / c.and rd', rs2'
+                let rd = (((hw >> 7) & 7) + 8) as usize;
+                let rs2 = (((hw >> 2) & 7) + 8) as usize;
+                match (hw >> 5) & 3 {
+                    0 => x[rd] = x[rd].wrapping_sub(x[rs2]),
+                    1 => x[rd] ^= x[rs2],
+                    2 => x[rd] |= x[rs2],
+                    _ => x[rd] &= x[rs2],
+                }
+                pc = next_pc;
+            } else if (hw & 0xE003) == 0xA001 {
+                // c.j imm12
+                let imm12 = (((hw >> 12) & 1) << 11)
+                    | (((hw >> 8) & 1) << 10)
+                    | (((hw >> 9) & 3) << 8)
+                    | (((hw >> 6) & 1) << 7)
+                    | (((hw >> 7) & 1) << 6)
+                    | (((hw >> 2) & 1) << 5)
+                    | (((hw >> 11) & 1) << 4)
+                    | (((hw >> 3) & 7) << 1);
+                let off = sext(imm12 as u32, 12);
+                pc = pc.wrapping_add(off as u32);
+            } else if (hw & 0xC003) == 0xC001 {
+                // c.beqz / c.bnez rs1', imm9
+                let rs1 = (((hw >> 7) & 7) + 8) as usize;
+                let imm9 = (((hw >> 12) & 1) << 8)
+                    | (((hw >> 5) & 3) << 6)
+                    | (((hw >> 2) & 1) << 5)
+                    | (((hw >> 10) & 3) << 3)
+                    | (((hw >> 3) & 3) << 1);
+                let off = sext(imm9 as u32, 9);
+                let is_bnez = (hw & 0x2000) != 0;
+                if (is_bnez && x[rs1] != 0) || (!is_bnez && x[rs1] == 0) {
+                    pc = pc.wrapping_add(off as u32);
+                } else {
+                    pc = next_pc;
+                }
             } else {
                 return Err(format!("unsupported RVC insn 0x{hw:04x} at pc=0x{pc:08x}"));
             }
@@ -278,6 +378,9 @@ fn exec_rv32(code: &[u8], entry_pc: u32, args: &[i32], mmio: &mut MmioBank) -> R
                             (ia / ib) as u32
                         }
                     }
+                    (0x01, 5) => {
+                        if b == 0 { u32::MAX } else { a / b }
+                    }
                     (0x01, 6) => {
                         let ia = a as i32;
                         let ib = b as i32;
@@ -288,6 +391,9 @@ fn exec_rv32(code: &[u8], entry_pc: u32, args: &[i32], mmio: &mut MmioBank) -> R
                         } else {
                             (ia % ib) as u32
                         }
+                    }
+                    (0x01, 7) => {
+                        if b == 0 { a } else { a % b }
                     }
                     (0x00, 1) => a.wrapping_shl(b & 31),
                     (0x00, 2) => ((a as i32) < (b as i32)) as u32,
@@ -370,11 +476,16 @@ fn exec_rv32(code: &[u8], entry_pc: u32, args: &[i32], mmio: &mut MmioBank) -> R
                     1 => a != b,
                     4 => (a as i32) < (b as i32),
                     5 => (a as i32) >= (b as i32),
+                    6 => a < b,
+                    7 => a >= b,
                     _ => return Err(format!("unsupported RV32 branch f3={f3}")),
                 };
                 if take {
                     next_pc = pc.wrapping_add(off as u32);
                 }
+            }
+            0x0F => {
+                // FENCE (MISC-MEM) — sequential emulator acts as full barrier
             }
             0x6F => {
                 let imm21 = (((insn >> 31) & 1) << 20)
@@ -418,6 +529,10 @@ impl Apsr {
         match cc & 0xF {
             0x0 => self.z,
             0x1 => !self.z,
+            0x2 => self.c,
+            0x3 => !self.c,
+            0x8 => self.c && !self.z,
+            0x9 => !self.c || self.z,
             0xA => self.n == self.v,
             0xB => self.n != self.v,
             0xC => !self.z && (self.n == self.v),
@@ -468,13 +583,17 @@ fn exec_thumbv7m(
                 // nop
                 pc = next_pc;
             } else if (hw1 & 0xFF00) == 0xBF00 {
-                // IT block
+                // IT block (ARMv7-M Table A7-3: bit 3 == firstcond[0] for T, !firstcond[0] for E)
                 let firstcond = ((hw1 >> 4) & 0xF) as u8;
                 let mask = (hw1 & 0xF) as u8;
-                if mask == 0b0100 {
-                    // ITE
+                if (mask & 0x7) == 0b100 {
                     it_queue.push(firstcond);
-                    it_queue.push(firstcond ^ 1);
+                    let second = if (mask >> 3) == (firstcond & 1) {
+                        firstcond
+                    } else {
+                        firstcond ^ 1
+                    };
+                    it_queue.push(second);
                 } else if mask == 0b1000 {
                     it_queue.push(firstcond);
                 } else {
@@ -490,6 +609,157 @@ fn exec_thumbv7m(
                 let imm = (hw1 & 0xFF) as u32;
                 r[rd] = imm;
                 pc = next_pc;
+            } else if (hw1 & 0xF800) == 0x3000 {
+                // adds rd, #imm8
+                let rd = ((hw1 >> 8) & 7) as usize;
+                r[rd] = r[rd].wrapping_add((hw1 & 0xFF) as u32);
+                pc = next_pc;
+            } else if (hw1 & 0xF800) == 0x3800 {
+                // subs rd, #imm8
+                let rd = ((hw1 >> 8) & 7) as usize;
+                r[rd] = r[rd].wrapping_sub((hw1 & 0xFF) as u32);
+                pc = next_pc;
+            } else if (hw1 & 0xFE00) == 0x1800 {
+                // adds rd, rn, rm
+                let rd = (hw1 & 7) as usize;
+                let rn = ((hw1 >> 3) & 7) as usize;
+                let rm = ((hw1 >> 6) & 7) as usize;
+                r[rd] = r[rn].wrapping_add(r[rm]);
+                pc = next_pc;
+            } else if (hw1 & 0xFE00) == 0x1A00 {
+                // subs rd, rn, rm
+                let rd = (hw1 & 7) as usize;
+                let rn = ((hw1 >> 3) & 7) as usize;
+                let rm = ((hw1 >> 6) & 7) as usize;
+                r[rd] = r[rn].wrapping_sub(r[rm]);
+                pc = next_pc;
+            } else if (hw1 & 0xFE00) == 0x1C00 {
+                // adds rd, rn, #imm3
+                let rd = (hw1 & 7) as usize;
+                let rn = ((hw1 >> 3) & 7) as usize;
+                let imm = ((hw1 >> 6) & 7) as u32;
+                r[rd] = r[rn].wrapping_add(imm);
+                pc = next_pc;
+            } else if (hw1 & 0xFE00) == 0x1E00 {
+                // subs rd, rn, #imm3
+                let rd = (hw1 & 7) as usize;
+                let rn = ((hw1 >> 3) & 7) as usize;
+                let imm = ((hw1 >> 6) & 7) as u32;
+                r[rd] = r[rn].wrapping_sub(imm);
+                pc = next_pc;
+            } else if (hw1 & 0xF800) == 0x0000 {
+                // lsls rd, rn, #imm5
+                let rd = (hw1 & 7) as usize;
+                let rn = ((hw1 >> 3) & 7) as usize;
+                let sh = ((hw1 >> 6) & 31) as u32;
+                r[rd] = r[rn].wrapping_shl(sh);
+                pc = next_pc;
+            } else if (hw1 & 0xF800) == 0x0800 {
+                // lsrs rd, rn, #imm5
+                let rd = (hw1 & 7) as usize;
+                let rn = ((hw1 >> 3) & 7) as usize;
+                let sh = ((hw1 >> 6) & 31) as u32;
+                r[rd] = if sh == 0 { 0 } else { r[rn].wrapping_shr(sh) };
+                pc = next_pc;
+            } else if (hw1 & 0xF800) == 0x1000 {
+                // asrs rd, rn, #imm5
+                let rd = (hw1 & 7) as usize;
+                let rn = ((hw1 >> 3) & 7) as usize;
+                let sh = ((hw1 >> 6) & 31) as u32;
+                r[rd] = if sh == 0 {
+                    ((r[rn] as i32) >> 31) as u32
+                } else {
+                    ((r[rn] as i32).wrapping_shr(sh)) as u32
+                };
+                pc = next_pc;
+            } else if (hw1 & 0xFFC0) == 0x4000 {
+                let rd = (hw1 & 7) as usize;
+                let rm = ((hw1 >> 3) & 7) as usize;
+                r[rd] &= r[rm];
+                pc = next_pc;
+            } else if (hw1 & 0xFFC0) == 0x4040 {
+                let rd = (hw1 & 7) as usize;
+                let rm = ((hw1 >> 3) & 7) as usize;
+                r[rd] ^= r[rm];
+                pc = next_pc;
+            } else if (hw1 & 0xFFC0) == 0x4240 {
+                // rsbs rd, rn, #0
+                let rd = (hw1 & 7) as usize;
+                let rn = ((hw1 >> 3) & 7) as usize;
+                r[rd] = 0u32.wrapping_sub(r[rn]);
+                pc = next_pc;
+            } else if (hw1 & 0xFFC0) == 0x4280 {
+                // cmp rn, rm (low regs)
+                let rn = (hw1 & 7) as usize;
+                let rm = ((hw1 >> 3) & 7) as usize;
+                apsr.set_sub(r[rn], r[rm]);
+                pc = next_pc;
+            } else if (hw1 & 0xFFC0) == 0x4300 {
+                let rd = (hw1 & 7) as usize;
+                let rm = ((hw1 >> 3) & 7) as usize;
+                r[rd] |= r[rm];
+                pc = next_pc;
+            } else if (hw1 & 0xFFC0) == 0x4340 {
+                // muls rdm, rn
+                let rd = (hw1 & 7) as usize;
+                let rn = ((hw1 >> 3) & 7) as usize;
+                r[rd] = r[rd].wrapping_mul(r[rn]);
+                pc = next_pc;
+            } else if (hw1 & 0xFF00) == 0x4400 {
+                // add rd, rm (high/low reg)
+                let rd = ((((hw1 >> 7) & 1) << 3) | (hw1 & 7)) as usize;
+                let rm = ((hw1 >> 3) & 0xF) as usize;
+                r[rd] = r[rd].wrapping_add(r[rm]);
+                pc = next_pc;
+            } else if (hw1 & 0xF800) == 0x6000 {
+                let rt = (hw1 & 7) as usize;
+                let rn = ((hw1 >> 3) & 7) as usize;
+                let off = (((hw1 >> 6) & 31) as u32) << 2;
+                mem.store_u32(r[rn].wrapping_add(off), r[rt]);
+                pc = next_pc;
+            } else if (hw1 & 0xF800) == 0x6800 {
+                let rt = (hw1 & 7) as usize;
+                let rn = ((hw1 >> 3) & 7) as usize;
+                let off = (((hw1 >> 6) & 31) as u32) << 2;
+                r[rt] = mem.load_u32(r[rn].wrapping_add(off));
+                pc = next_pc;
+            } else if (hw1 & 0xF800) == 0x7000 {
+                let rt = (hw1 & 7) as usize;
+                let rn = ((hw1 >> 3) & 7) as usize;
+                let off = ((hw1 >> 6) & 31) as u32;
+                mem.store_u8(r[rn].wrapping_add(off), r[rt] as u8);
+                pc = next_pc;
+            } else if (hw1 & 0xF800) == 0x7800 {
+                let rt = (hw1 & 7) as usize;
+                let rn = ((hw1 >> 3) & 7) as usize;
+                let off = ((hw1 >> 6) & 31) as u32;
+                r[rt] = mem.load_u8(r[rn].wrapping_add(off)) as u32;
+                pc = next_pc;
+            } else if (hw1 & 0xF800) == 0x8000 {
+                let rt = (hw1 & 7) as usize;
+                let rn = ((hw1 >> 3) & 7) as usize;
+                let off = (((hw1 >> 6) & 31) as u32) << 1;
+                mem.store_u16(r[rn].wrapping_add(off), r[rt] as u16);
+                pc = next_pc;
+            } else if (hw1 & 0xF800) == 0x8800 {
+                let rt = (hw1 & 7) as usize;
+                let rn = ((hw1 >> 3) & 7) as usize;
+                let off = (((hw1 >> 6) & 31) as u32) << 1;
+                r[rt] = mem.load_u16(r[rn].wrapping_add(off)) as u32;
+                pc = next_pc;
+            } else if (hw1 & 0xF000) == 0xD000 && ((hw1 >> 8) & 0xF) < 0xE {
+                // b<cc>.n
+                let cc = ((hw1 >> 8) & 0xF) as u8;
+                let off = sext(((hw1 & 0xFF) as u32) << 1, 9);
+                pc = if apsr.cond_passes(cc) {
+                    (pc + 4).wrapping_add(off as u32)
+                } else {
+                    next_pc
+                };
+            } else if (hw1 & 0xF800) == 0xE000 {
+                // b.n
+                let off = sext(((hw1 & 0x7FF) as u32) << 1, 12);
+                pc = (pc + 4).wrapping_add(off as u32);
             } else if (hw1 & 0xF800) == 0x2800 {
                 // cmp rn, #imm8
                 let rn = ((hw1 >> 8) & 7) as usize;
@@ -627,6 +897,15 @@ fn exec_thumbv7m(
             r[rd] = r[rn] | r[rm];
         } else if (hw1 & 0xFFF0) == 0xEA80 {
             r[rd] = r[rn] ^ r[rm];
+        } else if (hw1 & 0xFBF0) == 0xF000 && (hw2 & 0x8000) == 0 {
+            // and.w rd, rn, #imm8 (i=0, imm3=0)
+            r[rd] = r[rn] & (hw2 & 0xFF) as u32;
+        } else if (hw1 & 0xFBF0) == 0xF040 && (hw2 & 0x8000) == 0 {
+            // orr.w rd, rn, #imm8
+            r[rd] = r[rn] | (hw2 & 0xFF) as u32;
+        } else if (hw1 & 0xFBF0) == 0xF080 && (hw2 & 0x8000) == 0 {
+            // eor.w rd, rn, #imm8
+            r[rd] = r[rn] ^ (hw2 & 0xFF) as u32;
         } else if (hw1 & 0xFFF0) == 0xF1C0 && (hw2 & 0xF0FF) == 0 {
             // rsb.w rd, rn, #0
             r[rd] = 0u32.wrapping_sub(r[rn]);
@@ -640,6 +919,13 @@ fn exec_thumbv7m(
             // mls rd, rn, rm, ra
             let ra = ((hw2 >> 12) & 0xF) as usize;
             r[rd] = r[ra].wrapping_sub(r[rn].wrapping_mul(r[rm]));
+        } else if (hw1 & 0xFFF0) == 0xFBB0 && (hw2 & 0xF0F0) == 0xF0F0 {
+            // udiv rd, rn, rm
+            let a = r[rn];
+            let b = r[rm];
+            r[rd] = if b == 0 { 0 } else { a / b };
+        } else if hw1 == 0xF3BF && (hw2 & 0xFFF0) == 0x8F50 {
+            // dmb (full barrier in sequential emulator)
         } else if (hw1 & 0xFFF0) == 0xFB90 && (hw2 & 0xF0F0) == 0xF0F0 {
             // sdiv rd, rn, rm
             let a = r[rn] as i32;

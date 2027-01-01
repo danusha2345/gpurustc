@@ -257,7 +257,7 @@ fn is_foldable_const(insts: &[MirInst], k: usize, reg_uses: &[u16; MAX_TRACKED_R
         return false;
     }
     match nxt.op {
-        3 | 4 | 5 | 8 | 9 | 10 | 14..=19 => (-0x8000_0000..=0x7FFF_FFFF).contains(&cur.imm),
+        3 | 4 | 5 | 8 | 9 | 10 | 14..=19 | 46..=49 => (-0x8000_0000..=0x7FFF_FFFF).contains(&cur.imm),
         11 | 12 | 40 => (0..=63).contains(&cur.imm),
         _ => false,
     }
@@ -353,7 +353,7 @@ impl RegAlloc {
                     bump(&mut reg_uses, &mut reg_score, inst.lhs, w);
                     bump(&mut reg_uses, &mut reg_score, inst.rhs, w);
                 }
-                3..=12 | 14..=19 | 27 | 28 | 33..=36 | 39 | 40 => {
+                3..=12 | 14..=19 | 27 | 28 | 33..=36 | 39 | 40 | 44..=49 => {
                     bump(&mut reg_uses, &mut reg_score, inst.dst, w);
                     bump(&mut reg_uses, &mut reg_score, inst.lhs, w);
                     bump(&mut reg_uses, &mut reg_score, inst.rhs, w);
@@ -924,6 +924,23 @@ pub fn emit_function_x86_64_with_relocs(
                 rax_vreg = -1;
                 ra.emit_store(&mut out, inst.dst, 2); // rdx
             }
+            x if x == MirOp::DivU as u16 => {
+                ra.emit_load(&mut out, 0, inst.lhs, &mut rax_vreg);
+                ra.emit_load(&mut out, 1, inst.rhs, &mut rax_vreg);
+                out.extend_from_slice(&[0x31, 0xD2, 0x48, 0xF7, 0xF1]); // xor edx, edx; div rcx
+                ra.emit_store_rax_or_elide(&mut out, insts, k, inst.dst, &mut rax_vreg);
+            }
+            x if x == MirOp::RemU as u16 => {
+                ra.emit_load(&mut out, 0, inst.lhs, &mut rax_vreg);
+                ra.emit_load(&mut out, 1, inst.rhs, &mut rax_vreg);
+                out.extend_from_slice(&[0x31, 0xD2, 0x48, 0xF7, 0xF1]); // xor edx, edx; div rcx
+                rax_vreg = -1;
+                ra.emit_store(&mut out, inst.dst, 2); // rdx
+            }
+            x if x == MirOp::Fence as u16 => {
+                out.extend_from_slice(&[0x0F, 0xAE, 0xF0]); // mfence
+                rax_vreg = -1;
+            }
             x if x == MirOp::Shl as u16
                 || x == MirOp::Shr as u16
                 || x == MirOp::ShrU as u16 =>
@@ -977,14 +994,20 @@ pub fn emit_function_x86_64_with_relocs(
                     ra.emit_store_rax_or_elide(&mut out, insts, k, inst.dst, &mut rax_vreg);
                 }
             }
-            x if x >= MirOp::CmpEq as u16 && x <= MirOp::CmpGe as u16 => {
+            x if (x >= MirOp::CmpEq as u16 && x <= MirOp::CmpGe as u16)
+                || (x >= MirOp::CmpLtU as u16 && x <= MirOp::CmpGeU as u16) =>
+            {
                 let setcc: u8 = match x {
                     o if o == MirOp::CmpEq as u16 => 0x94,
                     o if o == MirOp::CmpNe as u16 => 0x95,
                     o if o == MirOp::CmpLt as u16 => 0x9C,
                     o if o == MirOp::CmpLe as u16 => 0x9E,
                     o if o == MirOp::CmpGt as u16 => 0x9F,
-                    _ => 0x9D, // CmpGe
+                    o if o == MirOp::CmpGe as u16 => 0x9D,
+                    o if o == MirOp::CmpLtU as u16 => 0x92, // setb
+                    o if o == MirOp::CmpLeU as u16 => 0x96, // setbe
+                    o if o == MirOp::CmpGtU as u16 => 0x97, // seta
+                    _ => 0x93,                              // setae (CmpGeU)
                 };
                 let pl = ra.phys(inst.lhs);
                 if use_imm {
@@ -2366,9 +2389,19 @@ mod tests {
             } else {
                 assert_eq!(e_machine, 40, "EM_ARM");
                 assert_eq!(e_flags, 0x0500_0000, "EF_ARM_EABI_VER5");
-                // Verify Thumb interworking LSB on first global symbol in .symtab
+                // Verify Thumb interworking LSB on first global symbol in SHT_SYMTAB
                 let shoff = u32::from_le_bytes(elf[32..36].try_into().unwrap()) as usize;
-                let symtab_off = u32::from_le_bytes(elf[shoff + 2 * 40 + 16..shoff + 2 * 40 + 20].try_into().unwrap()) as usize;
+                let shnum = u16::from_le_bytes([elf[48], elf[49]]) as usize;
+                let mut symtab_off = None;
+                for s_idx in 0..shnum {
+                    let base = shoff + s_idx * 40;
+                    let sh_type = u32::from_le_bytes(elf[base + 4..base + 8].try_into().unwrap());
+                    if sh_type == 2 {
+                        symtab_off = Some(u32::from_le_bytes(elf[base + 16..base + 20].try_into().unwrap()) as usize);
+                        break;
+                    }
+                }
+                let symtab_off = symtab_off.expect("SHT_SYMTAB present");
                 let sym0_val = u32::from_le_bytes(elf[symtab_off + 16 + 4..symtab_off + 16 + 8].try_into().unwrap());
                 assert_eq!(sym0_val & 1, 1, "ARM STT_FUNC st_value must have Thumb LSB set");
             }
@@ -2388,6 +2421,94 @@ mod tests {
             let x = 0xDEAD_BEEFu32;
             let expected = (((x >> 5) ^ x.rotate_right(7)) as i32) % 97;
             assert_eq!(emu_mcu::emu_exec_i32(&res, "bitops", &[x as i32, 97], &mut mmio).unwrap(), expected);
+        }
+    }
+
+    #[test]
+    fn wave8_unsigned_fence_compact_and_per_fn_elf32() {
+        let unsigned_ops = vec![
+            MirInst::new(MirOp::Param, 0, 0, 0, 0),
+            MirInst::new(MirOp::Param, 1, 0, 0, 1),
+            MirInst::new(MirOp::DivU, 2, 0, 1, 0),
+            MirInst::new(MirOp::RemU, 3, 0, 1, 0),
+            MirInst::new(MirOp::CmpGtU, 4, 0, 1, 0),
+            MirInst::new(MirOp::CmpLtU, 5, 1, 0, 0),
+            MirInst::new(MirOp::Fence, 0, 0, 0, 0),
+            MirInst::new(MirOp::Add, 6, 2, 3, 0),
+            MirInst::new(MirOp::Add, 7, 4, 5, 0),
+            MirInst::new(MirOp::Add, 0, 6, 7, 0),
+            MirInst::new(MirOp::Ret, 0, 0, 0, 0),
+        ];
+        let pow2_u = vec![
+            MirInst::new(MirOp::Param, 0, 0, 0, 0),
+            MirInst::new(MirOp::ConstI64, 1, 0, 0, 16),
+            MirInst::new(MirOp::DivU, 2, 0, 1, 0),
+            MirInst::new(MirOp::ConstI64, 3, 0, 0, 7),
+            MirInst::new(MirOp::Add, 4, 2, 3, 0),
+            MirInst::new(MirOp::ConstI64, 5, 0, 0, 8),
+            MirInst::new(MirOp::RemU, 6, 4, 5, 0),
+            MirInst::new(MirOp::Ret, 0, 6, 0, 0),
+        ];
+        let caller = vec![
+            MirInst::new(MirOp::Param, 0, 0, 0, 0),
+            MirInst::new(MirOp::Arg, 0, 0, 0, 0),
+            MirInst::new(MirOp::Call, 1, 0, 0, 1), // calls pow2_u
+            MirInst::new(MirOp::Ret, 0, 1, 0, 0),
+        ];
+        let mut m = MirModule::default();
+        let mut off = 0u32;
+        for (name, insts, params, regs) in [
+            ("unsigned_ops", unsigned_ops, 2u16, 8u16),
+            ("pow2_u", pow2_u, 1u16, 7u16),
+            ("caller", caller, 1u16, 2u16),
+        ] {
+            m.func_names.push(name.into());
+            m.funcs.push(MirFuncHeader { inst_offset: off, inst_count: insts.len() as u32, param_count: params, reg_count: regs, flags: 0 });
+            off += insts.len() as u32;
+            m.insts.extend(insts);
+        }
+        optimize_mir_module_with_level(&mut m, gpurustc_ir::OptLevel::Os);
+
+        // Verify x86-64 JIT unsigned + fence parity
+        let x64_res = codegen_module_cpu(&m, TargetAbi::host_default()).expect("x64 codegen");
+        let a_u = 0xFFFF_FFFEu32;
+        let b_u = 3u32;
+        let exp_u = (a_u / b_u) + (a_u % b_u) + (a_u > b_u) as u32 + (b_u < a_u) as u32;
+        let got_x64 = jit_exec_i64(&x64_res, "unsigned_ops", &[a_u as i64, b_u as i64]).unwrap();
+        assert_eq!(got_x64 as u32, exp_u);
+        assert_eq!(jit_exec_i64(&x64_res, "caller", &[0x123]).unwrap(), (((0x123u32 / 16) + 7) % 8) as i64);
+
+        // Verify MCU emitters (RVC + Thumb-1 + unsigned + fence + per-fn ELF32 sections & relocs)
+        for abi in [TargetAbi::Riscv32Imac, TargetAbi::Thumbv7em] {
+            let res = codegen_module_cpu(&m, abi).expect("MCU codegen");
+            let mut mmio = emu_mcu::MmioBank::default();
+            let got = emu_mcu::emu_exec_i32(&res, "unsigned_ops", &[a_u as i32, b_u as i32], &mut mmio).unwrap();
+            assert_eq!(got as u32, exp_u);
+            assert_eq!(emu_mcu::emu_exec_i32(&res, "pow2_u", &[0x123], &mut mmio).unwrap(), (((0x123u32 / 16) + 7) % 8) as i32);
+            assert_eq!(emu_mcu::emu_exec_i32(&res, "caller", &[0x123], &mut mmio).unwrap(), (((0x123u32 / 16) + 7) % 8) as i32);
+            // Compact leaf pow2_u should be tiny (<= 16 bytes with zero prologue/epilogue!)
+            assert!(res.metas[1].code_len <= 16, "{abi:?} pow2_u size={} B too large", res.metas[1].code_len);
+
+            let elf = write_elf32_object(&res).expect("ELF32 per-fn emit");
+            let shoff = u32::from_le_bytes(elf[32..36].try_into().unwrap()) as usize;
+            let shnum = u16::from_le_bytes([elf[48], elf[49]]) as usize;
+            let shstrndx = u16::from_le_bytes([elf[50], elf[51]]) as usize;
+            let shstr_base = shoff + shstrndx * 40;
+            let shstr_off = u32::from_le_bytes(elf[shstr_base + 16..shstr_base + 20].try_into().unwrap()) as usize;
+            let mut names = Vec::new();
+            let mut has_rel = false;
+            for si in 0..shnum {
+                let sb = shoff + si * 40;
+                let noff = u32::from_le_bytes(elf[sb..sb + 4].try_into().unwrap()) as usize;
+                let stype = u32::from_le_bytes(elf[sb + 4..sb + 8].try_into().unwrap());
+                if stype == 4 || stype == 9 { has_rel = true; }
+                let end = elf[shstr_off + noff..].iter().position(|&b| b == 0).unwrap();
+                names.push(String::from_utf8_lossy(&elf[shstr_off + noff..shstr_off + noff + end]).to_string());
+            }
+            assert!(names.contains(&".text.unsigned_ops".to_string()));
+            assert!(names.contains(&".text.pow2_u".to_string()));
+            assert!(names.contains(&".text.caller".to_string()));
+            assert!(has_rel, "{abi:?} missing call relocation section: {names:?}");
         }
     }
 }

@@ -18,9 +18,9 @@ Works with **any** installed `rustc` toolchain (`stable`, `beta`, `nightly`, `1.
 2. **100% transparent pass-through**: `gpurustc` spawns the real `<rustc>` with all `<rustc-args...>` and inherited stdio, returning `<rustc>`'s exact exit code. `cargo check`, `cargo build`, `cargo test`, proc-macros, and `build.rs` scripts succeed unchanged on any crate and any Rust version.
 3. **Optional MIR offload (`GPURUSTC_MIR_OFFLOAD=1`)**:
    - When `GPURUSTC_MIR_OFFLOAD=1` is set and the invocation compiles a `.rs` crate (skipping `--version`, `--print`, Cargo's `___` probe, and `build_script_*`), `gpurustc` runs a shadow `<rustc> --emit=mir -o <temp.mir>` (stripping conflicting `--emit`, `-o`, `--out-dir`, `--json`, and `--error-format` flags).
-   - Eligible scalar functions are imported via `mir_import::parse_rustc_mir`, optimized with `optimize_mir_module_with_level` (`GPURUSTC_OPT_LEVEL=0|1|2`), and lowered to native machine code on GPU (or CPU fallback) matching the invocation's `--target` (`win64`, `sysv`, `riscv32imac-unknown-none-elf`, or `thumbv7em-none-eabihf`).
+   - Eligible scalar functions are imported via `mir_import::parse_rustc_mir`, optimized with `optimize_mir_module_with_level` (`GPURUSTC_OPT_LEVEL=0|1|2|s`), and lowered to native machine code on GPU (or CPU fallback) matching the invocation's `--target` (`win64`, `sysv`, `riscv32imac-unknown-none-elf`, or `thumbv7em-none-eabihf`).
    - For every crate with at least one offloaded function, `gpurustc` emits two sidecar artifacts into `--out-dir` (or `GPURUSTC_OFFLOAD_DIR` if set, falling back to the OS temp directory):
-     1. `<crate_name>.gpurustc.obj` (Win64 COFF on Windows) or `<crate_name>.gpurustc.o` (ELF64 on Unix, or ELF32 `.o` for `riscv32imac` / `thumbv7em` embedded targets, incl. `EF_RISCV_RVC` / Thumb LSB `st_value | 1` & `.ARM.attributes` / `.riscv.attributes`) containing the compiled machine code for all offloaded functions.
+     1. `<crate_name>.gpurustc.obj` (Win64 COFF on Windows) or `<crate_name>.gpurustc.o` (ELF64 on Unix, or per-function `.text.<fn>` ELF32 `.o` for `riscv32imac` / `thumbv7em` embedded targets with `R_RISCV_JAL` / `R_ARM_THM_CALL` relocations for `rust-lld --gc-sections`, `EF_RISCV_RVC` / Thumb LSB `st_value | 1`, and `.ARM.attributes` / `.riscv.attributes`) containing the compiled machine code for all offloaded functions.
      2. `<crate_name>.gpurustc.json` manifest describing the offloaded crate and compiled functions.
    - A single summary line is logged to stderr without interfering with Cargo's JSON diagnostics or exit code:
      ```text
@@ -169,7 +169,7 @@ gpurustc daemon stop
 | `GPURUSTC_OFFLOAD_DIR` | Directory path | Overrides `--out-dir` as the destination for `<crate_name>.gpurustc.{obj,o}` and `<crate_name>.gpurustc.json` (and search dir for `GPURUSTC_LINK_OBJ=1`). |
 | `GPURUSTC_SUMMARY_LOG` | File path (`.ndjson`) | Appends one NDJSON summary line per compiled crate (`offloaded_funcs`, `text_bytes`, `obj_bytes`, `mir_parse_ms`, `codegen_ms`, `compile_ms`, `obj_path`). |
 | `GPURUSTC_WRAPPER_VERBOSE` | `1` / `true` / `yes` | Prints concise NDJSON summaries and injected `link-obj` object paths to stderr. |
-| `GPURUSTC_OPT_LEVEL` | `0`, `1` (default), `2` | MIR optimization tier (`-O2` adds leaf inlining, pow2 `Div`/`Rem`, `Rotr32`, CSE/GVN, CFG simplify, MMIO-safe LICM; MCU targets also strip 64-bit normalize no-ops). |
+| `GPURUSTC_OPT_LEVEL` | `0`, `1` (default), `2`, `s` | MIR optimization tier (`-O2` adds leaf inlining, pow2 `Div`/`Rem`, `Rotr32`, CSE/GVN, CFG simplify, MMIO-safe LICM; `-Os` / `s` enables size-driven MCU codegen with RVC/Thumb-1, zero-spill leaf regalloc, no LICM, `≤ 4`-inst inlining, `compact_vregs`, and per-function `.text.<fn>` ELF32 sections for `rust-lld --gc-sections`). |
 | `GPURUSTC_BACKEND` | `auto` (default), `gpu`, `cuda`, `hip`, `cpu`, `verify` | Selects codegen backend during MIR offload. |
 | `GPURUSTC_GPU_BACKEND` | `auto` (default), `cuda`, `hip` | Selects preferred GPU vendor for `auto`/`gpu`/`verify` and `RUSTC_WRAPPER`. |
 | `GPURUSTC_GPUS` | `auto`, `all`, `0`, `0,1` | Selects GPU devices for multi-GPU crate-hash routing and parallel compilation. |
@@ -203,6 +203,10 @@ gpurustc-cuda  (dynamic NVIDIA nvcuda/libcuda + AMD amdhip64/libamdhip64 loader)
    ▼
 cuda/gpurustc_kernels.fatbin (NVIDIA sm_75..sm_120) / gpurustc_kernels.hsaco (AMD HIP)
 ```
+
+### Measured Hybrid Speed & Amdahl Floor (Layer 1 vs Layer 2)
+
+On `N=1,000` `#![no_std]` MCU functions (Wave 8), Layer 1 (`rustc --emit=mir + gpurustc -Os + rust-lld`) completes in **`458.4 ms`** (`riscv32imac`, **`1.83×` vs `rustc -Os` `840.1 ms`**, `1.10×–1.21×` vs `-O0`) and **`477.8 ms`** (`thumbv7em`, **`1.69×` vs `rustc -Os` `809.6 ms`**, `1.03×–1.20×` vs `-O0`). Because **`~81–82%`** (`372.1–392.3 ms`) is spent inside stock `rustc --emit=mir`, Amdahl's Law caps Layer 1 end-to-end speedups around **`~1.7×–2.3×`** even when `2× RTX 3090` cold codegen takes **`11.2–12.2 ms`** (`mir_parse=52.5–52.8 ms`). Layer 2 (`-Z codegen-backend`) avoids text MIR serialization entirely, opening `~2×–4×` speedup headroom on LLVM-heavy `-Os`/`-O2` crates.
 
 ### Why This Split Matters
 

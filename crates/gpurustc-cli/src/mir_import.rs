@@ -5612,6 +5612,17 @@ impl<'a> FnLowerer<'a> {
                         self.emit_builtin_int_op(dst_reg, builtin_op, builtin_ty, &arg_regs)?;
                     } else if let Some((ptr_op, pt)) = parse_builtin_ptr_callee(callee) {
                         self.emit_builtin_ptr_op(dst_reg, ptr_op, pt, &arg_regs)?;
+                    } else if matches!(
+                        callee.trim(),
+                        "core::sync::atomic::compiler_fence"
+                            | "std::sync::atomic::compiler_fence"
+                            | "core::sync::atomic::fence"
+                            | "std::sync::atomic::fence"
+                    ) || callee.trim().ends_with("::atomic::compiler_fence")
+                        || callee.trim().ends_with("::atomic::fence")
+                    {
+                        self.cur_insts.push(MirInst::new(MirOp::Fence, 0, 0, 0, 0));
+                        self.cur_insts.push(MirInst::new(MirOp::ConstI64, dst_reg, 0, 0, 0));
                     } else {
                         for (idx, reg) in arg_regs.into_iter().enumerate() {
                             self.cur_insts
@@ -6047,20 +6058,30 @@ impl<'a> FnLowerer<'a> {
                                 self.cur_insts
                                     .push(MirInst::new(MirOp::Shl, tmp, a, b, 0));
                                 self.emit_normalize(dst_reg, tmp, op_ty.unwrap());
+                            } else if mir_op == MirOp::Div
+                                && op_ty.map(|t| t.is_unsigned_int()).unwrap_or(false)
+                            {
+                                self.cur_insts
+                                    .push(MirInst::new(MirOp::DivU, dst_reg, a, b, 0));
+                            } else if mir_op == MirOp::Rem
+                                && op_ty.map(|t| t.is_unsigned_int()).unwrap_or(false)
+                            {
+                                self.cur_insts
+                                    .push(MirInst::new(MirOp::RemU, dst_reg, a, b, 0));
                             } else if matches!(
                                 mir_op,
                                 MirOp::CmpLt | MirOp::CmpLe | MirOp::CmpGt | MirOp::CmpGe
-                            ) && (lhs_ty == Some(ScalarTy::U64) || rhs_ty == Some(ScalarTy::U64))
+                            ) && (lhs_ty.map(|t| t.is_unsigned_int()).unwrap_or(false)
+                                || rhs_ty.map(|t| t.is_unsigned_int()).unwrap_or(false))
                             {
-                                let sign = self.emit_const(i64::MIN);
-                                let ax = self.alloc_tmp();
-                                let bx = self.alloc_tmp();
+                                let uop = match mir_op {
+                                    MirOp::CmpLt => MirOp::CmpLtU,
+                                    MirOp::CmpLe => MirOp::CmpLeU,
+                                    MirOp::CmpGt => MirOp::CmpGtU,
+                                    _ => MirOp::CmpGeU,
+                                };
                                 self.cur_insts
-                                    .push(MirInst::new(MirOp::BitXor, ax, a, sign, 0));
-                                self.cur_insts
-                                    .push(MirInst::new(MirOp::BitXor, bx, b, sign, 0));
-                                self.cur_insts
-                                    .push(MirInst::new(mir_op, dst_reg, ax, bx, 0));
+                                    .push(MirInst::new(uop, dst_reg, a, b, 0));
                             } else if matches!(mir_op, MirOp::Add | MirOp::Sub | MirOp::Mul)
                                 && op_ty.map(|t| t.is_narrow_int()).unwrap_or(false)
                             {

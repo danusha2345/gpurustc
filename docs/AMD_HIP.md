@@ -1,6 +1,6 @@
 # AMD HIP / ROCm Backend (`v1.2.0`)
 
-![AMD HIP & Multi-GPU Wave 6+7 Benchmarks](benchmarks_amd_hip.png)
+![AMD HIP & Multi-GPU Wave 8 Benchmarks](benchmarks_amd_hip.png)
 
 `gpurustc` supports **both NVIDIA CUDA and AMD HIP/ROCm** from the exact same codebase and the exact same GPU kernel source ([`cuda/gpurustc_kernels.cu`](../cuda/gpurustc_kernels.cu)):
 
@@ -21,7 +21,7 @@
 
 ---
 
-> **Wave 6 & 7 single-source kernel compatibility:** All new Wave 6 optimizer upgrades (`k_optimize_mir_gpu` with `ShrU`/`Rotr32`/`Load16`/`Store16`, constant `BrIfZero` fold, and `is_u32_max_mask` — **zero LDS increase**) and Wave 7 embedded MCU emitters (`k_mir_to_riscv32` and `k_mir_to_thumbv7m`) live inside the exact same single-source [`cuda/gpurustc_kernels.cu`](../cuda/gpurustc_kernels.cu) with zero inline PTX or warp-32 intrinsics, ready for `.hsaco` rebuild via `./scripts/build_hip_kernels.sh --native|--all`. All live AMD GPU tables below reflect the verified Wave 4 (`1f0c7d0`) SaladCloud runs.
+> **Wave 6, 7 & 8 single-source kernel compatibility:** All Wave 6 optimizer upgrades (`k_optimize_mir_gpu` with `ShrU`/`Rotr32`/`Load16`/`Store16`, constant `BrIfZero` fold, and `is_u32_max_mask` — **zero LDS increase**), Wave 7 embedded MCU emitters (`k_mir_to_riscv32` and `k_mir_to_thumbv7m`), and Wave 8 compact MCU upgrades (`DivU`/`RemU`/`Cmp*U`/`Fence`, expanded 16-bit RVC & Thumb-1, `leaf_rvc_mode` / `leaf_low_mode`, `uint64_t` `skip_mask`, and entry-block `Param` hoist in `k_mir_to_thumbv7m`) live inside the exact same single-source [`cuda/gpurustc_kernels.cu`](../cuda/gpurustc_kernels.cu) with zero inline PTX or warp-32 intrinsics, ready for `.hsaco` rebuild via `./scripts/build_hip_kernels.sh --native|--all`. All live AMD GPU tables below reflect the verified Wave 4 (`1f0c7d0`) SaladCloud runs.
 
 ## Live Verification Results — Wave 4 (`1f0c7d0`, 5 GPUs Across RDNA 3/4, Ampere & Blackwell)
 

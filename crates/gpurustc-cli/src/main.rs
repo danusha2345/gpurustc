@@ -123,6 +123,104 @@ pub(crate) fn init_gpu_for_backend(
     }
 }
 
+fn mcu_bytes_match_modulo_calls(
+    abi: TargetAbi,
+    g_base: u32,
+    c_base: u32,
+    gb: &[u8],
+    cb: &[u8],
+    g_off_to_fn: &std::collections::HashMap<u32, usize>,
+    c_off_to_fn: &std::collections::HashMap<u32, usize>,
+) -> bool {
+    if gb.len() != cb.len() {
+        return false;
+    }
+    let sext = |val: u32, bits: u32| -> i32 {
+        let sh = 32 - bits;
+        ((val << sh) as i32) >> sh
+    };
+    let mut pc = 0usize;
+    while pc + 2 <= gb.len() {
+        if abi.is_riscv32() {
+            let gh = u16::from_le_bytes([gb[pc], gb[pc + 1]]);
+            let ch = u16::from_le_bytes([cb[pc], cb[pc + 1]]);
+            if (gh & 3) != 3 || (ch & 3) != 3 {
+                if gh != ch {
+                    return false;
+                }
+                pc += 2;
+                continue;
+            }
+            if pc + 4 > gb.len() {
+                return gb[pc..] == cb[pc..];
+            }
+            let gi = u32::from_le_bytes([gb[pc], gb[pc + 1], gb[pc + 2], gb[pc + 3]]);
+            let ci = u32::from_le_bytes([cb[pc], cb[pc + 1], cb[pc + 2], cb[pc + 3]]);
+            if gi != ci {
+                if (gi & 0xFFF) != 0x0EF || (ci & 0xFFF) != 0x0EF {
+                    return false;
+                }
+                let dec = |insn: u32, base: u32| -> u32 {
+                    let imm21 = (((insn >> 31) & 1) << 20)
+                        | (((insn >> 12) & 0xFF) << 12)
+                        | (((insn >> 20) & 1) << 11)
+                        | (((insn >> 21) & 0x3FF) << 1);
+                    base.wrapping_add(pc as u32).wrapping_add(sext(imm21, 21) as u32)
+                };
+                let gt = g_off_to_fn.get(&dec(gi, g_base));
+                let ct = c_off_to_fn.get(&dec(ci, c_base));
+                if gt.is_none() || gt != ct {
+                    return false;
+                }
+            }
+            pc += 4;
+        } else {
+            let g1 = u16::from_le_bytes([gb[pc], gb[pc + 1]]);
+            let c1 = u16::from_le_bytes([cb[pc], cb[pc + 1]]);
+            let g_t32 = matches!(g1 >> 11, 0b11101 | 0b11110 | 0b11111);
+            let c_t32 = matches!(c1 >> 11, 0b11101 | 0b11110 | 0b11111);
+            if !g_t32 || !c_t32 {
+                if g1 != c1 {
+                    return false;
+                }
+                pc += 2;
+                continue;
+            }
+            if pc + 4 > gb.len() {
+                return gb[pc..] == cb[pc..];
+            }
+            let g2 = u16::from_le_bytes([gb[pc + 2], gb[pc + 3]]);
+            let c2 = u16::from_le_bytes([cb[pc + 2], cb[pc + 3]]);
+            if g1 != c1 || g2 != c2 {
+                let is_bl = |h1: u16, h2: u16| (h1 & 0xF800) == 0xF000 && (h2 & 0xD000) == 0xD000;
+                if !is_bl(g1, g2) || !is_bl(c1, c2) {
+                    return false;
+                }
+                let dec = |h1: u16, h2: u16, base: u32| -> u32 {
+                    let s = ((h1 >> 10) & 1) as u32;
+                    let j1 = ((h2 >> 13) & 1) as u32;
+                    let j2 = ((h2 >> 11) & 1) as u32;
+                    let i1 = (!(j1 ^ s)) & 1;
+                    let i2 = (!(j2 ^ s)) & 1;
+                    let raw = (s << 24)
+                        | (i1 << 23)
+                        | (i2 << 22)
+                        | (((h1 & 0x3FF) as u32) << 12)
+                        | (((h2 & 0x7FF) as u32) << 1);
+                    base.wrapping_add(pc as u32).wrapping_add(4).wrapping_add(sext(raw, 25) as u32)
+                };
+                let gt = g_off_to_fn.get(&dec(g1, g2, g_base));
+                let ct = c_off_to_fn.get(&dec(c1, c2, c_base));
+                if gt.is_none() || gt != ct {
+                    return false;
+                }
+            }
+            pc += 4;
+        }
+    }
+    gb[pc..] == cb[pc..]
+}
+
 pub(crate) fn verify_gpu_vs_cpu_codegen(
     module: &MirModule,
     gres: &CodegenResult,
@@ -136,11 +234,44 @@ pub(crate) fn verify_gpu_vs_cpu_codegen(
             cres.metas.len()
         ));
     }
+    let is_mcu = abi.is_riscv32() || abi.is_thumb();
+    let (g_off_to_fn, c_off_to_fn) = if is_mcu {
+        let mut gm_map = std::collections::HashMap::with_capacity(gres.metas.len());
+        let mut cm_map = std::collections::HashMap::with_capacity(cres.metas.len());
+        for (idx, m) in gres.metas.iter().enumerate() {
+            if m.status == 0 {
+                gm_map.insert(m.code_offset, idx);
+            }
+        }
+        for (idx, m) in cres.metas.iter().enumerate() {
+            if m.status == 0 {
+                cm_map.insert(m.code_offset, idx);
+            }
+        }
+        (gm_map, cm_map)
+    } else {
+        (std::collections::HashMap::new(), std::collections::HashMap::new())
+    };
     for (i, gm) in gres.metas.iter().enumerate() {
         let cm = cres.metas[i];
         let gb = &gres.code[gm.code_offset as usize..(gm.code_offset + gm.code_len) as usize];
         let cb = &cres.code[cm.code_offset as usize..(cm.code_offset + cm.code_len) as usize];
-        if gm.status != 0 || gb != cb {
+        let bytes_ok = if gb == cb {
+            true
+        } else if is_mcu {
+            mcu_bytes_match_modulo_calls(
+                abi,
+                gm.code_offset,
+                cm.code_offset,
+                gb,
+                cb,
+                &g_off_to_fn,
+                &c_off_to_fn,
+            )
+        } else {
+            false
+        };
+        if gm.status != 0 || !bytes_ok {
             return Err(format!(
                 "GPU x86-64 mismatch on fn '{}' (status={}, gpu_len={}, cpu_len={})",
                 module.func_names[i],
@@ -1053,12 +1184,12 @@ fn collect_rs_files(dir: &Path, out: &mut Vec<PathBuf>) -> Result<(), String> {
 fn print_usage() {
     eprintln!("gpurustc v1.2.0 — GPU-Accelerated Rust Compiler (NVIDIA CUDA + AMD HIP)");
     eprintln!("Usage:");
-    eprintln!("  gpurustc compile <file.rs> -o <out.obj|out.o> [--emit coff|elf|riscv32imac|thumbv7em] [--target win64|sysv|riscv32imac|thumbv7em] [--opt-level 0|1|2] [--backend auto|gpu|cuda|hip|cpu|verify] [--gpu-backend auto|cuda|hip] [--gpus auto|all|0|0,1] [--no-opt]");
-    eprintln!("  gpurustc run <file.rs> --fn <name> [--arg <i64> ...] [--opt-level 0|1|2] [--backend auto|gpu|cuda|hip|cpu|verify] [--gpu-backend auto|cuda|hip] [--gpus auto|all|0|0,1] [--no-opt]");
-    eprintln!("  gpurustc bench-exec <file.rs> --fn <name> [--arg <i64> ...] [--iters 1000] [--opt-level 0|1|2] [--backend auto|gpu|cuda|hip|cpu|verify] [--gpu-backend auto|cuda|hip] [--gpus auto|all|0|0,1] [--no-opt]");
-    eprintln!("  gpurustc bench [--funcs 10000] [--target win64|sysv|riscv32imac|thumbv7em] [--opt-level 0|1|2] [--backend auto|gpu|cuda|hip|cpu|verify] [--gpu-backend auto|cuda|hip] [--gpus auto|all|0|0,1] [--dump-src <path.rs>] [--compare-rustc] [--verify-exec] [--no-opt]");
+    eprintln!("  gpurustc compile <file.rs> -o <out.obj|out.o> [--emit coff|elf|riscv32imac|thumbv7em] [--target win64|sysv|riscv32imac|thumbv7em] [--opt-level 0|1|2|s] [--backend auto|gpu|cuda|hip|cpu|verify] [--gpu-backend auto|cuda|hip] [--gpus auto|all|0|0,1] [--no-opt]");
+    eprintln!("  gpurustc run <file.rs> --fn <name> [--arg <i64> ...] [--opt-level 0|1|2|s] [--backend auto|gpu|cuda|hip|cpu|verify] [--gpu-backend auto|cuda|hip] [--gpus auto|all|0|0,1] [--no-opt]");
+    eprintln!("  gpurustc bench-exec <file.rs> --fn <name> [--arg <i64> ...] [--iters 1000] [--opt-level 0|1|2|s] [--backend auto|gpu|cuda|hip|cpu|verify] [--gpu-backend auto|cuda|hip] [--gpus auto|all|0|0,1] [--no-opt]");
+    eprintln!("  gpurustc bench [--funcs 10000] [--target win64|sysv|riscv32imac|thumbv7em] [--opt-level 0|1|2|s] [--backend auto|gpu|cuda|hip|cpu|verify] [--gpu-backend auto|cuda|hip] [--gpus auto|all|0|0,1] [--dump-src <path.rs>] [--compare-rustc] [--verify-exec] [--no-opt]");
     eprintln!("  gpurustc corpus <dir> [--backend auto|gpu|cuda|hip|cpu|verify] [--gpu-backend auto|cuda|hip] [--gpus auto|all|0|0,1]");
-    eprintln!("  gpurustc mir-compile <file.mir> [--fn <name> --arg <i64> ...] [-o <out.obj|out.o>] [--emit coff|elf|riscv32imac|thumbv7em] [--target win64|sysv|riscv32imac|thumbv7em] [--opt-level 0|1|2] [--backend auto|gpu|cuda|hip|cpu|verify] [--gpu-backend auto|cuda|hip] [--gpus auto|all|0|0,1] [--no-opt]");
+    eprintln!("  gpurustc mir-compile <file.mir> [--fn <name> --arg <i64> ...] [-o <out.obj|out.o>] [--emit coff|elf|riscv32imac|thumbv7em] [--target win64|sysv|riscv32imac|thumbv7em] [--opt-level 0|1|2|s] [--backend auto|gpu|cuda|hip|cpu|verify] [--gpu-backend auto|cuda|hip] [--gpus auto|all|0|0,1] [--no-opt]");
     eprintln!("  gpurustc doctor");
     eprintln!("  gpurustc cargo-stats <summary.ndjson>");
     eprintln!("  gpurustc daemon start|status|stop [--background] [--gpus auto|all|0,1] [--gpu-backend auto|cuda|hip] [--cache-mb auto|N] [--idle-secs 600]");

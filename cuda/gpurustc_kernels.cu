@@ -1474,6 +1474,7 @@ static __device__ __forceinline__ bool is_foldable_const(
     switch (nxt.op) {
     case 3: case 4: case 5: case 8: case 9: case 10:
     case 14: case 15: case 16: case 17: case 18: case 19:
+    case 46: case 47: case 48: case 49:
         return cur.imm >= -2147483648LL && cur.imm <= 2147483647LL;
     case 11: case 12: case 40:
         return cur.imm >= 0 && cur.imm <= 63;
@@ -1656,6 +1657,7 @@ static __device__ __forceinline__ void mir_to_x86_64_impl(
         case 3: case 4: case 5: case 6: case 7: case 8: case 9: case 10: case 11: case 12:
         case 14: case 15: case 16: case 17: case 18: case 19:
         case 27: case 28: case 33: case 34: case 35: case 36: case 39: case 40:
+        case 44: case 45: case 46: case 47: case 48: case 49:
             bump_use(ra, tbl_ptr, in.dst, w);
             bump_use(ra, tbl_ptr, in.lhs, w);
             bump_use(ra, tbl_ptr, in.rhs, w);
@@ -1956,6 +1958,25 @@ static __device__ __forceinline__ void mir_to_x86_64_impl(
             rax_vreg = -1;
             ra_emit_store(ra, buf, pos, stride_bytes, in.dst, 2, err);
             break;
+        case 44: // DivU
+            ra_emit_load(ra, buf, pos, stride_bytes, 0, in.lhs, rax_vreg, err);
+            ra_emit_load(ra, buf, pos, stride_bytes, 1, in.rhs, rax_vreg, err);
+            emit_u8(buf, pos, stride_bytes, 0x31, err); emit_u8(buf, pos, stride_bytes, 0xD2, err);
+            emit_u8(buf, pos, stride_bytes, 0x48, err); emit_u8(buf, pos, stride_bytes, 0xF7, err); emit_u8(buf, pos, stride_bytes, 0xF1, err);
+            ra_emit_store_rax_or_elide(ra, buf, pos, stride_bytes, insts, fn.inst_offset, fn.inst_count, k, in.dst, rax_vreg, err);
+            break;
+        case 45: // RemU
+            ra_emit_load(ra, buf, pos, stride_bytes, 0, in.lhs, rax_vreg, err);
+            ra_emit_load(ra, buf, pos, stride_bytes, 1, in.rhs, rax_vreg, err);
+            emit_u8(buf, pos, stride_bytes, 0x31, err); emit_u8(buf, pos, stride_bytes, 0xD2, err);
+            emit_u8(buf, pos, stride_bytes, 0x48, err); emit_u8(buf, pos, stride_bytes, 0xF7, err); emit_u8(buf, pos, stride_bytes, 0xF1, err);
+            rax_vreg = -1;
+            ra_emit_store(ra, buf, pos, stride_bytes, in.dst, 2, err);
+            break;
+        case 50: // Fence (mfence)
+            emit_u8(buf, pos, stride_bytes, 0x0F, err); emit_u8(buf, pos, stride_bytes, 0xAE, err); emit_u8(buf, pos, stride_bytes, 0xF0, err);
+            rax_vreg = -1;
+            break;
         case 11: case 12: case 40: { // Shl, Shr, ShrU
             uint8_t ext = (in.op == 11) ? 0xE0 : (in.op == 40) ? 0xE8 : 0xF8;
             int8_t pd = ra.phys(in.dst);
@@ -2002,9 +2023,11 @@ static __device__ __forceinline__ void mir_to_x86_64_impl(
             }
             break;
         }
-        case 14: case 15: case 16: case 17: case 18: case 19: {
+        case 14: case 15: case 16: case 17: case 18: case 19:
+        case 46: case 47: case 48: case 49: {
             uint8_t setcc = (in.op == 14) ? 0x94 : (in.op == 15) ? 0x95 : (in.op == 16) ? 0x9C :
-                            (in.op == 17) ? 0x9E : (in.op == 18) ? 0x9F : 0x9D;
+                            (in.op == 17) ? 0x9E : (in.op == 18) ? 0x9F : (in.op == 19) ? 0x9D :
+                            (in.op == 46) ? 0x92 : (in.op == 47) ? 0x96 : (in.op == 48) ? 0x97 : 0x93;
             int8_t pl = ra.phys(in.lhs);
             if (use_imm) {
                 if (pl >= 0) {
@@ -3177,7 +3200,8 @@ __global__ GPURUSTC_LAUNCH_BOUNDS_64 void k_optimize_mir_gpu(
             }
         } else if ((op >= 3u && op <= 12u) || (op >= 14u && op <= 19u)
             || op == 27u || op == 30u || op == 32u || op == 43u
-            || (op >= 33u && op <= 36u) || op == 39u || op == 40u) {
+            || (op >= 33u && op <= 36u) || op == 39u || op == 40u
+            || (op >= 44u && op <= 49u)) {
             if (in.lhs < 64u && ((has_copy_mask >> in.lhs) & 1ull)) {
                 in.lhs = (uint16_t)copy_base[(uint32_t)in.lhs * STRIDE];
             }
@@ -3212,7 +3236,7 @@ __global__ GPURUSTC_LAUNCH_BOUNDS_64 void k_optimize_mir_gpu(
         }
 
         // Block barriers that read operands before resetting state
-        if (op == 22u || op == 23u || op == 26u || op == 28u || op == 30u || op == 32u || op == 43u) {
+        if (op == 22u || op == 23u || op == 26u || op == 28u || op == 30u || op == 32u || op == 43u || op == 50u) {
             has_const_mask = 0ull;
             has_copy_mask = 0ull;
             is_u32_max_mask = 0ull;
@@ -3323,6 +3347,24 @@ __global__ GPURUSTC_LAUNCH_BOUNDS_64 void k_optimize_mir_gpu(
             if (has_l && has_r && cr != 0LL && !(cl == (-9223372036854775807LL - 1LL) && cr == -1LL)) {
                 folded = true;
                 fval = cl % cr;
+            } else if (has_r && cr == 1LL) {
+                folded = true;
+                fval = 0LL;
+            }
+            break;
+        case 44u: // DivU
+            if (has_l && has_r && cr != 0LL) {
+                folded = true;
+                fval = (int64_t)((uint64_t)cl / (uint64_t)cr);
+            } else if (has_r && cr == 1LL) {
+                simplified_copy = true;
+                copy_src = in.lhs;
+            }
+            break;
+        case 45u: // RemU
+            if (has_l && has_r && cr != 0LL) {
+                folded = true;
+                fval = (int64_t)((uint64_t)cl % (uint64_t)cr);
             } else if (has_r && cr == 1LL) {
                 folded = true;
                 fval = 0LL;
@@ -3440,6 +3482,17 @@ __global__ GPURUSTC_LAUNCH_BOUNDS_64 void k_optimize_mir_gpu(
                 fval = cond ? 1LL : 0LL;
             }
             break;
+        case 46u: case 47u: case 48u: case 49u: // CmpLtU..CmpGeU
+            if (has_l && has_r) {
+                uint64_t ul = (uint64_t)cl, ur = (uint64_t)cr;
+                bool cond = (op == 46u) ? (ul < ur)
+                    : (op == 47u) ? (ul <= ur)
+                    : (op == 48u) ? (ul > ur)
+                    : (ul >= ur);
+                folded = true;
+                fval = cond ? 1LL : 0LL;
+            }
+            break;
         default:
             break;
         }
@@ -3494,7 +3547,8 @@ __global__ GPURUSTC_LAUNCH_BOUNDS_64 void k_optimize_mir_gpu(
                 if (in.lhs < 64u) used_mask |= (1ull << in.lhs);
             } else if ((op >= 3u && op <= 12u) || (op >= 14u && op <= 19u)
                 || op == 27u || op == 30u || op == 32u || op == 43u
-                || (op >= 33u && op <= 36u) || op == 39u || op == 40u) {
+                || (op >= 33u && op <= 36u) || op == 39u || op == 40u
+                || (op >= 44u && op <= 49u)) {
                 if (in.lhs < 64u) used_mask |= (1ull << in.lhs);
                 if (in.rhs < 64u) used_mask |= (1ull << in.rhs);
             } else if (op == 28u) { // Store64
@@ -3510,7 +3564,8 @@ __global__ GPURUSTC_LAUNCH_BOUNDS_64 void k_optimize_mir_gpu(
             uint16_t op = in.op;
             bool is_pure = (op == 1u || op == 2u || op == 3u || op == 4u || op == 5u
                 || (op >= 8u && op <= 19u)
-                || (op >= 33u && op <= 41u && op != 40u) || op == 40u);
+                || (op >= 33u && op <= 41u)
+                || (op >= 46u && op <= 49u));
             if (is_pure && in.dst < 64u && (((used_mask >> in.dst) & 1ull) == 0ull)) {
                 fi[k].op = 0u;
                 changed = true;
@@ -3645,6 +3700,10 @@ __global__ void k_compact_code_copy(
 // Phase 3c: Parallel MCU Codegen — RISC-V RV32IMAC (1 thread / fn)
 // Byte-for-byte mirror of crates/gpurustc-codegen/src/riscv32.rs (CUDA + HIP).
 // ============================================================================
+static __device__ __forceinline__ bool rv_is_rvc(uint8_t r) {
+    return r >= 8u && r <= 15u;
+}
+
 static __device__ __forceinline__ void emit_u16_le(uint8_t *buf, uint32_t &pos, uint32_t cap, uint16_t v, uint32_t &err) {
     emit_u8(buf, pos, cap, (uint8_t)(v & 0xFFu), err);
     emit_u8(buf, pos, cap, (uint8_t)((v >> 8) & 0xFFu), err);
@@ -3690,6 +3749,31 @@ static __device__ __forceinline__ uint32_t rv_enc_j(uint8_t rd, int32_t imm) {
     return (((u >> 20) & 1u) << 31) | (((u >> 1) & 0x3FFu) << 21) | (((u >> 11) & 1u) << 20) | (((u >> 12) & 0xFFu) << 12) | (((uint32_t)rd & 31u) << 7) | 0x6Fu;
 }
 
+static __device__ __forceinline__ uint16_t rv_enc_c_j(int32_t imm) {
+    uint32_t u = (uint32_t)imm;
+    return (uint16_t)(0xA001u
+        | (((u >> 11) & 1u) << 12)
+        | (((u >> 4) & 1u) << 11)
+        | (((u >> 8) & 3u) << 9)
+        | (((u >> 10) & 1u) << 8)
+        | (((u >> 6) & 1u) << 7)
+        | (((u >> 7) & 1u) << 6)
+        | (((u >> 1) & 7u) << 3)
+        | (((u >> 5) & 1u) << 2));
+}
+
+static __device__ __forceinline__ uint16_t rv_enc_c_b(bool is_bnez, uint8_t rs1, int32_t imm) {
+    uint32_t u = (uint32_t)imm;
+    uint16_t base = is_bnez ? 0xE001u : 0xC001u;
+    return (uint16_t)(base
+        | (((u >> 8) & 1u) << 12)
+        | (((u >> 3) & 3u) << 10)
+        | (((uint16_t)(rs1 - 8u)) << 7)
+        | (((u >> 6) & 3u) << 5)
+        | (((u >> 1) & 3u) << 3)
+        | (((u >> 5) & 1u) << 2));
+}
+
 static __device__ __forceinline__ void rv_mv(uint8_t *b, uint32_t &p, uint32_t c, uint8_t rd, uint8_t rs, uint32_t &e) {
     if (rd == rs) return;
     if (rd != 0u && rs != 0u) emit_u16_le(b, p, c, (uint16_t)(0x8002u | ((uint16_t)rd << 7) | ((uint16_t)rs << 2)), e);
@@ -3715,7 +3799,15 @@ static __device__ __forceinline__ void rv_li32(uint8_t *b, uint32_t &p, uint32_t
 
 static __device__ __forceinline__ void rv_addi(uint8_t *b, uint32_t &p, uint32_t c, uint8_t rd, uint8_t rs1, int32_t imm, uint32_t &e) {
     if (imm == 0 && rd == rs1) return;
-    if (rd == rs1 && rd != 0u && imm >= -32 && imm <= 31 && imm != 0) {
+    if (rd == 2u && rs1 == 2u && imm != 0 && (imm & 15) == 0 && imm >= -512 && imm <= 496) {
+        uint32_t u = (uint32_t)imm;
+        emit_u16_le(b, p, c, (uint16_t)(0x6101u
+            | (((u >> 9) & 1u) << 12)
+            | (((u >> 4) & 1u) << 6)
+            | (((u >> 6) & 1u) << 5)
+            | (((u >> 7) & 3u) << 3)
+            | (((u >> 5) & 1u) << 2)), e);
+    } else if (rd == rs1 && rd != 0u && imm >= -32 && imm <= 31 && imm != 0) {
         uint8_t u = (uint8_t)(int8_t)imm;
         emit_u16_le(b, p, c, (uint16_t)(0x0001u | (((uint16_t)(u >> 5) & 1u) << 12) | ((uint16_t)rd << 7) | (((uint16_t)(u & 0x1Fu)) << 2)), e);
     } else if (imm >= -2048 && imm <= 2047) {
@@ -3728,17 +3820,51 @@ static __device__ __forceinline__ void rv_addi(uint8_t *b, uint32_t &p, uint32_t
 
 static __device__ __forceinline__ void rv_add_rr(uint8_t *b, uint32_t &p, uint32_t c, uint8_t rd, uint8_t rs1, uint8_t rs2, uint32_t &e) {
     if (rd == rs1 && rd != 0u && rs2 != 0u) emit_u16_le(b, p, c, (uint16_t)(0x9002u | ((uint16_t)rd << 7) | ((uint16_t)rs2 << 2)), e);
+    else if (rd == rs2 && rd != 0u && rs1 != 0u) emit_u16_le(b, p, c, (uint16_t)(0x9002u | ((uint16_t)rd << 7) | ((uint16_t)rs1 << 2)), e);
     else rv_r(b, p, c, 0u, rs2, rs1, 0u, rd, e);
 }
 
+static __device__ __forceinline__ void rv_rvc_alu_or_r(uint8_t *b, uint32_t &p, uint32_t c, uint32_t f7, uint32_t f3, uint16_t subop, bool comm, uint8_t rd, uint8_t rs1, uint8_t rs2, uint32_t &e) {
+    if (rv_is_rvc(rd) && rd == rs1 && rv_is_rvc(rs2)) {
+        emit_u16_le(b, p, c, (uint16_t)(0x8C01u | (subop << 5) | (((uint16_t)(rd - 8u)) << 7) | (uint16_t)(rs2 - 8u)), e);
+    } else if (comm && rv_is_rvc(rd) && rd == rs2 && rv_is_rvc(rs1)) {
+        emit_u16_le(b, p, c, (uint16_t)(0x8C01u | (subop << 5) | (((uint16_t)(rd - 8u)) << 7) | (uint16_t)(rs1 - 8u)), e);
+    } else {
+        rv_r(b, p, c, f7, rs2, rs1, f3, rd, e);
+    }
+}
+
 static __device__ __forceinline__ void rv_lw_sp(uint8_t *b, uint32_t &p, uint32_t c, uint8_t rd, int32_t disp, uint32_t &e) {
-    if (disp >= 0 && disp <= 2047) rv_i(b, p, c, 0x03u, 2u, rd, 2u, disp, e);
-    else { rv_li32(b, p, c, 7u, (uint32_t)disp, e); rv_r(b, p, c, 0u, 7u, 2u, 0u, 7u, e); rv_i(b, p, c, 0x03u, 2u, rd, 7u, 0, e); }
+    if (rd != 0u && disp >= 0 && disp <= 252 && (disp & 3) == 0) {
+        uint32_t u = (uint32_t)disp;
+        emit_u16_le(b, p, c, (uint16_t)(0x4002u
+            | (((u >> 5) & 1u) << 12)
+            | ((uint16_t)rd << 7)
+            | (((u >> 2) & 7u) << 4)
+            | (((u >> 6) & 3u) << 2)), e);
+    } else if (disp >= 0 && disp <= 2047) {
+        rv_i(b, p, c, 0x03u, 2u, rd, 2u, disp, e);
+    } else {
+        rv_li32(b, p, c, 7u, (uint32_t)disp, e);
+        rv_r(b, p, c, 0u, 7u, 2u, 0u, 7u, e);
+        rv_i(b, p, c, 0x03u, 2u, rd, 7u, 0, e);
+    }
 }
 
 static __device__ __forceinline__ void rv_sw_sp(uint8_t *b, uint32_t &p, uint32_t c, uint8_t rs2, int32_t disp, uint32_t &e) {
-    if (disp >= 0 && disp <= 2047) rv_s(b, p, c, 2u, 2u, rs2, disp, e);
-    else { rv_li32(b, p, c, 7u, (uint32_t)disp, e); rv_r(b, p, c, 0u, 7u, 2u, 0u, 7u, e); rv_s(b, p, c, 2u, 7u, rs2, 0, e); }
+    if (disp >= 0 && disp <= 252 && (disp & 3) == 0) {
+        uint32_t u = (uint32_t)disp;
+        emit_u16_le(b, p, c, (uint16_t)(0xC002u
+            | (((u >> 2) & 15u) << 9)
+            | (((u >> 6) & 3u) << 7)
+            | ((uint16_t)rs2 << 2)), e);
+    } else if (disp >= 0 && disp <= 2047) {
+        rv_s(b, p, c, 2u, 2u, rs2, disp, e);
+    } else {
+        rv_li32(b, p, c, 7u, (uint32_t)disp, e);
+        rv_r(b, p, c, 0u, 7u, 2u, 0u, 7u, e);
+        rv_s(b, p, c, 2u, 7u, rs2, 0, e);
+    }
 }
 
 static __device__ __forceinline__ bool rv_foldable_const(const GpuMirInst *insts, uint32_t off, uint32_t cnt, uint32_t k, const uint16_t *uses) {
@@ -3751,6 +3877,7 @@ static __device__ __forceinline__ bool rv_foldable_const(const GpuMirInst *insts
     case 3u: case 8u: case 9u: case 10u: return cur.imm >= -2048LL && cur.imm <= 2047LL;
     case 4u: return cur.imm >= -2047LL && cur.imm <= 2048LL;
     case 11u: case 12u: case 40u: return cur.imm >= 0LL && cur.imm <= 31LL;
+    case 14u: case 15u: return cur.imm == 0LL;
     default: return false;
     }
 }
@@ -3809,12 +3936,13 @@ __global__ GPURUSTC_LAUNCH_BOUNDS_64 void k_mir_to_riscv32(
         GpuMirInst in = insts[fn.inst_offset + k];
         auto bump = [&](uint16_t r) { if (r < 64u) { reg_uses[r]++; reg_score[r] += w; } };
         switch (in.op) {
-        case 0u: case 20u: case 21u: break;
+        case 0u: case 20u: case 21u: case 50u: break;
         case 1u: bump(in.dst); break;
         case 2u: case 13u: case 29u: case 31u: case 41u: case 42u: bump(in.dst); bump(in.lhs); break;
         case 30u: case 32u: case 43u: bump(in.lhs); bump(in.rhs); break;
         case 3u: case 4u: case 5u: case 6u: case 7u: case 8u: case 9u: case 10u: case 11u: case 12u:
         case 14u: case 15u: case 16u: case 17u: case 18u: case 19u: case 40u:
+        case 44u: case 45u: case 46u: case 47u: case 48u: case 49u:
             bump(in.dst); bump(in.lhs); bump(in.rhs); break;
         case 22u: case 23u: bump(in.lhs); break;
         case 24u: bump(in.dst); break;
@@ -3824,9 +3952,45 @@ __global__ GPURUSTC_LAUNCH_BOUNDS_64 void k_mir_to_riscv32(
         }
     }
 
-    uint8_t pool[20];
+    uint64_t skip_mask = 0ull;
+    for (uint32_t k = 0u; k < fn.inst_count; ++k) {
+        if (rv_foldable_const(insts, fn.inst_offset, fn.inst_count, k, reg_uses)) {
+            skip_mask |= (1ull << insts[fn.inst_offset + k].dst);
+        }
+    }
+    uint32_t used_vregs = 0u;
+    for (int r = 0; r < 64; ++r) {
+        if (reg_uses[r] > 0u && (((skip_mask >> r) & 1ull) == 0ull)) used_vregs++;
+    }
+
+    uint32_t phys_taken_mask = 0u;
+    uint8_t saved[13];
+    uint32_t n_saved = 0u;
+    if (has_call) saved[n_saved++] = 1u; // ra
+
+    bool leaf_rvc_mode = !has_call && used_vregs <= 12u && fn.reg_count <= 64u;
+    if (leaf_rvc_mode) {
+        for (uint32_t k = 0u; k < fn.inst_count; ++k) {
+            GpuMirInst in = insts[fn.inst_offset + k];
+            if (in.op == 20u || in.op == 21u || in.op == 22u || in.op == 26u) break;
+            if (in.op == 24u && in.imm >= 0 && in.imm <= 3) {
+                uint16_t d = in.dst;
+                uint32_t p = 10u + (uint32_t)in.imm;
+                if (d < 64u && vreg_phys[d] == -1 && (((phys_taken_mask >> p) & 1u) == 0u)) {
+                    vreg_phys[d] = (int8_t)p;
+                    phys_taken_mask |= (1u << p);
+                }
+            }
+        }
+    }
+
+    uint8_t pool[24];
     uint32_t plen = 0u;
-    if (!has_call) {
+    if (leaf_rvc_mode) {
+        pool[plen++]=10; pool[plen++]=11; pool[plen++]=12; pool[plen++]=13;
+        pool[plen++]=14; pool[plen++]=15; pool[plen++]=16; pool[plen++]=17;
+        pool[plen++]=28; pool[plen++]=29; pool[plen++]=30; pool[plen++]=31;
+    } else if (!has_call) {
         pool[plen++]=28; pool[plen++]=29; pool[plen++]=30; pool[plen++]=31;
         pool[plen++]=14; pool[plen++]=15; pool[plen++]=16; pool[plen++]=17;
     }
@@ -3834,23 +3998,26 @@ __global__ GPURUSTC_LAUNCH_BOUNDS_64 void k_mir_to_riscv32(
     pool[plen++]=20; pool[plen++]=21; pool[plen++]=22; pool[plen++]=23;
     pool[plen++]=24; pool[plen++]=25; pool[plen++]=26; pool[plen++]=27;
 
-    uint8_t saved[13];
-    uint32_t n_saved = 0u;
-    if (has_call) saved[n_saved++] = 1u; // ra
     for (uint32_t s = 0u; s < plen; ++s) {
         uint8_t ph = pool[s];
+        if ((phys_taken_mask >> ph) & 1u) continue;
         int best_r = 64;
         uint32_t best_s = 0u;
         for (int r = 0; r < 64; ++r) {
-            if (vreg_phys[r] == -1 && reg_score[r] > best_s) { best_s = reg_score[r]; best_r = r; }
+            if (vreg_phys[r] == -1 && (((skip_mask >> r) & 1ull) == 0ull) && reg_score[r] > best_s) {
+                best_s = reg_score[r]; best_r = r;
+            }
         }
         if (best_r == 64) break;
         vreg_phys[best_r] = (int8_t)ph;
+        phys_taken_mask |= (1u << ph);
         if (ph == 8u || ph == 9u || (ph >= 18u && ph <= 27u)) saved[n_saved++] = ph;
     }
     int32_t n_spills = 0;
     for (int r = 0; r < 64; ++r) {
-        if (vreg_phys[r] == -1 && reg_uses[r] > 0u) vreg_spill[r] = (int16_t)(n_spills++);
+        if (vreg_phys[r] == -1 && reg_uses[r] > 0u && (((skip_mask >> r) & 1ull) == 0ull)) {
+            vreg_spill[r] = (int16_t)(n_spills++);
+        }
     }
     int32_t raw_b = ((int32_t)n_saved + n_spills) * 4;
     int32_t frame_sz = (raw_b == 0) ? 0 : ((raw_b + 15) & ~15);
@@ -3882,6 +4049,7 @@ __global__ GPURUSTC_LAUNCH_BOUNDS_64 void k_mir_to_riscv32(
 
     uint32_t lpos[64];
     for (int l = 0; l < 64; ++l) lpos[l] = 0u;
+    uint64_t label_seen_mask = 0ull;
     uint32_t bf_pos[64], bf_lbl[64], bf_f3[64];
     uint8_t bf_r1[64], bf_r2[64];
     uint32_t n_bf = 0u;
@@ -3902,6 +4070,7 @@ __global__ GPURUSTC_LAUNCH_BOUNDS_64 void k_mir_to_riscv32(
 
         switch (in.op) {
         case 0u: break;
+        case 50u: emit_u32_le(buf, pos, stride_bytes, 0x0330000Fu, err); break;
         case 24u:
             if (in.imm < 0 || in.imm > 3) { err = 3u; break; }
             store_from(in.dst, (uint8_t)(10 + (int)in.imm));
@@ -3942,12 +4111,12 @@ __global__ GPURUSTC_LAUNCH_BOUNDS_64 void k_mir_to_riscv32(
             uint8_t d = dreg(in.dst);
             uint8_t l = rread(5u, in.lhs);
             if (use_imm) rv_addi(buf, pos, stride_bytes, d, l, -(int32_t)imm_val, err);
-            else { uint8_t r = rread(6u, in.rhs); rv_r(buf, pos, stride_bytes, 0x20u, r, l, 0u, d, err); }
+            else { uint8_t r = rread(6u, in.rhs); rv_rvc_alu_or_r(buf, pos, stride_bytes, 0x20u, 0u, 0u, false, d, l, r, err); }
             if (phys(in.dst) < 0) rv_sw_sp(buf, pos, stride_bytes, d, sdisp(in.dst), err);
             break;
         }
-        case 5u: case 6u: case 7u: {
-            uint32_t f3 = (in.op == 5u) ? 0u : (in.op == 6u) ? 4u : 6u;
+        case 5u: case 6u: case 7u: case 44u: case 45u: {
+            uint32_t f3 = (in.op == 5u) ? 0u : (in.op == 6u) ? 4u : (in.op == 44u) ? 5u : (in.op == 7u) ? 6u : 7u;
             uint8_t d = dreg(in.dst);
             uint8_t l = rread(5u, in.lhs);
             uint8_t r = rread(6u, in.rhs);
@@ -3957,10 +4126,21 @@ __global__ GPURUSTC_LAUNCH_BOUNDS_64 void k_mir_to_riscv32(
         }
         case 8u: case 9u: case 10u: {
             uint32_t f3 = (in.op == 8u) ? 7u : (in.op == 9u) ? 6u : 4u;
+            uint16_t subop = (in.op == 8u) ? 3u : (in.op == 9u) ? 2u : 1u;
             uint8_t d = dreg(in.dst);
             uint8_t l = rread(5u, in.lhs);
-            if (use_imm) rv_i(buf, pos, stride_bytes, 0x13u, f3, d, l, (int32_t)imm_val, err);
-            else { uint8_t r = rread(6u, in.rhs); rv_r(buf, pos, stride_bytes, 0u, r, l, f3, d, err); }
+            if (use_imm) {
+                int32_t iv = (int32_t)imm_val;
+                if (in.op == 8u && rv_is_rvc(d) && d == l && iv >= -32 && iv <= 31) {
+                    uint8_t u = (uint8_t)(int8_t)iv;
+                    emit_u16_le(buf, pos, stride_bytes, (uint16_t)(0x8801u | (((uint16_t)(u >> 5) & 1u) << 12) | (((uint16_t)(d - 8u)) << 7) | (((uint16_t)(u & 0x1Fu)) << 2)), err);
+                } else {
+                    rv_i(buf, pos, stride_bytes, 0x13u, f3, d, l, iv, err);
+                }
+            } else {
+                uint8_t r = rread(6u, in.rhs);
+                rv_rvc_alu_or_r(buf, pos, stride_bytes, 0u, f3, subop, true, d, l, r, err);
+            }
             if (phys(in.dst) < 0) rv_sw_sp(buf, pos, stride_bytes, d, sdisp(in.dst), err);
             break;
         }
@@ -3971,7 +4151,11 @@ __global__ GPURUSTC_LAUNCH_BOUNDS_64 void k_mir_to_riscv32(
             uint8_t l = rread(5u, in.lhs);
             if (use_imm) {
                 uint32_t sh = (uint32_t)imm_val & 31u;
-                emit_u32_le(buf, pos, stride_bytes, (f7 << 25) | (sh << 20) | (((uint32_t)l & 31u) << 15) | (f3 << 12) | (((uint32_t)d & 31u) << 7) | 0x13u, err);
+                if (sh == 0u) rv_mv(buf, pos, stride_bytes, d, l, err);
+                else if (in.op == 11u && d == l && d != 0u) emit_u16_le(buf, pos, stride_bytes, (uint16_t)(0x0002u | ((uint16_t)d << 7) | ((uint16_t)sh << 2)), err);
+                else if (in.op == 40u && d == l && rv_is_rvc(d)) emit_u16_le(buf, pos, stride_bytes, (uint16_t)(0x8001u | (((uint16_t)(d - 8u)) << 7) | ((uint16_t)sh << 2)), err);
+                else if (in.op == 12u && d == l && rv_is_rvc(d)) emit_u16_le(buf, pos, stride_bytes, (uint16_t)(0x8401u | (((uint16_t)(d - 8u)) << 7) | ((uint16_t)sh << 2)), err);
+                else emit_u32_le(buf, pos, stride_bytes, (f7 << 25) | (sh << 20) | (((uint32_t)l & 31u) << 15) | (f3 << 12) | (((uint32_t)d & 31u) << 7) | 0x13u, err);
             } else {
                 uint8_t r = rread(6u, in.rhs);
                 rv_r(buf, pos, stride_bytes, f7, r, l, f3, d, err);
@@ -4000,34 +4184,56 @@ __global__ GPURUSTC_LAUNCH_BOUNDS_64 void k_mir_to_riscv32(
             break;
         }
         case 29u: case 42u: case 31u: {
-            uint32_t f3 = (in.op == 29u) ? 4u : (in.op == 42u) ? 5u : 2u;
             uint8_t d = dreg(in.dst);
             uint8_t p = rread(5u, in.lhs);
-            rv_i(buf, pos, stride_bytes, 0x03u, f3, d, p, 0, err);
+            if (in.op == 31u && rv_is_rvc(d) && rv_is_rvc(p)) {
+                emit_u16_le(buf, pos, stride_bytes, (uint16_t)(0x4000u | (((uint16_t)(p - 8u)) << 7) | (((uint16_t)(d - 8u)) << 2)), err);
+            } else {
+                uint32_t f3 = (in.op == 29u) ? 4u : (in.op == 42u) ? 5u : 2u;
+                rv_i(buf, pos, stride_bytes, 0x03u, f3, d, p, 0, err);
+            }
             if (phys(in.dst) < 0) rv_sw_sp(buf, pos, stride_bytes, d, sdisp(in.dst), err);
             break;
         }
         case 30u: case 43u: case 32u: {
-            uint32_t f3 = (in.op == 30u) ? 0u : (in.op == 43u) ? 1u : 2u;
             uint8_t p = rread(5u, in.lhs);
             uint8_t v = rread(6u, in.rhs);
-            rv_s(buf, pos, stride_bytes, f3, p, v, 0, err);
+            if (in.op == 32u && rv_is_rvc(p) && rv_is_rvc(v)) {
+                emit_u16_le(buf, pos, stride_bytes, (uint16_t)(0xC000u | (((uint16_t)(p - 8u)) << 7) | (((uint16_t)(v - 8u)) << 2)), err);
+            } else {
+                uint32_t f3 = (in.op == 30u) ? 0u : (in.op == 43u) ? 1u : 2u;
+                rv_s(buf, pos, stride_bytes, f3, p, v, 0, err);
+            }
             break;
         }
-        case 14u: case 15u: case 16u: case 17u: case 18u: case 19u: {
+        case 14u: case 15u: case 16u: case 17u: case 18u: case 19u:
+        case 46u: case 47u: case 48u: case 49u: {
             uint8_t l = rread(5u, in.lhs);
-            uint8_t r = rread(6u, in.rhs);
+            uint8_t r = (use_imm && (in.op == 14u || in.op == 15u)) ? 0u : rread(6u, in.rhs);
             if (k + 1u < fn.inst_count) {
                 GpuMirInst nxt = insts[fn.inst_offset + k + 1u];
                 if (nxt.op == 22u && nxt.lhs == in.dst && in.dst < 64u && reg_uses[in.dst] == 2u) {
+                    uint32_t lbl = (uint32_t)nxt.imm;
                     uint32_t f3; uint8_t rs1, rs2;
                     if (in.op == 14u) { f3 = 1u; rs1 = l; rs2 = r; }
                     else if (in.op == 15u) { f3 = 0u; rs1 = l; rs2 = r; }
                     else if (in.op == 16u) { f3 = 5u; rs1 = l; rs2 = r; }
                     else if (in.op == 17u) { f3 = 4u; rs1 = r; rs2 = l; }
                     else if (in.op == 18u) { f3 = 5u; rs1 = r; rs2 = l; }
-                    else { f3 = 4u; rs1 = l; rs2 = r; }
-                    if (n_bf < 64u) { bf_pos[n_bf] = pos; bf_lbl[n_bf] = (uint32_t)nxt.imm; bf_f3[n_bf] = f3; bf_r1[n_bf] = rs1; bf_r2[n_bf] = rs2; n_bf++; }
+                    else if (in.op == 19u) { f3 = 4u; rs1 = l; rs2 = r; }
+                    else if (in.op == 46u) { f3 = 7u; rs1 = l; rs2 = r; }
+                    else if (in.op == 47u) { f3 = 6u; rs1 = r; rs2 = l; }
+                    else if (in.op == 48u) { f3 = 7u; rs1 = r; rs2 = l; }
+                    else { f3 = 6u; rs1 = l; rs2 = r; }
+                    if ((f3 == 0u || f3 == 1u) && rs2 == 0u && rv_is_rvc(rs1) && lbl < 64u && ((label_seen_mask >> lbl) & 1ull)) {
+                        int32_t rel = (int32_t)lpos[lbl] - (int32_t)pos;
+                        if (rel >= -256 && rel <= 254 && (rel & 1) == 0) {
+                            emit_u16_le(buf, pos, stride_bytes, rv_enc_c_b(f3 == 1u, rs1, rel), err);
+                            k += 2u;
+                            continue;
+                        }
+                    }
+                    if (n_bf < 64u) { bf_pos[n_bf] = pos; bf_lbl[n_bf] = lbl; bf_f3[n_bf] = f3; bf_r1[n_bf] = rs1; bf_r2[n_bf] = rs2; n_bf++; }
                     else err = 5u;
                     emit_u32_le(buf, pos, stride_bytes, rv_enc_b(f3, rs1, rs2, 0), err);
                     k += 2u;
@@ -4035,27 +4241,54 @@ __global__ GPURUSTC_LAUNCH_BOUNDS_64 void k_mir_to_riscv32(
                 }
             }
             uint8_t d = dreg(in.dst);
-            if (in.op == 14u) { rv_r(buf, pos, stride_bytes, 0u, r, l, 4u, d, err); rv_i(buf, pos, stride_bytes, 0x13u, 3u, d, d, 1, err); }
-            else if (in.op == 15u) { rv_r(buf, pos, stride_bytes, 0u, r, l, 4u, d, err); rv_r(buf, pos, stride_bytes, 0u, d, 0u, 3u, d, err); }
-            else if (in.op == 16u) { rv_r(buf, pos, stride_bytes, 0u, r, l, 2u, d, err); }
+            if (in.op == 14u) {
+                if (r == 0u) rv_i(buf, pos, stride_bytes, 0x13u, 3u, d, l, 1, err);
+                else { rv_r(buf, pos, stride_bytes, 0u, r, l, 4u, d, err); rv_i(buf, pos, stride_bytes, 0x13u, 3u, d, d, 1, err); }
+            } else if (in.op == 15u) {
+                if (r == 0u) rv_r(buf, pos, stride_bytes, 0u, l, 0u, 3u, d, err);
+                else { rv_r(buf, pos, stride_bytes, 0u, r, l, 4u, d, err); rv_r(buf, pos, stride_bytes, 0u, d, 0u, 3u, d, err); }
+            } else if (in.op == 16u) rv_r(buf, pos, stride_bytes, 0u, r, l, 2u, d, err);
             else if (in.op == 17u) { rv_r(buf, pos, stride_bytes, 0u, l, r, 2u, d, err); rv_i(buf, pos, stride_bytes, 0x13u, 4u, d, d, 1, err); }
-            else if (in.op == 18u) { rv_r(buf, pos, stride_bytes, 0u, l, r, 2u, d, err); }
-            else { rv_r(buf, pos, stride_bytes, 0u, r, l, 2u, d, err); rv_i(buf, pos, stride_bytes, 0x13u, 4u, d, d, 1, err); }
+            else if (in.op == 18u) rv_r(buf, pos, stride_bytes, 0u, l, r, 2u, d, err);
+            else if (in.op == 19u) { rv_r(buf, pos, stride_bytes, 0u, r, l, 2u, d, err); rv_i(buf, pos, stride_bytes, 0x13u, 4u, d, d, 1, err); }
+            else if (in.op == 46u) rv_r(buf, pos, stride_bytes, 0u, r, l, 3u, d, err);
+            else if (in.op == 47u) { rv_r(buf, pos, stride_bytes, 0u, l, r, 3u, d, err); rv_i(buf, pos, stride_bytes, 0x13u, 4u, d, d, 1, err); }
+            else if (in.op == 48u) rv_r(buf, pos, stride_bytes, 0u, l, r, 3u, d, err);
+            else { rv_r(buf, pos, stride_bytes, 0u, r, l, 3u, d, err); rv_i(buf, pos, stride_bytes, 0x13u, 4u, d, d, 1, err); }
             if (phys(in.dst) < 0) rv_sw_sp(buf, pos, stride_bytes, d, sdisp(in.dst), err);
             break;
         }
         case 20u:
-            if (in.imm >= 0 && in.imm < 64) lpos[in.imm] = pos;
+            if (in.imm >= 0 && in.imm < 64) { lpos[in.imm] = pos; label_seen_mask |= (1ull << in.imm); }
             else err = 4u;
             break;
-        case 21u:
-            if (n_jf < 64u) { jf_pos[n_jf] = pos; jf_lbl[n_jf] = (uint32_t)in.imm; n_jf++; }
+        case 21u: {
+            uint32_t lbl = (uint32_t)in.imm;
+            if (lbl < 64u && ((label_seen_mask >> lbl) & 1ull)) {
+                int32_t rel = (int32_t)lpos[lbl] - (int32_t)pos;
+                if (rel >= -2048 && rel <= 2046 && (rel & 1) == 0) {
+                    emit_u16_le(buf, pos, stride_bytes, rv_enc_c_j(rel), err);
+                    k++;
+                    continue;
+                }
+            }
+            if (n_jf < 64u) { jf_pos[n_jf] = pos; jf_lbl[n_jf] = lbl; n_jf++; }
             else err = 5u;
             emit_u32_le(buf, pos, stride_bytes, rv_enc_j(0u, 0), err);
             break;
+        }
         case 22u: {
+            uint32_t lbl = (uint32_t)in.imm;
             uint8_t l = rread(5u, in.lhs);
-            if (n_bf < 64u) { bf_pos[n_bf] = pos; bf_lbl[n_bf] = (uint32_t)in.imm; bf_f3[n_bf] = 0u; bf_r1[n_bf] = l; bf_r2[n_bf] = 0u; n_bf++; }
+            if (rv_is_rvc(l) && lbl < 64u && ((label_seen_mask >> lbl) & 1ull)) {
+                int32_t rel = (int32_t)lpos[lbl] - (int32_t)pos;
+                if (rel >= -256 && rel <= 254 && (rel & 1) == 0) {
+                    emit_u16_le(buf, pos, stride_bytes, rv_enc_c_b(false, l, rel), err);
+                    k++;
+                    continue;
+                }
+            }
+            if (n_bf < 64u) { bf_pos[n_bf] = pos; bf_lbl[n_bf] = lbl; bf_f3[n_bf] = 0u; bf_r1[n_bf] = l; bf_r2[n_bf] = 0u; n_bf++; }
             else err = 5u;
             emit_u32_le(buf, pos, stride_bytes, rv_enc_b(0u, l, 0u, 0), err);
             break;
@@ -4131,11 +4364,63 @@ static __device__ __forceinline__ void th_li32(uint8_t *b, uint32_t &p, uint32_t
     if (hi != 0u) th_movt(b, p, c, rd, hi, e);
 }
 
+static __device__ __forceinline__ void th_add_rr(uint8_t *b, uint32_t &p, uint32_t c, uint8_t rd, uint8_t rn, uint8_t rm, uint32_t &e) {
+    if (rd == rn) emit_u16_le(b, p, c, (uint16_t)(0x4400u | ((((uint16_t)rd >> 3) & 1u) << 7) | ((uint16_t)rm << 3) | ((uint16_t)rd & 7u)), e);
+    else if (rd == rm) emit_u16_le(b, p, c, (uint16_t)(0x4400u | ((((uint16_t)rd >> 3) & 1u) << 7) | ((uint16_t)rn << 3) | ((uint16_t)rd & 7u)), e);
+    else if (rd < 8u && rn < 8u && rm < 8u) emit_u16_le(b, p, c, (uint16_t)(0x1800u | ((uint16_t)rm << 6) | ((uint16_t)rn << 3) | (uint16_t)rd), e);
+    else th_t32(b, p, c, (uint16_t)(0xEB00u | rn), (uint16_t)(((uint16_t)rd << 8) | rm), e);
+}
+
+static __device__ __forceinline__ void th_sub_rr(uint8_t *b, uint32_t &p, uint32_t c, uint8_t rd, uint8_t rn, uint8_t rm, uint32_t &e) {
+    if (rd < 8u && rn < 8u && rm < 8u) emit_u16_le(b, p, c, (uint16_t)(0x1A00u | ((uint16_t)rm << 6) | ((uint16_t)rn << 3) | (uint16_t)rd), e);
+    else th_t32(b, p, c, (uint16_t)(0xEBA0u | rn), (uint16_t)(((uint16_t)rd << 8) | rm), e);
+}
+
+static __device__ __forceinline__ void th_add_ri(uint8_t *b, uint32_t &p, uint32_t c, uint8_t rd, uint8_t rn, int32_t imm, uint32_t &e) {
+    if (imm == 0) { th_mov_rr(b, p, c, rd, rn, e); return; }
+    if (rd < 8u && rn < 8u) {
+        if (rd == rn && imm >= 0 && imm <= 255) { emit_u16_le(b, p, c, (uint16_t)(0x3000u | ((uint16_t)rd << 8) | (uint16_t)imm), e); return; }
+        if (rd == rn && imm >= -255 && imm <= -1) { emit_u16_le(b, p, c, (uint16_t)(0x3800u | ((uint16_t)rd << 8) | (uint16_t)(-imm)), e); return; }
+        if (imm >= 1 && imm <= 7) { emit_u16_le(b, p, c, (uint16_t)(0x1C00u | ((uint16_t)imm << 6) | ((uint16_t)rn << 3) | (uint16_t)rd), e); return; }
+        if (imm >= -7 && imm <= -1) { emit_u16_le(b, p, c, (uint16_t)(0x1E00u | ((uint16_t)(-imm) << 6) | ((uint16_t)rn << 3) | (uint16_t)rd), e); return; }
+        if (imm >= 0 && imm <= 255) { th_mov_rr(b, p, c, rd, rn, e); emit_u16_le(b, p, c, (uint16_t)(0x3000u | ((uint16_t)rd << 8) | (uint16_t)imm), e); return; }
+        if (imm >= -255 && imm <= -1) { th_mov_rr(b, p, c, rd, rn, e); emit_u16_le(b, p, c, (uint16_t)(0x3800u | ((uint16_t)rd << 8) | (uint16_t)(-imm)), e); return; }
+    }
+    th_li32(b, p, c, 12u, (uint32_t)imm, e);
+    th_add_rr(b, p, c, rd, rn, 12u, e);
+}
+
+static __device__ __forceinline__ void th_comm_logic_t1(uint8_t *b, uint32_t &p, uint32_t c, uint16_t t1_op, uint16_t t2_hi, uint8_t rd, uint8_t rn, uint8_t rm, uint32_t &e) {
+    if (rd < 8u && rn < 8u && rm < 8u) {
+        if (rd == rn) { emit_u16_le(b, p, c, (uint16_t)(t1_op | ((uint16_t)rm << 3) | (uint16_t)rd), e); return; }
+        if (rd == rm) { emit_u16_le(b, p, c, (uint16_t)(t1_op | ((uint16_t)rn << 3) | (uint16_t)rd), e); return; }
+        th_mov_rr(b, p, c, rd, rn, e);
+        emit_u16_le(b, p, c, (uint16_t)(t1_op | ((uint16_t)rm << 3) | (uint16_t)rd), e);
+        return;
+    }
+    th_t32(b, p, c, (uint16_t)(t2_hi | rn), (uint16_t)(((uint16_t)rd << 8) | rm), e);
+}
+
+static __device__ __forceinline__ void th_mul_rr(uint8_t *b, uint32_t &p, uint32_t c, uint8_t rd, uint8_t rn, uint8_t rm, uint32_t &e) {
+    if (rd < 8u && rn < 8u && rm < 8u) {
+        if (rd == rn) { emit_u16_le(b, p, c, (uint16_t)(0x4340u | ((uint16_t)rm << 3) | (uint16_t)rd), e); return; }
+        if (rd == rm) { emit_u16_le(b, p, c, (uint16_t)(0x4340u | ((uint16_t)rn << 3) | (uint16_t)rd), e); return; }
+    }
+    th_t32(b, p, c, (uint16_t)(0xFB00u | rn), (uint16_t)(0xF000u | ((uint16_t)rd << 8) | rm), e);
+}
+
+static __device__ __forceinline__ void th_shift_imm(uint8_t *b, uint32_t &p, uint32_t c, uint16_t t1_op, uint16_t t2_hi, uint8_t rd, uint8_t rn, uint8_t imm5, uint32_t &e) {
+    uint8_t sh = imm5 & 31u;
+    if (sh == 0u) { th_mov_rr(b, p, c, rd, rn, e); return; }
+    if (rd < 8u && rn < 8u) emit_u16_le(b, p, c, (uint16_t)(t1_op | ((uint16_t)sh << 6) | ((uint16_t)rn << 3) | (uint16_t)rd), e);
+    else { th_li32(b, p, c, 12u, (uint32_t)sh, e); th_t32(b, p, c, (uint16_t)(t2_hi | rn), (uint16_t)(0xF000u | ((uint16_t)rd << 8) | 12u), e); }
+}
+
 static __device__ __forceinline__ void th_ldr_sp(uint8_t *b, uint32_t &p, uint32_t c, uint8_t rt, int32_t off, uint32_t &e) {
     if (off >= 0 && off <= 4095) th_t32(b, p, c, 0xF8DDu, (uint16_t)(((uint16_t)rt << 12) | (uint16_t)off), e);
     else {
         th_li32(b, p, c, 12u, (uint32_t)off, e);
-        th_t32(b, p, c, 0xEB0Du, 0x0C0Cu, e);
+        th_add_rr(b, p, c, 12u, 13u, 12u, e);
         th_t32(b, p, c, 0xF8DCu, (uint16_t)((uint16_t)rt << 12), e);
     }
 }
@@ -4144,7 +4429,7 @@ static __device__ __forceinline__ void th_str_sp(uint8_t *b, uint32_t &p, uint32
     if (off >= 0 && off <= 4095) th_t32(b, p, c, 0xF8CDu, (uint16_t)(((uint16_t)rt << 12) | (uint16_t)off), e);
     else {
         th_li32(b, p, c, 12u, (uint32_t)off, e);
-        th_t32(b, p, c, 0xEB0Du, 0x0C0Cu, e);
+        th_add_rr(b, p, c, 12u, 13u, 12u, e);
         th_t32(b, p, c, 0xF8CCu, (uint16_t)((uint16_t)rt << 12), e);
     }
 }
@@ -4164,6 +4449,22 @@ static __device__ __forceinline__ void th_enc_b_w_or_bl(int32_t rel, bool is_lin
     uint16_t imm10 = (uint16_t)((u >> 12) & 0x3FFu), imm11 = (uint16_t)((u >> 1) & 0x7FFu);
     hw1 = (uint16_t)(0xF000u | (s << 10) | imm10);
     hw2 = (uint16_t)((is_link ? 0xD000u : 0x9000u) | (j1 << 13) | (j2 << 11) | imm11);
+}
+
+static __device__ __forceinline__ bool th_foldable_const(const GpuMirInst *insts, uint32_t off, uint32_t cnt, uint32_t k, const uint16_t *uses) {
+    if (k + 1u >= cnt) return false;
+    GpuMirInst cur = insts[off + k];
+    if (cur.op != 1u || cur.dst >= 64u || uses[cur.dst] != 2u) return false;
+    GpuMirInst nxt = insts[off + k + 1u];
+    if (nxt.rhs != cur.dst || nxt.lhs == cur.dst) return false;
+    switch (nxt.op) {
+    case 3u: case 4u: return cur.imm >= -255LL && cur.imm <= 255LL;
+    case 8u: case 9u: case 10u: return cur.imm >= 0LL && cur.imm <= 255LL;
+    case 11u: case 12u: case 40u: return cur.imm >= 0LL && cur.imm <= 31LL;
+    case 14u: case 15u: case 16u: case 17u: case 18u: case 19u:
+    case 46u: case 47u: case 48u: case 49u: return cur.imm >= 0LL && cur.imm <= 255LL;
+    default: return false;
+    }
 }
 
 __global__ GPURUSTC_LAUNCH_BOUNDS_64 void k_mir_to_thumbv7m(
@@ -4220,12 +4521,13 @@ __global__ GPURUSTC_LAUNCH_BOUNDS_64 void k_mir_to_thumbv7m(
         GpuMirInst in = insts[fn.inst_offset + k];
         auto bump = [&](uint16_t r) { if (r < 64u) { reg_uses[r]++; reg_score[r] += w; } };
         switch (in.op) {
-        case 0u: case 20u: case 21u: break;
+        case 0u: case 20u: case 21u: case 50u: break;
         case 1u: bump(in.dst); break;
         case 2u: case 13u: case 29u: case 31u: case 41u: case 42u: bump(in.dst); bump(in.lhs); break;
         case 30u: case 32u: case 43u: bump(in.lhs); bump(in.rhs); break;
         case 3u: case 4u: case 5u: case 6u: case 7u: case 8u: case 9u: case 10u: case 11u: case 12u:
         case 14u: case 15u: case 16u: case 17u: case 18u: case 19u: case 40u:
+        case 44u: case 45u: case 46u: case 47u: case 48u: case 49u:
             bump(in.dst); bump(in.lhs); bump(in.rhs); break;
         case 22u: case 23u: bump(in.lhs); break;
         case 24u: bump(in.dst); break;
@@ -4235,26 +4537,71 @@ __global__ GPURUSTC_LAUNCH_BOUNDS_64 void k_mir_to_thumbv7m(
         }
     }
 
+    uint64_t skip_mask = 0ull;
+    for (uint32_t k = 0u; k < fn.inst_count; ++k) {
+        if (th_foldable_const(insts, fn.inst_offset, fn.inst_count, k, reg_uses)) {
+            skip_mask |= (1ull << insts[fn.inst_offset + k].dst);
+        }
+    }
+    uint32_t used_vregs = 0u;
+    for (int r = 0; r < 64; ++r) {
+        if (reg_uses[r] > 0u && (((skip_mask >> r) & 1ull) == 0ull)) used_vregs++;
+    }
+
+    bool leaf_low_mode = !has_call && used_vregs <= 8u && fn.reg_count <= 64u;
+    uint16_t phys_taken_mask = 0u;
     uint16_t saved_mask = has_call ? (uint16_t)(1u << 14) : 0u;
     uint32_t n_saved = has_call ? 1u : 0u;
-    for (uint8_t ph = 4u; ph <= 11u; ++ph) {
-        int best_r = 64;
-        uint32_t best_s = 0u;
-        for (int r = 0; r < 64; ++r) {
-            if (vreg_phys[r] == -1 && reg_score[r] > best_s) { best_s = reg_score[r]; best_r = r; }
+
+    if (leaf_low_mode) {
+        for (uint32_t k = 0u; k < fn.inst_count; ++k) {
+            GpuMirInst in = insts[fn.inst_offset + k];
+            if (in.op == 20u || in.op == 21u || in.op == 22u || in.op == 26u) break;
+            if (in.op == 24u && in.imm >= 0 && in.imm <= 3) {
+                uint16_t d = in.dst;
+                uint32_t p = (uint32_t)in.imm;
+                if (d < 64u && vreg_phys[d] == -1 && (((phys_taken_mask >> p) & 1u) == 0u)) {
+                    vreg_phys[d] = (int8_t)p;
+                    phys_taken_mask |= (uint16_t)(1u << p);
+                }
+            }
         }
-        if (best_r == 64) break;
-        vreg_phys[best_r] = (int8_t)ph;
-        saved_mask |= (uint16_t)(1u << ph);
-        n_saved++;
+        for (uint8_t ph = 0u; ph <= 7u; ++ph) {
+            if ((phys_taken_mask >> ph) & 1u) continue;
+            int best_r = 64;
+            uint32_t best_s = 0u;
+            for (int r = 0; r < 64; ++r) {
+                if (vreg_phys[r] == -1 && (((skip_mask >> r) & 1ull) == 0ull) && reg_score[r] > best_s) {
+                    best_s = reg_score[r]; best_r = r;
+                }
+            }
+            if (best_r == 64) break;
+            vreg_phys[best_r] = (int8_t)ph;
+            phys_taken_mask |= (uint16_t)(1u << ph);
+            if (ph >= 4u) { saved_mask |= (uint16_t)(1u << ph); n_saved++; }
+        }
+    } else {
+        for (uint8_t ph = 4u; ph <= 11u; ++ph) {
+            int best_r = 64;
+            uint32_t best_s = 0u;
+            for (int r = 0; r < 64; ++r) {
+                if (vreg_phys[r] == -1 && (((skip_mask >> r) & 1ull) == 0ull) && reg_score[r] > best_s) {
+                    best_s = reg_score[r]; best_r = r;
+                }
+            }
+            if (best_r == 64) break;
+            vreg_phys[best_r] = (int8_t)ph;
+            saved_mask |= (uint16_t)(1u << ph);
+            n_saved++;
+        }
     }
     int32_t n_spills = 0;
     for (int r = 0; r < 64; ++r) {
-        if (vreg_phys[r] == -1 && reg_uses[r] > 0u) vreg_spill[r] = (int16_t)(n_spills++);
+        if (vreg_phys[r] == -1 && reg_uses[r] > 0u && (((skip_mask >> r) & 1ull) == 0ull)) {
+            vreg_spill[r] = (int16_t)(n_spills++);
+        }
     }
-    int32_t total = ((int32_t)n_saved + n_spills) * 4;
-    int32_t aligned = (total + 7) & ~7;
-    int32_t spill_b = aligned - (int32_t)n_saved * 4;
+    int32_t spill_b = (!has_call && n_spills == 0) ? 0 : ((((int32_t)n_saved + n_spills) * 4 + 7) & ~7) - (int32_t)n_saved * 4;
 
     auto phys = [&](uint16_t r) -> int8_t { return (r < 64u) ? vreg_phys[r] : (int8_t)-1; };
     auto sdisp = [&](uint16_t r) -> int32_t { return ((r < 64u) ? (int32_t)vreg_spill[r] : (n_spills + ((int32_t)r - 64))) * 4; };
@@ -4286,20 +4633,47 @@ __global__ GPURUSTC_LAUNCH_BOUNDS_64 void k_mir_to_thumbv7m(
     }
     if (spill_b > 0) {
         if (spill_b <= 508 && (spill_b & 3) == 0) emit_u16_le(buf, pos, stride_bytes, (uint16_t)(0xB080u | (uint16_t)(spill_b >> 2)), err);
-        else { th_li32(buf, pos, stride_bytes, 12u, (uint32_t)spill_b, err); th_t32(buf, pos, stride_bytes, 0xEBADu, 0x0D0Cu, err); }
+        else { th_li32(buf, pos, stride_bytes, 12u, (uint32_t)spill_b, err); th_sub_rr(buf, pos, stride_bytes, 13u, 13u, 12u, err); }
+    }
+
+    // Hoist entry-block AAPCS32 Param (r0..r3) captures into prologue (0 B when kept in place!)
+    for (uint32_t pk = 0u; pk < fn.inst_count && !err; ++pk) {
+        GpuMirInst in = insts[fn.inst_offset + pk];
+        if (in.op == 20u || in.op == 21u || in.op == 22u || in.op == 26u) break;
+        if (in.op == 24u) {
+            if (in.imm < 0 || in.imm > 3) { err = 3u; break; }
+            if (!leaf_low_mode || phys(in.dst) != (int8_t)in.imm) {
+                store_from(in.dst, (uint8_t)in.imm);
+            }
+        }
     }
 
     uint32_t lpos[64];
     for (int l = 0; l < 64; ++l) lpos[l] = 0u;
+    uint64_t label_seen_mask = 0ull;
     uint32_t cf_pos[64], cf_lbl[64]; uint8_t cf_cc[64]; uint32_t n_cf = 0u;
     uint32_t bf_pos[64], bf_lbl[64]; uint32_t n_bf = 0u;
+    bool has_fimm = false;
+    int64_t fimm = 0LL;
+    bool seen_non_entry = false;
 
     uint32_t k = 0u;
     while (k < fn.inst_count && !err) {
         GpuMirInst in = insts[fn.inst_offset + k];
+        if (!has_fimm && th_foldable_const(insts, fn.inst_offset, fn.inst_count, k, reg_uses)) {
+            has_fimm = true; fimm = in.imm; k++; continue;
+        }
+        bool use_imm = has_fimm;
+        int64_t imm_val = fimm;
+        has_fimm = false;
+
+        if (in.op == 20u || in.op == 21u || in.op == 22u || in.op == 26u) seen_non_entry = true;
+
         switch (in.op) {
         case 0u: break;
+        case 50u: th_t32(buf, pos, stride_bytes, 0xF3BFu, 0x8F5Fu, err); break;
         case 24u:
+            if (!seen_non_entry) break;
             if (in.imm < 0 || in.imm > 3) { err = 3u; break; }
             store_from(in.dst, (uint8_t)in.imm);
             break;
@@ -4328,22 +4702,48 @@ __global__ GPURUSTC_LAUNCH_BOUNDS_64 void k_mir_to_thumbv7m(
                 else { uint8_t s = rread(0u, in.lhs); th_str_sp(buf, pos, stride_bytes, s, sdisp(in.dst), err); }
             }
             break;
-        case 3u: case 4u: case 5u: case 6u: case 7u: case 8u: case 9u: case 10u: case 11u: case 12u: case 40u: {
-            uint8_t d = dreg(in.dst), l = rread(0u, in.lhs), r = rread(1u, in.rhs);
-            if (in.op == 3u) th_t32(buf, pos, stride_bytes, (uint16_t)(0xEB00u | l), (uint16_t)(((uint16_t)d << 8) | r), err);
-            else if (in.op == 4u) th_t32(buf, pos, stride_bytes, (uint16_t)(0xEBA0u | l), (uint16_t)(((uint16_t)d << 8) | r), err);
-            else if (in.op == 5u) th_t32(buf, pos, stride_bytes, (uint16_t)(0xFB00u | l), (uint16_t)(0xF000u | ((uint16_t)d << 8) | r), err);
-            else if (in.op == 6u) th_t32(buf, pos, stride_bytes, (uint16_t)(0xFB90u | l), (uint16_t)(0xF0F0u | ((uint16_t)d << 8) | r), err);
-            else if (in.op == 7u) {
-                th_t32(buf, pos, stride_bytes, (uint16_t)(0xFB90u | l), (uint16_t)(0xFCF0u | r), err);
-                th_t32(buf, pos, stride_bytes, 0xFB0Cu, (uint16_t)(((uint16_t)l << 12) | ((uint16_t)d << 8) | 0x0010u | r), err);
+        case 3u: case 4u: {
+            uint8_t d = dreg(in.dst), l = rread(0u, in.lhs);
+            if (use_imm) {
+                int32_t iv = (in.op == 3u) ? (int32_t)imm_val : -(int32_t)imm_val;
+                th_add_ri(buf, pos, stride_bytes, d, l, iv, err);
+            } else {
+                uint8_t r = rread(1u, in.rhs);
+                if (in.op == 3u) th_add_rr(buf, pos, stride_bytes, d, l, r, err);
+                else th_sub_rr(buf, pos, stride_bytes, d, l, r, err);
             }
-            else if (in.op == 8u) th_t32(buf, pos, stride_bytes, (uint16_t)(0xEA00u | l), (uint16_t)(((uint16_t)d << 8) | r), err);
-            else if (in.op == 9u) th_t32(buf, pos, stride_bytes, (uint16_t)(0xEA40u | l), (uint16_t)(((uint16_t)d << 8) | r), err);
-            else if (in.op == 10u) th_t32(buf, pos, stride_bytes, (uint16_t)(0xEA80u | l), (uint16_t)(((uint16_t)d << 8) | r), err);
-            else if (in.op == 11u) th_t32(buf, pos, stride_bytes, (uint16_t)(0xFA00u | l), (uint16_t)(0xF000u | ((uint16_t)d << 8) | r), err);
-            else if (in.op == 40u) th_t32(buf, pos, stride_bytes, (uint16_t)(0xFA20u | l), (uint16_t)(0xF000u | ((uint16_t)d << 8) | r), err);
-            else th_t32(buf, pos, stride_bytes, (uint16_t)(0xFA40u | l), (uint16_t)(0xF000u | ((uint16_t)d << 8) | r), err);
+            if (phys(in.dst) < 0) th_str_sp(buf, pos, stride_bytes, d, sdisp(in.dst), err);
+            break;
+        }
+        case 11u: case 12u: case 40u: {
+            uint8_t d = dreg(in.dst), l = rread(0u, in.lhs);
+            uint16_t t1_op = (in.op == 11u) ? 0x0000u : (in.op == 40u) ? 0x0800u : 0x1000u;
+            uint16_t t2_hi = (in.op == 11u) ? 0xFA00u : (in.op == 40u) ? 0xFA20u : 0xFA40u;
+            if (use_imm) th_shift_imm(buf, pos, stride_bytes, t1_op, t2_hi, d, l, (uint8_t)imm_val & 31u, err);
+            else { uint8_t r = rread(1u, in.rhs); th_t32(buf, pos, stride_bytes, (uint16_t)(t2_hi | l), (uint16_t)(0xF000u | ((uint16_t)d << 8) | r), err); }
+            if (phys(in.dst) < 0) th_str_sp(buf, pos, stride_bytes, d, sdisp(in.dst), err);
+            break;
+        }
+        case 5u: case 6u: case 7u: case 44u: case 45u: case 8u: case 9u: case 10u: {
+            uint8_t d = dreg(in.dst), l = rread(0u, in.lhs);
+            if (use_imm && (in.op == 8u || in.op == 9u || in.op == 10u)) {
+                uint16_t hi = (in.op == 8u) ? 0xF000u : (in.op == 9u) ? 0xF040u : 0xF080u;
+                th_t32(buf, pos, stride_bytes, (uint16_t)(hi | l), (uint16_t)(((uint16_t)d << 8) | ((uint16_t)imm_val & 0xFFu)), err);
+            } else {
+                uint8_t r = rread(1u, in.rhs);
+                if (in.op == 5u) th_mul_rr(buf, pos, stride_bytes, d, l, r, err);
+                else if (in.op == 6u) th_t32(buf, pos, stride_bytes, (uint16_t)(0xFB90u | l), (uint16_t)(0xF0F0u | ((uint16_t)d << 8) | r), err);
+                else if (in.op == 44u) th_t32(buf, pos, stride_bytes, (uint16_t)(0xFBB0u | l), (uint16_t)(0xF0F0u | ((uint16_t)d << 8) | r), err);
+                else if (in.op == 7u) {
+                    th_t32(buf, pos, stride_bytes, (uint16_t)(0xFB90u | l), (uint16_t)(0xFCF0u | r), err);
+                    th_t32(buf, pos, stride_bytes, 0xFB0Cu, (uint16_t)(((uint16_t)l << 12) | ((uint16_t)d << 8) | 0x0010u | r), err);
+                } else if (in.op == 45u) {
+                    th_t32(buf, pos, stride_bytes, (uint16_t)(0xFBB0u | l), (uint16_t)(0xFCF0u | r), err);
+                    th_t32(buf, pos, stride_bytes, 0xFB0Cu, (uint16_t)(((uint16_t)l << 12) | ((uint16_t)d << 8) | 0x0010u | r), err);
+                } else if (in.op == 8u) th_comm_logic_t1(buf, pos, stride_bytes, 0x4000u, 0xEA00u, d, l, r, err);
+                else if (in.op == 9u) th_comm_logic_t1(buf, pos, stride_bytes, 0x4300u, 0xEA40u, d, l, r, err);
+                else th_comm_logic_t1(buf, pos, stride_bytes, 0x4040u, 0xEA80u, d, l, r, err);
+            }
             if (phys(in.dst) < 0) th_str_sp(buf, pos, stride_bytes, d, sdisp(in.dst), err);
             break;
         }
@@ -4360,32 +4760,62 @@ __global__ GPURUSTC_LAUNCH_BOUNDS_64 void k_mir_to_thumbv7m(
         }
         case 13u: {
             uint8_t d = dreg(in.dst), l = rread(0u, in.lhs);
-            th_t32(buf, pos, stride_bytes, (uint16_t)(0xF1C0u | l), (uint16_t)((uint16_t)d << 8), err);
+            if (d < 8u && l < 8u) emit_u16_le(buf, pos, stride_bytes, (uint16_t)(0x4240u | ((uint16_t)l << 3) | (uint16_t)d), err);
+            else th_t32(buf, pos, stride_bytes, (uint16_t)(0xF1C0u | l), (uint16_t)((uint16_t)d << 8), err);
             if (phys(in.dst) < 0) th_str_sp(buf, pos, stride_bytes, d, sdisp(in.dst), err);
             break;
         }
         case 29u: case 42u: case 31u: {
-            uint16_t hi = (in.op == 29u) ? 0xF890u : (in.op == 42u) ? 0xF8B0u : 0xF8D0u;
             uint8_t d = dreg(in.dst), p = rread(0u, in.lhs);
-            th_t32(buf, pos, stride_bytes, (uint16_t)(hi | p), (uint16_t)((uint16_t)d << 12), err);
+            if (d < 8u && p < 8u) {
+                uint16_t base = (in.op == 29u) ? 0x7800u : (in.op == 42u) ? 0x8800u : 0x6800u;
+                emit_u16_le(buf, pos, stride_bytes, (uint16_t)(base | ((uint16_t)p << 3) | (uint16_t)d), err);
+            } else {
+                uint16_t hi = (in.op == 29u) ? 0xF890u : (in.op == 42u) ? 0xF8B0u : 0xF8D0u;
+                th_t32(buf, pos, stride_bytes, (uint16_t)(hi | p), (uint16_t)((uint16_t)d << 12), err);
+            }
             if (phys(in.dst) < 0) th_str_sp(buf, pos, stride_bytes, d, sdisp(in.dst), err);
             break;
         }
         case 30u: case 43u: case 32u: {
-            uint16_t hi = (in.op == 30u) ? 0xF880u : (in.op == 43u) ? 0xF8A0u : 0xF8C0u;
             uint8_t p = rread(0u, in.lhs), v = rread(1u, in.rhs);
-            th_t32(buf, pos, stride_bytes, (uint16_t)(hi | p), (uint16_t)((uint16_t)v << 12), err);
+            if (p < 8u && v < 8u) {
+                uint16_t base = (in.op == 30u) ? 0x7000u : (in.op == 43u) ? 0x8000u : 0x6000u;
+                emit_u16_le(buf, pos, stride_bytes, (uint16_t)(base | ((uint16_t)p << 3) | (uint16_t)v), err);
+            } else {
+                uint16_t hi = (in.op == 30u) ? 0xF880u : (in.op == 43u) ? 0xF8A0u : 0xF8C0u;
+                th_t32(buf, pos, stride_bytes, (uint16_t)(hi | p), (uint16_t)((uint16_t)v << 12), err);
+            }
             break;
         }
-        case 14u: case 15u: case 16u: case 17u: case 18u: case 19u: {
-            uint8_t l = rread(0u, in.lhs), r = rread(1u, in.rhs);
-            emit_u16_le(buf, pos, stride_bytes, (uint16_t)(0x4500u | ((((uint16_t)l >> 3) & 1u) << 7) | ((uint16_t)r << 3) | ((uint16_t)l & 7u)), err);
-            uint8_t cc = (in.op == 14u) ? 0x0u : (in.op == 15u) ? 0x1u : (in.op == 16u) ? 0xBu : (in.op == 17u) ? 0xDu : (in.op == 18u) ? 0xCu : 0xAu;
+        case 14u: case 15u: case 16u: case 17u: case 18u: case 19u:
+        case 46u: case 47u: case 48u: case 49u: {
+            uint8_t l = rread(0u, in.lhs);
+            if (use_imm) {
+                if (l < 8u) emit_u16_le(buf, pos, stride_bytes, (uint16_t)(0x2800u | ((uint16_t)l << 8) | ((uint16_t)imm_val & 0xFFu)), err);
+                else th_t32(buf, pos, stride_bytes, (uint16_t)(0xF1B0u | l), (uint16_t)(0x0F00u | ((uint16_t)imm_val & 0xFFu)), err);
+            } else {
+                uint8_t r = rread(1u, in.rhs);
+                if (l < 8u && r < 8u) emit_u16_le(buf, pos, stride_bytes, (uint16_t)(0x4280u | ((uint16_t)r << 3) | (uint16_t)l), err);
+                else emit_u16_le(buf, pos, stride_bytes, (uint16_t)(0x4500u | ((((uint16_t)l >> 3) & 1u) << 7) | ((uint16_t)r << 3) | ((uint16_t)l & 7u)), err);
+            }
+            uint8_t cc = (in.op == 14u) ? 0x0u : (in.op == 15u) ? 0x1u : (in.op == 16u) ? 0xBu :
+                         (in.op == 17u) ? 0xDu : (in.op == 18u) ? 0xCu : (in.op == 19u) ? 0xAu :
+                         (in.op == 46u) ? 0x3u : (in.op == 47u) ? 0x9u : (in.op == 48u) ? 0x8u : 0x2u;
             if (k + 1u < fn.inst_count) {
                 GpuMirInst nxt = insts[fn.inst_offset + k + 1u];
                 if (nxt.op == 22u && nxt.lhs == in.dst && in.dst < 64u && reg_uses[in.dst] == 2u) {
                     uint8_t inv = cc ^ 1u;
-                    if (n_cf < 64u) { cf_pos[n_cf] = pos; cf_lbl[n_cf] = (uint32_t)nxt.imm; cf_cc[n_cf] = inv; n_cf++; }
+                    uint32_t lbl = (uint32_t)nxt.imm;
+                    if (lbl < 64u && ((label_seen_mask >> lbl) & 1ull)) {
+                        int32_t rel = (int32_t)lpos[lbl] - (int32_t)(pos + 4u);
+                        if (rel >= -256 && rel <= 254 && (rel & 1) == 0) {
+                            emit_u16_le(buf, pos, stride_bytes, (uint16_t)(0xD000u | ((uint16_t)inv << 8) | (((uint16_t)(rel >> 1)) & 0xFFu)), err);
+                            k += 2u;
+                            continue;
+                        }
+                    }
+                    if (n_cf < 64u) { cf_pos[n_cf] = pos; cf_lbl[n_cf] = lbl; cf_cc[n_cf] = inv; n_cf++; }
                     else err = 5u;
                     uint16_t hw1, hw2; th_enc_b_cond_w(inv, 0, hw1, hw2);
                     th_t32(buf, pos, stride_bytes, hw1, hw2, err);
@@ -4393,29 +4823,49 @@ __global__ GPURUSTC_LAUNCH_BOUNDS_64 void k_mir_to_thumbv7m(
                     continue;
                 }
             }
+            int8_t pd = phys(in.dst);
+            uint8_t td = (pd >= 0 && pd < 8) ? (uint8_t)pd : 0u;
             uint16_t mask = (uint16_t)(((((uint16_t)(cc ^ 1u)) & 1u) << 3) | 4u);
             emit_u16_le(buf, pos, stride_bytes, (uint16_t)(0xBF00u | ((uint16_t)cc << 4) | mask), err);
-            emit_u16_le(buf, pos, stride_bytes, 0x2001u, err);
-            emit_u16_le(buf, pos, stride_bytes, 0x2000u, err);
-            store_from(in.dst, 0u);
+            emit_u16_le(buf, pos, stride_bytes, (uint16_t)(0x2001u | ((uint16_t)td << 8)), err);
+            emit_u16_le(buf, pos, stride_bytes, (uint16_t)(0x2000u | ((uint16_t)td << 8)), err);
+            if (pd < 0 || pd >= 8) store_from(in.dst, td);
             break;
         }
         case 20u:
-            if (in.imm >= 0 && in.imm < 64) lpos[in.imm] = pos;
+            if (in.imm >= 0 && in.imm < 64) { lpos[in.imm] = pos; label_seen_mask |= (1ull << in.imm); }
             else err = 4u;
             break;
         case 21u: {
-            if (n_bf < 64u) { bf_pos[n_bf] = pos; bf_lbl[n_bf] = (uint32_t)in.imm; n_bf++; }
+            uint32_t lbl = (uint32_t)in.imm;
+            if (lbl < 64u && ((label_seen_mask >> lbl) & 1ull)) {
+                int32_t rel = (int32_t)lpos[lbl] - (int32_t)(pos + 4u);
+                if (rel >= -2048 && rel <= 2046 && (rel & 1) == 0) {
+                    emit_u16_le(buf, pos, stride_bytes, (uint16_t)(0xE000u | (((uint16_t)(rel >> 1)) & 0x7FFu)), err);
+                    k++;
+                    continue;
+                }
+            }
+            if (n_bf < 64u) { bf_pos[n_bf] = pos; bf_lbl[n_bf] = lbl; n_bf++; }
             else err = 5u;
             uint16_t hw1, hw2; th_enc_b_w_or_bl(0, false, hw1, hw2);
             th_t32(buf, pos, stride_bytes, hw1, hw2, err);
             break;
         }
         case 22u: {
+            uint32_t lbl = (uint32_t)in.imm;
             uint8_t l = rread(0u, in.lhs);
             if (l < 8u) emit_u16_le(buf, pos, stride_bytes, (uint16_t)(0x2800u | ((uint16_t)l << 8)), err);
             else th_t32(buf, pos, stride_bytes, (uint16_t)(0xF1B0u | l), 0x0F00u, err);
-            if (n_cf < 64u) { cf_pos[n_cf] = pos; cf_lbl[n_cf] = (uint32_t)in.imm; cf_cc[n_cf] = 0x0u; n_cf++; }
+            if (lbl < 64u && ((label_seen_mask >> lbl) & 1ull)) {
+                int32_t rel = (int32_t)lpos[lbl] - (int32_t)(pos + 4u);
+                if (rel >= -256 && rel <= 254 && (rel & 1) == 0) {
+                    emit_u16_le(buf, pos, stride_bytes, (uint16_t)(0xD000u | (((uint16_t)(rel >> 1)) & 0xFFu)), err);
+                    k++;
+                    continue;
+                }
+            }
+            if (n_cf < 64u) { cf_pos[n_cf] = pos; cf_lbl[n_cf] = lbl; cf_cc[n_cf] = 0x0u; n_cf++; }
             else err = 5u;
             uint16_t hw1, hw2; th_enc_b_cond_w(0x0u, 0, hw1, hw2);
             th_t32(buf, pos, stride_bytes, hw1, hw2, err);
@@ -4425,7 +4875,7 @@ __global__ GPURUSTC_LAUNCH_BOUNDS_64 void k_mir_to_thumbv7m(
             load_into(0u, in.lhs);
             if (spill_b > 0) {
                 if (spill_b <= 508 && (spill_b & 3) == 0) emit_u16_le(buf, pos, stride_bytes, (uint16_t)(0xB000u | (uint16_t)(spill_b >> 2)), err);
-                else { th_li32(buf, pos, stride_bytes, 12u, (uint32_t)spill_b, err); th_t32(buf, pos, stride_bytes, 0xEB0Du, 0x0D0Cu, err); }
+                else { th_li32(buf, pos, stride_bytes, 12u, (uint32_t)spill_b, err); th_add_rr(buf, pos, stride_bytes, 13u, 13u, 12u, err); }
             }
             if (n_saved == 0u) emit_u16_le(buf, pos, stride_bytes, 0x4770u, err);
             else if (n_saved == 1u) {
