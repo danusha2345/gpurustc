@@ -11209,4 +11209,151 @@ pub fn crc8(poly: u8, reflect: bool, mut value: u8) -> u8 {
             }
         }
     }
+
+    #[test]
+    fn wave18_branchless_abs_and_compact_x86_64() {
+        let abi = if cfg!(target_os = "windows") {
+            TargetAbi::Win64
+        } else {
+            TargetAbi::SysV
+        };
+        let root = repo_root();
+        let src = std::fs::read_to_string(root.join("benchmarks").join("sha256_mix.rs"))
+            .expect("read benchmarks/sha256_mix.rs");
+        let states = gpurustc_lexer::dfa_monoid_scan_states(src.as_bytes());
+        let toks = gpurustc_lexer::tokens_from_states(src.as_bytes(), &states);
+        let mut m = gpurustc_frontend::Parser::new(src.as_bytes(), &toks)
+            .parse_module()
+            .expect("parse sha256_mix");
+        gpurustc_codegen::optimize_mir_module_for_abi(&mut m, gpurustc_ir::OptLevel::O2, abi);
+        let res = gpurustc_codegen::codegen_module_cpu(&m, abi).expect("codegen sha256_mix");
+        assert!(
+            res.code.len() <= 1301,
+            "wave18 sha256_mix .text should be <= 1301 B (got {} B)",
+            res.code.len()
+        );
+        assert_eq!(
+            gpurustc_codegen::jit_exec_i64(&res, "sha256_compress_block", &[1, 2, 3, 4]).unwrap(),
+            -8512015362002230641
+        );
+        assert_eq!(
+            gpurustc_codegen::jit_exec_i64(&res, "bench_hash", &[16, 12345]).unwrap(),
+            -8230444863341631679
+        );
+
+        let dct_src = std::fs::read_to_string(root.join("benchmarks").join("dct_sad_4x4.rs"))
+            .expect("read benchmarks/dct_sad_4x4.rs");
+        let states2 = gpurustc_lexer::dfa_monoid_scan_states(dct_src.as_bytes());
+        let toks2 = gpurustc_lexer::tokens_from_states(dct_src.as_bytes(), &states2);
+        let mut m2 = gpurustc_frontend::Parser::new(dct_src.as_bytes(), &toks2)
+            .parse_module()
+            .expect("parse dct_sad_4x4");
+        gpurustc_codegen::optimize_mir_module_for_abi(&mut m2, gpurustc_ir::OptLevel::O2, abi);
+        let res2 = gpurustc_codegen::codegen_module_cpu(&m2, abi).expect("codegen dct_sad_4x4");
+        assert!(
+            res2.code.len() <= 2061,
+            "wave18 dct_sad_4x4 .text should be <= 2061 B (got {} B)",
+            res2.code.len()
+        );
+        assert_eq!(
+            gpurustc_codegen::jit_exec_i64(&res2, "sad_4x4", &[10, 3, 5, 7]).unwrap(),
+            1480
+        );
+        assert_eq!(
+            gpurustc_codegen::jit_exec_i64(&res2, "dct_energy_4x4", &[10, 3, 5, 7]).unwrap(),
+            277
+        );
+    }
+
+    #[test]
+    fn wave18_mcu_inplace_coalesce_crc64_thumb1() {
+        let src = r#"#![no_std]
+pub fn crc64(poly: u64, reflect: bool, mut value: u64) -> u64 {
+    if reflect {
+        let mut i = 0;
+        while i < 8 {
+            value = (value >> 1) ^ ((value & 1) * poly);
+            i += 1;
+        }
+    } else {
+        value <<= 56;
+        let mut i = 0;
+        while i < 8 {
+            value = (value << 1) ^ (((value >> 63) & 1) * poly);
+            i += 1;
+        }
+    }
+    value
+}
+"#;
+        let tmp = std::env::temp_dir().join(format!("gpurustc_w18_crc64_{}", std::process::id()));
+        let src_path = tmp.with_extension("rs");
+        let mir_path = tmp.with_extension("mir");
+        std::fs::write(&src_path, src).expect("write crc64 src");
+        let status = std::process::Command::new("rustc")
+            .args([
+                "--edition",
+                "2024",
+                "--crate-type",
+                "lib",
+                "--target",
+                "thumbv6m-none-eabi",
+                "--emit=mir",
+                "-C",
+                "opt-level=0",
+                "-o",
+            ])
+            .arg(&mir_path)
+            .arg(&src_path)
+            .status()
+            .expect("invoke rustc on crc64");
+        let _ = std::fs::remove_file(&src_path);
+        assert!(status.success(), "rustc failed on crc64");
+        let mir_text = std::fs::read_to_string(&mir_path).expect("read crc64 mir");
+        let _ = std::fs::remove_file(&mir_path);
+
+        let ref_crc64 = |poly: u64, reflect: bool, mut v: u64| -> u64 {
+            if reflect {
+                for _ in 0..8 {
+                    v = (v >> 1) ^ ((v & 1).wrapping_mul(poly));
+                }
+            } else {
+                v <<= 56;
+                for _ in 0..8 {
+                    v = (v << 1) ^ (((v >> 63) & 1).wrapping_mul(poly));
+                }
+            }
+            v
+        };
+
+        let (mut m, _) =
+            parse_rustc_mir_for_target(&mir_text, TargetAbi::Thumbv6m).expect("parse crc64");
+        gpurustc_codegen::optimize_mir_module_for_abi(
+            &mut m,
+            gpurustc_ir::OptLevel::Os,
+            TargetAbi::Thumbv6m,
+        );
+        let res = codegen_module_cpu(&m, TargetAbi::Thumbv6m).expect("codegen crc64 thumbv6m");
+        let len = res.metas[0].code_len;
+        assert!(
+            len <= 96,
+            "Thumb-1 crc64 should shrink to <= 96 B with zero spills (got {len} B)"
+        );
+        let mut mmio = gpurustc_codegen::emu_mcu::MmioBank::default();
+        for &reflect in &[false, true] {
+            for &(poly, val) in &[
+                (0x42F0_E1EB_A9EA_3693u64, 0x3132_3334_3536_3738u64),
+                (0xC96C_5795_D787_0F42u64, 0x0123_4567_89AB_CDEFu64),
+            ] {
+                let got = gpurustc_codegen::emu_mcu::emu_exec_u64_slots(
+                    &res,
+                    "crc64",
+                    &[poly as u32, (poly >> 32) as u32, reflect as u32, 0, val as u32, (val >> 32) as u32],
+                    &mut mmio,
+                )
+                .unwrap();
+                assert_eq!(got, ref_crc64(poly, reflect, val), "thumbv6m crc64 reflect={reflect}");
+            }
+        }
+    }
 }

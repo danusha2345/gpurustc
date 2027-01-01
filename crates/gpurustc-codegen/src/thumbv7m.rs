@@ -35,6 +35,59 @@ const CC_GT: u8 = 0xC;
 const CC_LE: u8 = 0xD;
 
 #[inline]
+fn can_short_fwd_thumb_bcn(
+    insts: &[MirInst],
+    k: usize,
+    target_k: usize,
+    spill_bytes: i32,
+    is_v6m: bool,
+) -> bool {
+    if target_k <= k || target_k - k > 32 || spill_bytes > 508 {
+        return false;
+    }
+    let mut est: u32 = 0;
+    for ii in &insts[(k + 1)..target_k] {
+        est += match ii.op {
+            x if x == MirOp::Nop as u16
+                || x == MirOp::Label as u16
+                || x == MirOp::Param as u16
+                || x == MirOp::FParam32 as u16 =>
+            {
+                0
+            }
+            x if x == MirOp::ConstI64 as u16 => {
+                if (0..=255).contains(&ii.imm) {
+                    if spill_bytes == 0 { 4 } else { 8 }
+                } else if is_v6m {
+                    16
+                } else {
+                    10
+                }
+            }
+            x if x == MirOp::MulHiU as u16 => {
+                if is_v6m { 64 } else { 10 }
+            }
+            x if x == MirOp::Call as u16
+                || x == MirOp::Div as u16
+                || x == MirOp::Rem as u16
+                || x == MirOp::DivU as u16
+                || x == MirOp::RemU as u16 =>
+            {
+                32
+            }
+            x if x == MirOp::Jmp as u16 || x == MirOp::BrIfZero as u16 => 8,
+            _ => {
+                if spill_bytes == 0 { 8 } else { 14 }
+            }
+        };
+        if est > 240 {
+            return false;
+        }
+    }
+    est <= 240
+}
+
+#[inline]
 fn emit_u16(buf: &mut Vec<u8>, hw: u16) {
     buf.extend_from_slice(&hw.to_le_bytes());
 }
@@ -1436,9 +1489,13 @@ pub fn emit_function_thumb_with_relocs(
                                 continue;
                             }
                         } else if label_inst[lbl] != u32::MAX
-                            && ra.spill_bytes <= 508
-                            && (label_inst[lbl] as usize) > k
-                            && (label_inst[lbl] as usize) - k <= 18
+                            && can_short_fwd_thumb_bcn(
+                                insts,
+                                k,
+                                label_inst[lbl] as usize,
+                                ra.spill_bytes,
+                                is_v6m,
+                            )
                         {
                             bcn_fixups.push((out.len(), lbl, inv_cc));
                             emit_u16(&mut out, 0xD000 | ((inv_cc as u16) << 8));
@@ -1553,9 +1610,13 @@ pub fn emit_function_thumb_with_relocs(
                             continue;
                         }
                     } else if label_inst[lbl] != u32::MAX
-                        && ra.spill_bytes <= 508
-                        && (label_inst[lbl] as usize) > k
-                        && (label_inst[lbl] as usize) - k <= 18
+                        && can_short_fwd_thumb_bcn(
+                            insts,
+                            k,
+                            label_inst[lbl] as usize,
+                            ra.spill_bytes,
+                            is_v6m,
+                        )
                     {
                         bcn_fixups.push((out.len(), lbl, CC_EQ));
                         emit_u16(&mut out, 0xD000 | ((CC_EQ as u16) << 8));

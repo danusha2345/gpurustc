@@ -55,7 +55,12 @@ fn emit_alu_rr(buf: &mut Vec<u8>, op_mr: u8, dst: u8, src: u8) {
 }
 
 #[inline]
-fn emit_alu_imm(buf: &mut Vec<u8>, reg: u8, ext: u8, imm: i32) {
+fn emit_alu_imm(buf: &mut Vec<u8>, reg: u8, mut ext: u8, mut imm: i32) {
+    // `sub reg, 128` (7 B) == `add reg, -128` (4 B) in two's complement!
+    if ext == 5 && imm == 128 {
+        ext = 0;
+        imm = -128;
+    }
     let rex = 0x48 | ((reg >> 3) & 1);
     let modrm = 0xC0 | (ext << 3) | (reg & 7);
     if (-128..=127).contains(&imm) {
@@ -104,6 +109,26 @@ fn emit_mov32_rr(buf: &mut Vec<u8>, dst: u8, src: u8) {
         buf.push(0x40 | rex);
     }
     buf.extend_from_slice(&[0x89, 0xC0 | ((src & 7) << 3) | (dst & 7)]);
+}
+
+/// Emit `movzx dst32, src8` (zero-extends low 8 bits to 64-bit `dst`).
+#[inline]
+fn emit_zext8_rr(buf: &mut Vec<u8>, dst: u8, src: u8) {
+    let rex = (((dst >> 3) & 1) << 2) | ((src >> 3) & 1);
+    if rex != 0 || (4..=7).contains(&src) {
+        buf.push(0x40 | rex);
+    }
+    buf.extend_from_slice(&[0x0F, 0xB6, 0xC0 | ((dst & 7) << 3) | (src & 7)]);
+}
+
+/// Emit `movzx dst32, src16` (zero-extends low 16 bits to 64-bit `dst`).
+#[inline]
+fn emit_zext16_rr(buf: &mut Vec<u8>, dst: u8, src: u8) {
+    let rex = (((dst >> 3) & 1) << 2) | ((src >> 3) & 1);
+    if rex != 0 {
+        buf.push(0x40 | rex);
+    }
+    buf.extend_from_slice(&[0x0F, 0xB7, 0xC0 | ((dst & 7) << 3) | (src & 7)]);
 }
 
 /// Emit `mov dst32, src32` unconditionally (even when `dst == src`), clearing
@@ -314,6 +339,24 @@ fn is_fused_cmp_br_x86(insts: &[MirInst], k: usize, reg_uses: &[u16; MAX_TRACKED
 }
 
 #[inline]
+fn can_short_fwd_x86(insts: &[MirInst], from_k: usize, lbl: usize) -> bool {
+    if lbl >= MAX_LABELS {
+        return false;
+    }
+    let lim = insts.len().min(from_k + 7);
+    for j in (from_k + 1)..lim {
+        let op = insts[j].op;
+        if op == MirOp::Label as u16 && insts[j].imm == lbl as i64 {
+            return true;
+        }
+        if matches!(op, 6 | 7 | 26 | 27 | 28 | 33..=39 | 44 | 45 | 50) {
+            return false;
+        }
+    }
+    false
+}
+
+#[inline]
 fn can_elide_spill_store(
     insts: &[MirInst],
     k: usize,
@@ -518,11 +561,22 @@ impl RegAlloc {
             }
         }
 
-        // Physical register pool (up to 13 allocatable GPRs in leaf functions!):
+        // Physical register pool (up to 14 allocatable GPRs in leaf functions!):
         // - Leaf functions (!has_call) allocate caller-saved regs first (0 prologue/epilogue cost),
-        //   then callee-saved regs (rbx, r12..r15, and rsi/rdi on Win64).
+        //   then callee-saved regs (rbx, r12..r15, and rsi/rdi on Win64), plus rbp (reg 5) when
+        //   doing so eliminates the final spill so omit_fp stays true.
         // - Non-leaf functions use only callee-saved regs so values survive MirOp::Call untouched.
-        let mut pool = [0u8; 14];
+        let mut used_vregs = 0usize;
+        let mut already_assigned = 0usize;
+        for r in 0..MAX_TRACKED_REGS {
+            if reg_uses[r] > 0 && !skip_reg[r] {
+                used_vregs += 1;
+            }
+            if vreg_phys[r] >= 0 {
+                already_assigned += 1;
+            }
+        }
+        let mut pool = [0u8; 15];
         let mut pool_len = 0usize;
         let mut push_pool = |r: u8| {
             if !phys_taken[r as usize] && !param_abi_blocked[r as usize] {
@@ -555,6 +609,16 @@ impl RegAlloc {
             push_pool(6); // rsi
             push_pool(7); // rdi
         }
+        drop(push_pool);
+        if !has_call
+            && (func.reg_count as usize) <= MAX_TRACKED_REGS
+            && used_vregs == already_assigned + pool_len + 1
+            && !phys_taken[5]
+            && !param_abi_blocked[5]
+        {
+            pool[pool_len] = 5; // rbp (safe because omit_fp becomes true with 0 spills!)
+            pool_len += 1;
+        }
 
         for &phys in &pool[..pool_len] {
             let mut best_r: usize = MAX_TRACKED_REGS;
@@ -571,6 +635,7 @@ impl RegAlloc {
             vreg_phys[best_r] = phys as i8;
             phys_taken[phys as usize] = true;
             if phys == 3
+                || phys == 5
                 || phys >= 12
                 || (abi == TargetAbi::Win64 && (phys == 6 || phys == 7))
             {
@@ -712,7 +777,7 @@ pub fn emit_function_x86_64_with_relocs(
 
     let mut label_pos = [0usize; MAX_LABELS];
     let mut label_seen = [false; MAX_LABELS];
-    let mut fixups: Vec<(usize, usize)> = Vec::new(); // (patch_offset, label_id)
+    let mut fixups: Vec<(usize, usize, bool)> = Vec::new(); // (patch_offset, label_id, is_rel8)
     let mut call_relocs: Vec<CallReloc> = Vec::new();
     let mut rax_vreg: i32 = -1;
     let mut flags_nz_vreg: i32 = -1;
@@ -970,15 +1035,29 @@ pub fn emit_function_x86_64_with_relocs(
                 let pd = ra.phys(inst.dst);
                 if use_imm {
                     let pl = ra.phys(inst.lhs);
-                    if x == MirOp::BitAnd as u16 && imm_val == 0xFFFF_FFFF {
+                    if x == MirOp::BitAnd as u16
+                        && (imm_val == 0xFF || imm_val == 0xFFFF || imm_val == 0xFFFF_FFFF)
+                    {
                         if pd >= 0 && pl >= 0 {
-                            emit_zext32_rr(&mut out, pd as u8, pl as u8);
+                            if imm_val == 0xFF {
+                                emit_zext8_rr(&mut out, pd as u8, pl as u8);
+                            } else if imm_val == 0xFFFF {
+                                emit_zext16_rr(&mut out, pd as u8, pl as u8);
+                            } else {
+                                emit_zext32_rr(&mut out, pd as u8, pl as u8);
+                            }
                             if rax_vreg == inst.dst as i32 {
                                 rax_vreg = -1;
                             }
                         } else {
                             ra.emit_load(&mut out, 0, inst.lhs, &mut rax_vreg);
-                            emit_zext32_rr(&mut out, 0, 0);
+                            if imm_val == 0xFF {
+                                emit_zext8_rr(&mut out, 0, 0);
+                            } else if imm_val == 0xFFFF {
+                                emit_zext16_rr(&mut out, 0, 0);
+                            } else {
+                                emit_zext32_rr(&mut out, 0, 0);
+                            }
                             ra.emit_store_rax_or_elide(&mut out, insts, k, inst.dst, &mut rax_vreg);
                         }
                     } else if inst.dst == inst.lhs && pd >= 0 {
@@ -1249,16 +1328,20 @@ pub fn emit_function_x86_64_with_relocs(
                 let is_eq_ne_zero = use_imm
                     && imm_val == 0
                     && (x == MirOp::CmpEq as u16 || x == MirOp::CmpNe as u16);
+                let is_signed_zero = use_imm
+                    && imm_val == 0
+                    && x >= MirOp::CmpEq as u16
+                    && x <= MirOp::CmpGe as u16;
                 if is_eq_ne_zero && prev_flags_nz == inst.lhs as i32 {
                     // ZF already reflects `inst.lhs == 0` from the immediately preceding ALU op!
-                } else if is_eq_ne_zero && pl >= 0 {
+                } else if is_signed_zero && pl >= 0 {
                     emit_alu_rr(&mut out, 0x85, pl as u8, pl as u8); // test pl, pl
                 } else if use_imm {
                     if pl >= 0 {
                         emit_alu_imm(&mut out, pl as u8, 7, imm_val as i32);
                     } else {
                         ra.emit_load(&mut out, 0, inst.lhs, &mut rax_vreg);
-                        if is_eq_ne_zero {
+                        if is_signed_zero {
                             out.extend_from_slice(&[0x48, 0x85, 0xC0]); // test rax, rax
                         } else {
                             emit_alu_imm(&mut out, 0, 7, imm_val as i32);
@@ -1300,10 +1383,18 @@ pub fn emit_function_x86_64_with_relocs(
                             continue;
                         }
                     }
+                    if can_short_fwd_x86(insts, k + 1, lbl) {
+                        out.push(inv_jcc - 0x10);
+                        let patch = out.len();
+                        out.push(0);
+                        fixups.push((patch, lbl, true));
+                        k += 2;
+                        continue;
+                    }
                     out.extend_from_slice(&[0x0F, inv_jcc]);
                     let patch = out.len();
                     out.extend_from_slice(&[0, 0, 0, 0]);
-                    fixups.push((patch, lbl));
+                    fixups.push((patch, lbl, false));
                     k += 2;
                     continue;
                 }
@@ -1331,10 +1422,19 @@ pub fn emit_function_x86_64_with_relocs(
                         continue;
                     }
                 }
+                if can_short_fwd_x86(insts, k, id) {
+                    out.push(0xEB);
+                    let patch = out.len();
+                    out.push(0);
+                    fixups.push((patch, id, true));
+                    rax_vreg = -1;
+                    k += 1;
+                    continue;
+                }
                 out.push(0xE9); // jmp rel32
                 let patch = out.len();
                 out.extend_from_slice(&[0, 0, 0, 0]);
-                fixups.push((patch, id));
+                fixups.push((patch, id, false));
                 rax_vreg = -1;
             }
             x if x == MirOp::BrIfZero as u16 => {
@@ -1356,10 +1456,18 @@ pub fn emit_function_x86_64_with_relocs(
                         continue;
                     }
                 }
+                if can_short_fwd_x86(insts, k, id) {
+                    out.push(0x74);
+                    let patch = out.len();
+                    out.push(0);
+                    fixups.push((patch, id, true));
+                    k += 1;
+                    continue;
+                }
                 out.extend_from_slice(&[0x0F, 0x84]); // je rel32
                 let patch = out.len();
                 out.extend_from_slice(&[0, 0, 0, 0]);
-                fixups.push((patch, id));
+                fixups.push((patch, id, false));
             }
             x if x == MirOp::Ret as u16 => {
                 ra.emit_load(&mut out, 0, inst.lhs, &mut rax_vreg);
@@ -1385,11 +1493,19 @@ pub fn emit_function_x86_64_with_relocs(
         k += 1;
     }
 
-    for (patch, lbl) in fixups {
+    for (patch, lbl, is_rel8) in fixups {
         let target = label_pos[lbl] as i64;
-        let next_ip = (patch + 4) as i64;
-        let rel = (target - next_ip) as i32;
-        out[patch..patch + 4].copy_from_slice(&rel.to_le_bytes());
+        if is_rel8 {
+            let rel = target - ((patch + 1) as i64);
+            if !(-128..=127).contains(&rel) {
+                return Err(format!("rel8 out of range: {rel}"));
+            }
+            out[patch] = (rel as i8) as u8;
+        } else {
+            let next_ip = (patch + 4) as i64;
+            let rel = (target - next_ip) as i32;
+            out[patch..patch + 4].copy_from_slice(&rel.to_le_bytes());
+        }
     }
 
     Ok((out, call_relocs))
