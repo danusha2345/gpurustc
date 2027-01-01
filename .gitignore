@@ -1,5 +1,6 @@
 /target
 examples/esp32c6_lcd_demo/target/
+examples/esp32c6_wifi_imu_demo/target/
 **/*.rs.bk
 *.pdb
 *.obj

@@ -1,0 +1,6 @@
+[build]
+target = "riscv32imac-unknown-none-elf"
+
+[target.riscv32imac-unknown-none-elf]
+runner = "espflash flash --port COM20 --before usb-reset --after hard-reset"
+rustflags = ["-C", "link-arg=-Tlinkall.x"]
