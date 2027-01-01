@@ -1425,6 +1425,8 @@ fn exec_xtensa_slots(
     let _ = &mut sp;
     // Call window stack: saves (caller a[0..16], return_pc)
     let mut frames: Vec<([u32; 16], u32)> = Vec::new();
+    let mut f_reg: [f32; 16] = [0.0; 16];
+    let mut b_reg: [bool; 16] = [false; 16];
     let mut sar: u32 = 0;
     let mut pc = entry_pc;
     let mut entered_root = false;
@@ -1597,6 +1599,38 @@ fn exec_xtensa_slots(
                         let mask = if mb == 32 { u32::MAX } else { (1u32 << mb) - 1 };
                         a[r] = (a[t].wrapping_shr(sh)) & mask;
                     }
+                    _ if op1 == 10 => match op2 {
+                        0 => f_reg[r] = f_reg[s] + f_reg[t], // add.s
+                        1 => f_reg[r] = f_reg[s] - f_reg[t], // sub.s
+                        2 => f_reg[r] = f_reg[s] * f_reg[t], // mul.s
+                        9 => {
+                            // trunc.s ar, fs, imm4 (scale = 2^t)
+                            let scaled = f_reg[s] * ((1u32 << t) as f32);
+                            a[r] = (scaled as i32) as u32;
+                        }
+                        12 => {
+                            // float.s fr, as, imm4 (scale = 2^-t)
+                            f_reg[r] = ((a[s] as i32) as f32) / ((1u32 << t) as f32);
+                        }
+                        15 => match t {
+                            0 => f_reg[r] = f_reg[s],                     // mov.s
+                            4 => a[r] = f_reg[s].to_bits(),               // rfr
+                            5 => f_reg[r] = f32::from_bits(a[s]),         // wfr
+                            _ => return Err(format!("unsupported Xtensa FP1 op 0x{w:06x}")),
+                        },
+                        _ => return Err(format!("unsupported Xtensa FP0 op 0x{w:06x}")),
+                    },
+                    _ if op1 == 11 => match op2 {
+                        2 => b_reg[r] = f_reg[s] == f_reg[t], // oeq.s
+                        4 => b_reg[r] = f_reg[s] < f_reg[t],  // olt.s
+                        6 => b_reg[r] = f_reg[s] <= f_reg[t], // ole.s
+                        13 => {
+                            if b_reg[t] {
+                                f_reg[r] = f_reg[s]; // movt.s
+                            }
+                        }
+                        _ => return Err(format!("unsupported Xtensa FP-cmp op 0x{w:06x}")),
+                    },
                     _ => return Err(format!("unsupported Xtensa op0=0 0x{w:06x} at pc=0x{pc:08x}")),
                 },
                 0x1 => {
@@ -1670,6 +1704,13 @@ fn exec_xtensa_slots(
                         let off12 = sext(w >> 12, 12);
                         if a[s] != 0 {
                             target_pc = pc.wrapping_add(4).wrapping_add(off12 as u32);
+                        }
+                    } else if (w & 0xFF) == 0x76 && (r == 0 || r == 1) {
+                        // bf (r=0) / bt (r=1) bs, rel8
+                        let rel = sext(w >> 16, 8);
+                        let take = if r == 0 { !b_reg[s] } else { b_reg[s] };
+                        if take {
+                            target_pc = pc.wrapping_add(4).wrapping_add(rel as u32);
                         }
                     } else if n == 2 || n == 3 {
                         // B4CONST / B4CONSTU immediate branches: beqi(0x26), bnei(0x66),

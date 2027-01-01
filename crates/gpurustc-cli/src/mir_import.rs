@@ -63,7 +63,10 @@ fn is_thumb_mcu_mode() -> bool {
 
 #[inline]
 fn is_hw_f32_mcu_mode() -> bool {
-    current_mcu_abi() == Some(TargetAbi::Thumbv7em)
+    matches!(
+        current_mcu_abi(),
+        Some(TargetAbi::Thumbv7em | TargetAbi::XtensaEsp32s3)
+    )
 }
 
 #[inline]
@@ -7577,7 +7580,10 @@ impl<'a> FnLowerer<'a> {
                     final_insts.push(MirInst::new(MirOp::Param, len_reg, 0, 0, p_idx as i64));
                     p_idx += 1;
                 }
-                ParamTy::Scalar(sty) if is_hw_f32_mcu_mode() && *sty == ScalarTy::F32 => {
+                ParamTy::Scalar(sty)
+                    if current_mcu_abi() == Some(TargetAbi::Thumbv7em)
+                        && *sty == ScalarTy::F32 =>
+                {
                     if f32_slot >= 16 {
                         return Err(format!("function '{}' exceeds 16 f32 params", raw.name));
                     }

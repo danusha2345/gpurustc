@@ -640,7 +640,11 @@ impl XtRegAlloc {
             if op == MirOp::Nop as u16 || op == MirOp::Label as u16 || op == MirOp::Jmp as u16 {
             } else if op == MirOp::ConstI64 as u16 || is_param_op(op) {
                 add_use(inst.dst, loop_depth);
-            } else if op == MirOp::BrIfZero as u16 || op == MirOp::Ret as u16 || op == MirOp::Arg as u16 {
+            } else if op == MirOp::BrIfZero as u16
+                || op == MirOp::Ret as u16
+                || op == MirOp::FRet32 as u16
+                || op == MirOp::Arg as u16
+            {
                 add_use(inst.lhs, loop_depth);
             } else if op == MirOp::Copy as u16
                 || op == MirOp::Neg as u16
@@ -648,6 +652,8 @@ impl XtRegAlloc {
                 || op == MirOp::Load16 as u16
                 || op == MirOp::Load32 as u16
                 || op == MirOp::Rotr32 as u16
+                || op == MirOp::I32ToF32 as u16
+                || op == MirOp::F32ToI32 as u16
                 || op == MirOp::Call as u16
             {
                 add_use(inst.dst, loop_depth);
@@ -886,7 +892,7 @@ fn can_short_fwd_bz_n(insts: &[MirInst], k: usize, target_k: usize, has_spills: 
     let mut est = 0u32;
     for ii in &insts[(k + 1)..target_k] {
         est += match ii.op {
-            x if x == MirOp::Nop as u16 || x == MirOp::Label as u16 || x == MirOp::Param as u16 => 0,
+            x if x == MirOp::Nop as u16 || x == MirOp::Label as u16 || is_param_op(x) => 0,
             x if x == MirOp::ConstI64 as u16 => {
                 if (-32..=95).contains(&ii.imm) {
                     if has_spills { 5 } else { 2 }
@@ -895,6 +901,9 @@ fn can_short_fwd_bz_n(insts: &[MirInst], k: usize, target_k: usize, has_spills: 
                 }
             }
             x if x == MirOp::Call as u16 => 12,
+            x if x >= MirOp::FAdd32 as u16 && x <= MirOp::FCmpLt32 as u16 => {
+                if has_spills { 22 } else { 16 }
+            }
             _ => if has_spills { 9 } else { 6 },
         };
         if est > 58 {
@@ -916,12 +925,10 @@ pub fn emit_function_xtensa_with_relocs(
         ));
     }
     for inst in insts {
-        if is_unsupported_64bit_on_mcu(inst)
-            || (inst.op >= MirOp::FAdd32 as u16 && inst.op <= MirOp::FRet32 as u16)
-        {
+        if is_unsupported_64bit_on_mcu(inst) || inst.op == MirOp::FDiv32 as u16 {
             return Err((
                 CODEGEN_STATUS_UNSUPPORTED_64BIT_ON_MCU,
-                "64-bit/f32 op unsupported on Xtensa LX7".into(),
+                "64-bit/fdiv32 op unsupported on Xtensa LX7".into(),
             ));
         }
     }
@@ -1130,7 +1137,7 @@ pub fn emit_function_xtensa_with_relocs(
         match inst.op {
             x if x == MirOp::Nop as u16 => {}
             x if x == MirOp::Fence as u16 => emit_memw(&mut out),
-            x if x == MirOp::Param as u16 => {}
+            x if is_param_op(x) => {}
             x if x == MirOp::Arg as u16 => {
                 if !(0..=5).contains(&inst.imm) {
                     return Err((3, format!("Xtensa call arg {} exceeds a10..a15", inst.imm)));
@@ -1544,7 +1551,61 @@ pub fn emit_function_xtensa_with_relocs(
                     }
                 }
             }
-            x if x == MirOp::Ret as u16 => {
+            x if x == MirOp::FAdd32 as u16
+                || x == MirOp::FSub32 as u16
+                || x == MirOp::FMul32 as u16 =>
+            {
+                let d = ra.dst_reg(inst.dst);
+                let l = ra.resolve_read(&mut out, ra.s0, inst.lhs);
+                let r = ra.resolve_read(&mut out, ra.s1, inst.rhs);
+                emit_u24(&mut out, 0xFA0050 | ((l as u32) << 8)); // wfr f0, l
+                emit_u24(&mut out, 0xFA1050 | ((r as u32) << 8)); // wfr f1, r
+                let fp_op = if x == MirOp::FAdd32 as u16 {
+                    0x0A0010 // add.s f0, f0, f1
+                } else if x == MirOp::FSub32 as u16 {
+                    0x1A0010 // sub.s f0, f0, f1
+                } else {
+                    0x2A0010 // mul.s f0, f0, f1
+                };
+                emit_u24(&mut out, fp_op);
+                emit_u24(&mut out, 0xFA0040 | ((d as u32) << 12)); // rfr d, f0
+                if ra.phys(inst.dst) < 0 {
+                    emit_s32i(&mut out, d, SP, ra.spill_disp(inst.dst));
+                }
+            }
+            x if x == MirOp::I32ToF32 as u16 => {
+                let d = ra.dst_reg(inst.dst);
+                let l = ra.resolve_read(&mut out, ra.s0, inst.lhs);
+                emit_u24(&mut out, 0xCA0000 | ((l as u32) << 8));  // float.s f0, l, 0
+                emit_u24(&mut out, 0xFA0040 | ((d as u32) << 12)); // rfr d, f0
+                if ra.phys(inst.dst) < 0 {
+                    emit_s32i(&mut out, d, SP, ra.spill_disp(inst.dst));
+                }
+            }
+            x if x == MirOp::F32ToI32 as u16 => {
+                let d = ra.dst_reg(inst.dst);
+                let l = ra.resolve_read(&mut out, ra.s0, inst.lhs);
+                emit_u24(&mut out, 0xFA0050 | ((l as u32) << 8));  // wfr f0, l
+                emit_u24(&mut out, 0x9A0000 | ((d as u32) << 12)); // trunc.s d, f0, 0
+                if ra.phys(inst.dst) < 0 {
+                    emit_s32i(&mut out, d, SP, ra.spill_disp(inst.dst));
+                }
+            }
+            x if x == MirOp::FCmpLt32 as u16 => {
+                let d = ra.dst_reg(inst.dst);
+                let l = ra.resolve_read(&mut out, ra.s0, inst.lhs);
+                let r = ra.resolve_read(&mut out, ra.s1, inst.rhs);
+                emit_u24(&mut out, 0xFA0050 | ((l as u32) << 8)); // wfr f0, l
+                emit_u24(&mut out, 0xFA1050 | ((r as u32) << 8)); // wfr f1, r
+                emit_u24(&mut out, 0x4B0010);                     // olt.s b0, f0, f1
+                emit_movi(&mut out, d, 0);                        // 2 B (movi.n)
+                emit_u24(&mut out, 0x010076);                     // bf b0, +1 (skip 2-byte movi.n)
+                emit_movi(&mut out, d, 1);                        // 2 B (movi.n)
+                if ra.phys(inst.dst) < 0 {
+                    emit_s32i(&mut out, d, SP, ra.spill_disp(inst.dst));
+                }
+            }
+            x if x == MirOp::Ret as u16 || x == MirOp::FRet32 as u16 => {
                 ra.load_into(&mut out, 2, inst.lhs);
                 emit_retw_n(&mut out);
             }

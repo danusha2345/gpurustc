@@ -3860,4 +3860,85 @@ mod tests {
             );
         }
     }
+
+    #[test]
+    fn wave21_xtensa_lx7_fpu_f32_parity() {
+        let mut mmio = emu_mcu::MmioBank::default();
+        let make_single = |name: &str, insts: Vec<MirInst>, params: u16, regs: u16| -> MirModule {
+            let mut m = MirModule::default();
+            m.func_names.push(name.into());
+            m.funcs.push(MirFuncHeader {
+                inst_offset: 0,
+                inst_count: insts.len() as u32,
+                param_count: params,
+                reg_count: regs,
+                flags: 0,
+            });
+            m.insts = insts;
+            m
+        };
+
+        // 1. Complementary IMU filter step: alpha * (a + b) - (1.0 - alpha) * c + cvt
+        let fpu_insts = vec![
+            MirInst::new(MirOp::FParam32, 0, 0, 0, 0), // a: f32 in a2
+            MirInst::new(MirOp::FParam32, 1, 0, 0, 1), // b: f32 in a3
+            MirInst::new(MirOp::FParam32, 2, 0, 0, 2), // c: f32 in a4
+            MirInst::new(MirOp::Param, 3, 0, 0, 3),    // k: i32 in a5
+            MirInst::new(MirOp::FAdd32, 4, 0, 1, 0),   // a + b
+            MirInst::new(MirOp::FMul32, 5, 4, 2, 0),   // (a + b) * c
+            MirInst::new(MirOp::I32ToF32, 6, 3, 0, 0), // k as f32
+            MirInst::new(MirOp::FSub32, 7, 5, 6, 0),   // (a + b) * c - k as f32
+            MirInst::new(MirOp::FRet32, 0, 7, 0, 0),
+        ];
+        let m1 = make_single("xt_fpu_filter", fpu_insts, 4, 8);
+        let res1 = codegen_module_cpu(&m1, TargetAbi::XtensaEsp32s3).expect("xtensa fpu codegen");
+        let a = 1.5_f32;
+        let b = -0.25_f32;
+        let c = 3.0_f32;
+        let k = 2_i32;
+        let exp = (a + b) * c - (k as f32);
+        let got_bits = emu_mcu::emu_exec_i32(
+            &res1,
+            "xt_fpu_filter",
+            &[a.to_bits() as i32, b.to_bits() as i32, c.to_bits() as i32, k],
+            &mut mmio,
+        )
+        .unwrap() as u32;
+        assert_eq!(got_bits, exp.to_bits(), "Xtensa FPU filter bit-exact");
+
+        // 2. FCmpLt32 (incl. NaN -> false) + F32ToI32
+        let cmp_insts = vec![
+            MirInst::new(MirOp::Param, 0, 0, 0, 0),
+            MirInst::new(MirOp::Param, 1, 0, 0, 1),
+            MirInst::new(MirOp::FCmpLt32, 2, 0, 1, 0),
+            MirInst::new(MirOp::F32ToI32, 3, 0, 0, 0),
+            MirInst::new(MirOp::Add, 4, 2, 3, 0),
+            MirInst::new(MirOp::Ret, 0, 4, 0, 0),
+        ];
+        let m2 = make_single("xt_fpu_cmp_cvt", cmp_insts, 2, 5);
+        let res2 = codegen_module_cpu(&m2, TargetAbi::XtensaEsp32s3).expect("xtensa fpu cmp");
+        assert_eq!(
+            emu_mcu::emu_exec_i32(&res2, "xt_fpu_cmp_cvt", &[(-3.75_f32).to_bits() as i32, 1.0_f32.to_bits() as i32], &mut mmio).unwrap(),
+            1 + (-3)
+        );
+        assert_eq!(
+            emu_mcu::emu_exec_i32(&res2, "xt_fpu_cmp_cvt", &[5.9_f32.to_bits() as i32, 1.0_f32.to_bits() as i32], &mut mmio).unwrap(),
+            0 + 5
+        );
+        assert_eq!(
+            emu_mcu::emu_exec_i32(&res2, "xt_fpu_cmp_cvt", &[2.0_f32.to_bits() as i32, f32::NAN.to_bits() as i32], &mut mmio).unwrap(),
+            0 + 2
+        );
+
+        // 3. FDiv32 cleanly returns status 10 (no silent miscompile)
+        let div_insts = vec![
+            MirInst::new(MirOp::Param, 0, 0, 0, 0),
+            MirInst::new(MirOp::Param, 1, 0, 0, 1),
+            MirInst::new(MirOp::FDiv32, 2, 0, 1, 0),
+            MirInst::new(MirOp::FRet32, 0, 2, 0, 0),
+        ];
+        let m3 = make_single("xt_fpu_div_guard", div_insts, 2, 3);
+        let res3 = codegen_module_cpu(&m3, TargetAbi::XtensaEsp32s3).expect("xtensa fdiv guard");
+        assert_eq!(res3.metas[0].status, gpurustc_ir::CODEGEN_STATUS_UNSUPPORTED_64BIT_ON_MCU);
+    }
 }

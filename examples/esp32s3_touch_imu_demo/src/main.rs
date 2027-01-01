@@ -118,6 +118,8 @@ unsafe extern "C" {
     fn gpu_crc16_rs(poly: u16, reflect: bool, value: u16) -> u16;
     fn gpu_crc32_rs(poly: u32, reflect: bool, value: u32) -> u32;
     fn gpu_crc64_rs(poly: u64, reflect: bool, value: u64) -> u64;
+    fn gpu_imu_f32_step(prev: f32, gyro: f32, acc: f32, dt: f32) -> f32;
+    fn gpu_f32_to_mdeg(angle: f32) -> i32;
 }
 
 #[inline(never)]
@@ -785,10 +787,45 @@ fn main() -> ! {
     }
     if ok {
         pass += 1;
-        log.s("[OK] 13/13 gpu_crc64_rs (reflect T/F)");
+        log.s("[OK] 13/14 gpu_crc64_rs (reflect T/F)");
     } else {
         fail_mask |= 1 << 12;
-        log.s("[FAIL] 13/13 crc64_rs");
+        log.s("[FAIL] 13/14 crc64_rs");
+    }
+    log.nl();
+
+    // 14/14: Wave 21 Xtensa LX7 hardware FPU (f32 IMU complementary filter + mdeg trunc.s)
+    #[inline(never)]
+    fn ref_imu_f32_step(prev: f32, gyro: f32, acc: f32, dt: f32) -> f32 {
+        let pred = prev + gyro * dt;
+        let blended = pred * 0.98_f32 + acc * 0.02_f32;
+        if blended < -90.0_f32 {
+            -90.0_f32
+        } else if 90.0_f32 < blended {
+            90.0_f32
+        } else {
+            blended
+        }
+    }
+    let mut ok = true;
+    for &(prev, gyro, acc, dt) in &[
+        (12.5_f32, -30.0_f32, 10.25_f32, 0.01_f32),
+        (-88.0_f32, -500.0_f32, -95.0_f32, 0.05_f32),
+        (89.5_f32, 200.0_f32, 92.0_f32, 0.05_f32),
+        (0.0_f32, 45.25_f32, -15.5_f32, 0.02_f32),
+    ] {
+        let g = unsafe { gpu_imu_f32_step(prev, gyro, acc, dt) };
+        let r = ref_imu_f32_step(prev, gyro, acc, dt);
+        if g.to_bits() != r.to_bits() || unsafe { gpu_f32_to_mdeg(g) } != ((r * 1000.0_f32) as i32) {
+            ok = false;
+        }
+    }
+    if ok {
+        pass += 1;
+        log.s("[OK] 14/14 gpu_imu_f32_step + gpu_f32_to_mdeg (LX7 FPU)");
+    } else {
+        fail_mask |= 1 << 13;
+        log.s("[FAIL] 14/14 lx7_fpu");
     }
     log.nl();
 
@@ -912,7 +949,7 @@ fn main() -> ! {
     let mut bl = Output::new(peripherals.GPIO1, Level::Low, OutputConfig::default());
     let mut lcd = St7789 { spi, cs, dc };
     lcd.init();
-    lcd.fill_rows(0, 15, if pass == 13 { 0x07E0 } else { 0xF800 });
+    lcd.fill_rows(0, 15, if pass == 14 { 0x07E0 } else { 0xF800 });
     lcd.fill_rows(16, 17, 0xFFFF);
     lcd.fill_rows(210, 213, 0x4208);
     bl.set_high();
