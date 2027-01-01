@@ -252,6 +252,21 @@ fn parse_slice_type(raw: &str) -> Option<PointeeTy> {
     None
 }
 
+/// Parse a small fixed-size scalar array type `[T; N]` (`1 <= N <= MAX_SROA_FIELDS`).
+fn parse_array_type(raw: &str) -> Option<Vec<ScalarTy>> {
+    let t = raw.trim().strip_prefix('[')?.strip_suffix(']')?;
+    let (elem_str, len_str) = t.rsplit_once(';')?;
+    let n = len_str.trim().parse::<usize>().ok()?;
+    if n == 0 || n > MAX_SROA_FIELDS {
+        return None;
+    }
+    let ty = ScalarTy::parse(elem_str.trim())?;
+    if matches!(ty, ScalarTy::Unit | ScalarTy::Slice(_) | ScalarTy::EnumTag) {
+        return None;
+    }
+    Some(vec![ty; n])
+}
+
 /// Parse a small flat scalar tuple type like `(i64, i64)` or `(i64, u32, i64)` (up to `MAX_SROA_FIELDS`).
 fn parse_tuple_type(raw: &str) -> Option<Vec<ScalarTy>> {
     let t = raw.trim();
@@ -407,6 +422,9 @@ impl ParamTy {
         }
         if let Some(ty) = parse_range_type(raw) {
             return Some(Self::Tuple(vec![ty, ty]));
+        }
+        if let Some(fields) = parse_array_type(raw) {
+            return Some(Self::Tuple(fields));
         }
         if let Some(fields) = parse_tuple_type(raw) {
             return Some(Self::Tuple(fields));
@@ -768,6 +786,9 @@ enum BuiltinPtrOp {
     Cast,
     Read,
     Write,
+    CopyNonOverlapping,
+    CopyFromNonOverlapping,
+    WriteBytes,
 }
 
 /// Recognize checked integer arithmetic methods returning `Option<T>`:
@@ -1044,6 +1065,13 @@ fn parse_builtin_ptr_callee(callee: &str) -> Option<(BuiltinPtrOp, PointeeTy)> {
                 "write" | "write_unaligned" | "write_volatile" if pt != PointeeTy::Unit => {
                     BuiltinPtrOp::Write
                 }
+                "copy_to_nonoverlapping" if pt != PointeeTy::Unit => {
+                    BuiltinPtrOp::CopyNonOverlapping
+                }
+                "copy_from_nonoverlapping" if pt != PointeeTy::Unit => {
+                    BuiltinPtrOp::CopyFromNonOverlapping
+                }
+                "write_bytes" if pt != PointeeTy::Unit => BuiltinPtrOp::WriteBytes,
                 _ => return None,
             };
             return Some((op, pt));
@@ -1077,6 +1105,8 @@ fn parse_builtin_ptr_callee(callee: &str) -> Option<(BuiltinPtrOp, PointeeTy)> {
             "write" | "write_unaligned" | "write_volatile" | "volatile_store" => {
                 BuiltinPtrOp::Write
             }
+            "copy_nonoverlapping" => BuiltinPtrOp::CopyNonOverlapping,
+            "write_bytes" => BuiltinPtrOp::WriteBytes,
             _ => return None,
         };
         let _ = base;
@@ -2217,6 +2247,31 @@ enum SliceIndex {
     Const(i64),
 }
 
+/// Extract `(arr_local, index)` from a local fixed-size array element place like:
+/// `copy _5[_9]`, `move _5[_9]`, `_3[_8]`, `_3[0]`.
+fn extract_local_array_index(s: &str) -> Option<(u32, SliceIndex)> {
+    let mut t = s.trim();
+    if let Some(r) = t.strip_prefix("copy ") {
+        t = r.trim();
+    } else if let Some(r) = t.strip_prefix("move ") {
+        t = r.trim();
+    }
+    if !t.ends_with(']') {
+        return None;
+    }
+    let lb = t.rfind('[')?;
+    let base_str = t[..lb].trim();
+    let idx_str = t[lb + 1..t.len() - 1].trim();
+    let arr_local = parse_local_index(base_str)?;
+    if let Some(idx_local) = parse_local_index(idx_str) {
+        return Some((arr_local, SliceIndex::Local(idx_local)));
+    }
+    if let Ok(c) = idx_str.parse::<i64>() {
+        return Some((arr_local, SliceIndex::Const(c)));
+    }
+    None
+}
+
 /// Extract `(slice_local, index)` from a slice element place like:
 /// `copy (*_1)[_10]`, `move (*_1)[_10]`, `(*_1)[_8]`, `copy (*_1)[0]`.
 fn extract_slice_index(s: &str) -> Option<(u32, SliceIndex)> {
@@ -2539,6 +2594,27 @@ fn type_name_matches(ctor: &str, declared: &str) -> bool {
 /// Returns the field operand strings in field order `0..N` (`1 <= N <= MAX_SROA_FIELDS`).
 fn parse_aggregate_rhs<'a>(rhs: &'a str, declared_raw_ty: Option<&str>) -> Option<Vec<&'a str>> {
     let t = rhs.trim();
+
+    // 0. Fixed-size array literal `[op0, op1, ...]` or repeat literal `[op; N]`
+    if t.starts_with('[') && t.ends_with(']') {
+        let inner = t[1..t.len() - 1].trim();
+        if inner.is_empty() {
+            return None;
+        }
+        if let Some((val_str, count_str)) = inner.rsplit_once(';') {
+            let n = count_str.trim().parse::<usize>().ok()?;
+            let v = val_str.trim();
+            if n == 0 || n > MAX_SROA_FIELDS || v.is_empty() {
+                return None;
+            }
+            return Some(vec![v; n]);
+        }
+        let parts = split_top_level_commas(inner);
+        if parts.is_empty() || parts.len() > MAX_SROA_FIELDS {
+            return None;
+        }
+        return Some(parts);
+    }
 
     // 1. Tuple literal `(op0, op1, ...)`
     if t.starts_with('(') && t.ends_with(')') {
@@ -5244,6 +5320,96 @@ impl<'a> FnLowerer<'a> {
         Ok(())
     }
 
+    /// Lower an SROA fixed-size local array load `_arr[idx]` into `dst`.
+    fn emit_sroa_array_load(
+        &mut self,
+        dst: u16,
+        arr_local: u32,
+        idx: SliceIndex,
+    ) -> Result<(), String> {
+        let arity = (*self.sroa_arity.get(&arr_local).ok_or_else(|| {
+            format!("indexed load on non-SROA local array _{arr_local}")
+        })?) as usize;
+        if arity == 0 || arity > MAX_SROA_FIELDS {
+            return Err(format!("invalid SROA array arity {arity} on _{arr_local}"));
+        }
+        match idx {
+            SliceIndex::Const(c) => {
+                if c < 0 || (c as usize) >= arity {
+                    return Err(format!(
+                        "constant index {c} out of bounds for SROA array _{arr_local} of len {arity}"
+                    ));
+                }
+                let f = self.reg_for_field(arr_local, c as u32)?;
+                self.cur_insts.push(MirInst::new(MirOp::Copy, dst, f, 0, 0));
+            }
+            SliceIndex::Local(idx_loc) => {
+                let idx_reg = self.reg_for_local(idx_loc);
+                let f0 = self.reg_for_field(arr_local, 0)?;
+                self.cur_insts.push(MirInst::new(MirOp::Copy, dst, f0, 0, 0));
+                for k in 1..arity {
+                    let ck = self.emit_const(k as i64);
+                    let eq = self.alloc_tmp();
+                    self.cur_insts
+                        .push(MirInst::new(MirOp::CmpEq, eq, idx_reg, ck, 0));
+                    let skip = self.alloc_synth_bb() as i64;
+                    self.cur_insts
+                        .push(MirInst::new(MirOp::BrIfZero, 0, eq, 0, skip));
+                    let fk = self.reg_for_field(arr_local, k as u32)?;
+                    self.cur_insts.push(MirInst::new(MirOp::Copy, dst, fk, 0, 0));
+                    self.cur_insts
+                        .push(MirInst::new(MirOp::Label, 0, 0, 0, skip));
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// Lower an SROA fixed-size local array store `_arr[idx] = val_reg`.
+    fn emit_sroa_array_store(
+        &mut self,
+        arr_local: u32,
+        idx: SliceIndex,
+        val_reg: u16,
+    ) -> Result<(), String> {
+        let arity = (*self.sroa_arity.get(&arr_local).ok_or_else(|| {
+            format!("indexed store on non-SROA local array _{arr_local}")
+        })?) as usize;
+        if arity == 0 || arity > MAX_SROA_FIELDS {
+            return Err(format!("invalid SROA array arity {arity} on _{arr_local}"));
+        }
+        match idx {
+            SliceIndex::Const(c) => {
+                if c < 0 || (c as usize) >= arity {
+                    return Err(format!(
+                        "constant index {c} out of bounds for SROA array _{arr_local} of len {arity}"
+                    ));
+                }
+                let f = self.reg_for_field(arr_local, c as u32)?;
+                self.cur_insts
+                    .push(MirInst::new(MirOp::Copy, f, val_reg, 0, 0));
+            }
+            SliceIndex::Local(idx_loc) => {
+                let idx_reg = self.reg_for_local(idx_loc);
+                for k in 0..arity {
+                    let ck = self.emit_const(k as i64);
+                    let eq = self.alloc_tmp();
+                    self.cur_insts
+                        .push(MirInst::new(MirOp::CmpEq, eq, idx_reg, ck, 0));
+                    let skip = self.alloc_synth_bb() as i64;
+                    self.cur_insts
+                        .push(MirInst::new(MirOp::BrIfZero, 0, eq, 0, skip));
+                    let fk = self.reg_for_field(arr_local, k as u32)?;
+                    self.cur_insts
+                        .push(MirInst::new(MirOp::Copy, fk, val_reg, 0, 0));
+                    self.cur_insts
+                        .push(MirInst::new(MirOp::Label, 0, 0, 0, skip));
+                }
+            }
+        }
+        Ok(())
+    }
+
     /// Lower a slice element load `(*_slice_local)[idx]` into `dst`.
     fn emit_slice_load(
         &mut self,
@@ -5400,6 +5566,103 @@ impl<'a> FnLowerer<'a> {
                 }
                 return self.emit_store_to_addr(args[0], args[1], pt);
             }
+            BuiltinPtrOp::CopyNonOverlapping | BuiltinPtrOp::CopyFromNonOverlapping => {
+                if args.len() != 3 {
+                    return Err(format!(
+                        "ptr copy_nonoverlapping expects 3 args, got {}",
+                        args.len()
+                    ));
+                }
+                let (src_ptr, dst_ptr, count) = if op == BuiltinPtrOp::CopyNonOverlapping {
+                    (args[0], args[1], args[2])
+                } else {
+                    (args[1], args[0], args[2])
+                };
+                let elem_sz = pt
+                    .byte_size()
+                    .ok_or_else(|| format!("unsized pointee {:?} in copy_nonoverlapping", pt))?;
+                let i = self.alloc_tmp();
+                self.cur_insts.push(MirInst::new(MirOp::ConstI64, i, 0, 0, 0));
+                let one = self.emit_const(1);
+                let lbl_hdr = self.alloc_synth_bb() as i64;
+                let lbl_exit = self.alloc_synth_bb() as i64;
+                self.cur_insts
+                    .push(MirInst::new(MirOp::Label, 0, 0, 0, lbl_hdr));
+                let cond = self.alloc_tmp();
+                self.cur_insts
+                    .push(MirInst::new(MirOp::CmpLtU, cond, i, count, 0));
+                self.cur_insts
+                    .push(MirInst::new(MirOp::BrIfZero, 0, cond, 0, lbl_exit));
+                let off = if elem_sz == 1 {
+                    i
+                } else {
+                    let sh = self.emit_const(elem_sz.trailing_zeros() as i64);
+                    let scaled = self.alloc_tmp();
+                    self.cur_insts
+                        .push(MirInst::new(MirOp::Shl, scaled, i, sh, 0));
+                    scaled
+                };
+                let s_addr = self.alloc_tmp();
+                let d_addr = self.alloc_tmp();
+                self.cur_insts
+                    .push(MirInst::new(MirOp::Add, s_addr, src_ptr, off, 0));
+                self.cur_insts
+                    .push(MirInst::new(MirOp::Add, d_addr, dst_ptr, off, 0));
+                let val = self.alloc_tmp();
+                self.emit_load_from_addr(val, s_addr, pt)?;
+                self.emit_store_to_addr(d_addr, val, pt)?;
+                self.cur_insts.push(MirInst::new(MirOp::Add, i, i, one, 0));
+                self.cur_insts
+                    .push(MirInst::new(MirOp::Jmp, 0, 0, 0, lbl_hdr));
+                self.cur_insts
+                    .push(MirInst::new(MirOp::Label, 0, 0, 0, lbl_exit));
+                self.cur_insts
+                    .push(MirInst::new(MirOp::ConstI64, dst, 0, 0, 0));
+                return Ok(());
+            }
+            BuiltinPtrOp::WriteBytes => {
+                if args.len() != 3 {
+                    return Err(format!("ptr write_bytes expects 3 args, got {}", args.len()));
+                }
+                let (dst_ptr, val_u8, count) = (args[0], args[1], args[2]);
+                let elem_sz = pt
+                    .byte_size()
+                    .ok_or_else(|| format!("unsized pointee {:?} in write_bytes", pt))?;
+                let total_bytes = if elem_sz == 1 {
+                    count
+                } else {
+                    let sh = self.emit_const(elem_sz.trailing_zeros() as i64);
+                    let scaled = self.alloc_tmp();
+                    self.cur_insts
+                        .push(MirInst::new(MirOp::Shl, scaled, count, sh, 0));
+                    scaled
+                };
+                let i = self.alloc_tmp();
+                self.cur_insts.push(MirInst::new(MirOp::ConstI64, i, 0, 0, 0));
+                let one = self.emit_const(1);
+                let lbl_hdr = self.alloc_synth_bb() as i64;
+                let lbl_exit = self.alloc_synth_bb() as i64;
+                self.cur_insts
+                    .push(MirInst::new(MirOp::Label, 0, 0, 0, lbl_hdr));
+                let cond = self.alloc_tmp();
+                self.cur_insts
+                    .push(MirInst::new(MirOp::CmpLtU, cond, i, total_bytes, 0));
+                self.cur_insts
+                    .push(MirInst::new(MirOp::BrIfZero, 0, cond, 0, lbl_exit));
+                let d_addr = self.alloc_tmp();
+                self.cur_insts
+                    .push(MirInst::new(MirOp::Add, d_addr, dst_ptr, i, 0));
+                self.cur_insts
+                    .push(MirInst::new(MirOp::Store8, 0, d_addr, val_u8, 0));
+                self.cur_insts.push(MirInst::new(MirOp::Add, i, i, one, 0));
+                self.cur_insts
+                    .push(MirInst::new(MirOp::Jmp, 0, 0, 0, lbl_hdr));
+                self.cur_insts
+                    .push(MirInst::new(MirOp::Label, 0, 0, 0, lbl_exit));
+                self.cur_insts
+                    .push(MirInst::new(MirOp::ConstI64, dst, 0, 0, 0));
+                return Ok(());
+            }
             _ => {}
         }
         if args.len() != 2 {
@@ -5418,7 +5681,12 @@ impl<'a> FnLowerer<'a> {
             ),
             BuiltinPtrOp::ByteAdd => (false, 1),
             BuiltinPtrOp::ByteSub => (true, 1),
-            BuiltinPtrOp::Cast | BuiltinPtrOp::Read | BuiltinPtrOp::Write => unreachable!(),
+            BuiltinPtrOp::Cast
+            | BuiltinPtrOp::Read
+            | BuiltinPtrOp::Write
+            | BuiltinPtrOp::CopyNonOverlapping
+            | BuiltinPtrOp::CopyFromNonOverlapping
+            | BuiltinPtrOp::WriteBytes => unreachable!(),
         };
         let offset_reg = if scale == 1 {
             args[1]
@@ -5523,6 +5791,11 @@ impl<'a> FnLowerer<'a> {
         if let Some((slice_loc, idx)) = extract_slice_index(t) {
             let tmp = self.alloc_tmp();
             self.emit_slice_load(tmp, slice_loc, idx)?;
+            return Ok(tmp);
+        }
+        if let Some((arr_loc, idx)) = extract_local_array_index(t) {
+            let tmp = self.alloc_tmp();
+            self.emit_sroa_array_load(tmp, arr_loc, idx)?;
             return Ok(tmp);
         }
         if let Some(ptr_loc) = extract_deref_local(t) {
@@ -6167,6 +6440,13 @@ impl<'a> FnLowerer<'a> {
             }
             let val_reg = self.lower_operand(rhs_str)?;
             self.emit_slice_store(slice_local, idx, val_reg)?;
+            return Ok(());
+        }
+
+        // Local fixed-size SROA array indexed store: `_arr[_idx] = <operand>`
+        if let Some((arr_local, idx)) = extract_local_array_index(lhs_str) {
+            let val_reg = self.lower_operand(rhs_str)?;
+            self.emit_sroa_array_store(arr_local, idx, val_reg)?;
             return Ok(());
         }
 
@@ -7382,6 +7662,12 @@ impl<'a> FnLowerer<'a> {
                 return Ok(());
             }
             self.emit_slice_load(dst_reg, slice_local, idx)?;
+            return Ok(());
+        }
+
+        // Local fixed-size SROA array element load: `_5 = copy _3[_6]`
+        if let Some((arr_local, idx)) = extract_local_array_index(rhs_str) {
+            self.emit_sroa_array_load(dst_reg, arr_local, idx)?;
             return Ok(());
         }
 
@@ -11450,6 +11736,142 @@ pub fn crc64(poly: u64, reflect: bool, mut value: u64) -> u64 {
                 .unwrap();
                 assert_eq!(got, ref_crc64(poly, reflect, val), "xtensa crc64 reflect={reflect}");
             }
+        }
+    }
+
+    #[test]
+    fn wave25_real_rustc_arrays_memcpy_memset_parity() {
+        let src = r#"
+#![no_std]
+pub fn arr_lit_weighted(a: u32, b: u32, c: u32, d: u32) -> u32 {
+    let arr: [u32; 4] = [a, b, c, d];
+    arr[0].wrapping_mul(1)
+        .wrapping_add(arr[1].wrapping_mul(2))
+        .wrapping_add(arr[2].wrapping_mul(3))
+        .wrapping_add(arr[3].wrapping_mul(4))
+}
+
+pub fn arr_repeat_dyn_idx(v: u32, idx: usize) -> u32 {
+    let mut arr = [v; 4];
+    arr[2] = arr[2].wrapping_add(10);
+    if idx < 4 { arr[idx] } else { 99 }
+}
+
+pub unsafe fn copy_and_fill_sum(src: *const u32, dst: *mut u32, fill: *mut u8, n: usize) -> u64 {
+    unsafe {
+        core::ptr::copy_nonoverlapping(src, dst, n);
+        core::ptr::write_bytes(fill, 0x11, n);
+        let mut acc = 0u64;
+        let mut i = 0usize;
+        while i < n {
+            acc = acc.wrapping_add((*dst.add(i)) as u64);
+            acc = acc.wrapping_add((*fill.add(i)) as u64);
+            i += 1;
+        }
+        acc
+    }
+}
+"#;
+        let tmp = std::env::temp_dir().join(format!("gpurustc_w25_arr_{}", std::process::id()));
+        let src_path = tmp.with_extension("rs");
+        let mir_path = tmp.with_extension("mir");
+        std::fs::write(&src_path, src).expect("write w25 src");
+        let status = std::process::Command::new("rustc")
+            .args([
+                "--edition",
+                "2024",
+                "--crate-type",
+                "lib",
+                "--emit=mir",
+                "-C",
+                "opt-level=0",
+                "-o",
+            ])
+            .arg(&mir_path)
+            .arg(&src_path)
+            .status()
+            .expect("invoke rustc on w25");
+        let _ = std::fs::remove_file(&src_path);
+        assert!(status.success(), "rustc failed on w25");
+        let mir_text = std::fs::read_to_string(&mir_path).expect("read w25 mir");
+        let _ = std::fs::remove_file(&mir_path);
+
+        // 1. Verify on AArch64 (built-in 64-bit emulator) for array literal & repeat + dynamic indexing
+        let (mut m_arm, report_arm) =
+            parse_rustc_mir_for_target(&mir_text, TargetAbi::Aarch64).expect("parse w25 aarch64");
+        assert_eq!(report_arm.imported_fns, 3, "all 3 functions should import: {report_arm:?}");
+        gpurustc_codegen::optimize_mir_module_for_abi(
+            &mut m_arm,
+            gpurustc_ir::OptLevel::O2,
+            TargetAbi::Aarch64,
+        );
+        let res_arm = codegen_module_cpu(&m_arm, TargetAbi::Aarch64).expect("codegen w25 aarch64");
+        assert_eq!(
+            gpurustc_codegen::aarch64::emu_exec_aarch64_i64(
+                &res_arm,
+                "arr_lit_weighted",
+                &[10, 20, 30, 40]
+            )
+            .unwrap(),
+            10 + 40 + 90 + 160
+        );
+        for (idx, expect) in [(0, 7), (1, 7), (2, 17), (3, 7), (4, 99)] {
+            assert_eq!(
+                gpurustc_codegen::aarch64::emu_exec_aarch64_i64(
+                    &res_arm,
+                    "arr_repeat_dyn_idx",
+                    &[7, idx]
+                )
+                .unwrap(),
+                expect,
+                "aarch64 arr_repeat_dyn_idx(7, {idx})"
+            );
+        }
+
+        // 2. Verify on native host x86-64 JIT (including real memory copy_nonoverlapping & write_bytes!)
+        #[cfg(target_arch = "x86_64")]
+        {
+            let host_abi = TargetAbi::host_default();
+            let (mut m_x86, report_x86) =
+                parse_rustc_mir_for_target(&mir_text, host_abi).expect("parse w25 x86");
+            assert_eq!(report_x86.imported_fns, 3);
+            gpurustc_codegen::optimize_mir_module_for_abi(
+                &mut m_x86,
+                gpurustc_ir::OptLevel::O2,
+                host_abi,
+            );
+            let res_x86 = codegen_module_cpu(&m_x86, host_abi).expect("codegen w25 x86");
+            assert_eq!(
+                gpurustc_codegen::jit_exec_i64(&res_x86, "arr_lit_weighted", &[10, 20, 30, 40])
+                    .unwrap(),
+                300
+            );
+            assert_eq!(
+                gpurustc_codegen::jit_exec_i64(&res_x86, "arr_repeat_dyn_idx", &[7, 2]).unwrap(),
+                17
+            );
+            assert_eq!(
+                gpurustc_codegen::jit_exec_i64(&res_x86, "arr_repeat_dyn_idx", &[7, 5]).unwrap(),
+                99
+            );
+
+            let src_buf: [u32; 4] = [100, 200, 300, 400];
+            let mut dst_buf: [u32; 4] = [0; 4];
+            let mut fill_buf: [u8; 4] = [0; 4];
+            let sum = gpurustc_codegen::jit_exec_i64(
+                &res_x86,
+                "copy_and_fill_sum",
+                &[
+                    src_buf.as_ptr() as i64,
+                    dst_buf.as_mut_ptr() as i64,
+                    fill_buf.as_mut_ptr() as i64,
+                    4,
+                ],
+            )
+            .unwrap();
+            assert_eq!(dst_buf, src_buf);
+            assert_eq!(fill_buf, [0x11; 4]);
+            assert_eq!(sum, (100 + 200 + 300 + 400) + 4 * 0x11);
         }
     }
 }
