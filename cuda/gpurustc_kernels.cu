@@ -5994,6 +5994,8 @@ static __device__ __forceinline__ uint32_t xt_ctz32(uint32_t v) {
 
 static __device__ __forceinline__ bool xt_can_inline_imm(int32_t v) {
     if (v >= -2048 && v <= 2047) return true;
+    uint32_t u = (uint32_t)v;
+    if (u != 0u && (u & (u - 1u)) == 0u) return true;
     int32_t hi = (v + 128) >> 8;
     if (hi >= -128 && hi <= 127) {
         int32_t lo = v - (hi << 8);
@@ -6006,26 +6008,73 @@ static __device__ __forceinline__ bool xt_is_pow2_mask(int64_t imm) {
     return imm >= 1LL && imm <= 0xFFFFLL && (((imm + 1LL) & imm) == 0LL);
 }
 
-static __device__ __forceinline__ bool xt_foldable_const(
-    const GpuMirInst *insts,
-    uint32_t off,
-    uint32_t cnt,
-    uint32_t k,
-    const uint16_t *uses
+static __device__ __forceinline__ int xt_b4const_idx(int64_t v) {
+    switch (v) {
+    case -1LL: return 0; case 1LL: return 1; case 2LL: return 2; case 3LL: return 3;
+    case 4LL: return 4; case 5LL: return 5; case 6LL: return 6; case 7LL: return 7;
+    case 8LL: return 8; case 10LL: return 9; case 12LL: return 10; case 16LL: return 11;
+    case 32LL: return 12; case 64LL: return 13; case 128LL: return 14; case 256LL: return 15;
+    default: return -1;
+    }
+}
+
+static __device__ __forceinline__ int xt_b4constu_idx(int64_t v) {
+    switch (v) {
+    case 32768LL: return 0; case 65536LL: return 1; case 2LL: return 2; case 3LL: return 3;
+    case 4LL: return 4; case 5LL: return 5; case 6LL: return 6; case 7LL: return 7;
+    case 8LL: return 8; case 10LL: return 9; case 12LL: return 10; case 16LL: return 11;
+    case 32LL: return 12; case 64LL: return 13; case 128LL: return 14; case 256LL: return 15;
+    default: return -1;
+    }
+}
+
+static __device__ __forceinline__ bool xt_b4_for_fused_cmp(
+    uint16_t op, int64_t imm, uint32_t &inv_b4, uint32_t &true_b4, uint32_t &r_idx
 ) {
-    if (k + 1u >= cnt) return false;
-    GpuMirInst cur = insts[off + k];
-    if (cur.op != 1u || cur.dst >= 64u || uses[cur.dst] != 2u) return false;
-    GpuMirInst nxt = insts[off + k + 1u];
-    if (nxt.rhs != cur.dst || nxt.lhs == cur.dst) return false;
-    switch (nxt.op) {
-    case 3u: return cur.imm >= -128LL && cur.imm <= 127LL;
-    case 4u: return cur.imm >= -127LL && cur.imm <= 128LL;
-    case 8u: return xt_is_pow2_mask(cur.imm);
-    case 11u: case 12u: case 40u: return cur.imm >= 0LL && cur.imm <= 31LL;
-    case 14u: case 15u: return cur.imm == 0LL;
+    int r = -1;
+    switch (op) {
+    case 14u: r = xt_b4const_idx(imm); inv_b4 = 0x66u; true_b4 = 0x26u; break;
+    case 15u: r = xt_b4const_idx(imm); inv_b4 = 0x26u; true_b4 = 0x66u; break;
+    case 16u: r = xt_b4const_idx(imm); inv_b4 = 0xE6u; true_b4 = 0xA6u; break;
+    case 19u: r = xt_b4const_idx(imm); inv_b4 = 0xA6u; true_b4 = 0xE6u; break;
+    case 18u: if (imm < 2147483647LL) { r = xt_b4const_idx(imm + 1LL); inv_b4 = 0xA6u; true_b4 = 0xE6u; } break;
+    case 17u: if (imm < 2147483647LL) { r = xt_b4const_idx(imm + 1LL); inv_b4 = 0xE6u; true_b4 = 0xA6u; } break;
+    case 46u: r = xt_b4constu_idx(imm); inv_b4 = 0xF6u; true_b4 = 0xB6u; break;
+    case 49u: r = xt_b4constu_idx(imm); inv_b4 = 0xB6u; true_b4 = 0xF6u; break;
+    case 48u: if (imm >= 0LL && imm < 4294967295LL) { r = xt_b4constu_idx(imm + 1LL); inv_b4 = 0xB6u; true_b4 = 0xF6u; } break;
+    case 47u: if (imm >= 0LL && imm < 4294967295LL) { r = xt_b4constu_idx(imm + 1LL); inv_b4 = 0xF6u; true_b4 = 0xB6u; } break;
     default: return false;
     }
+    if (r < 0) return false;
+    r_idx = (uint32_t)r;
+    return true;
+}
+
+static __device__ __forceinline__ bool xt_reg_dead_after(
+    const GpuMirInst *insts, uint32_t off, uint32_t cnt, uint32_t after_k, uint16_t reg
+) {
+    for (uint32_t j = after_k + 1u; j < cnt; ++j) {
+        GpuMirInst ii = insts[off + j];
+        uint16_t op = ii.op;
+        if (op == 0u) continue;
+        if (op == 20u || op == 21u) return false;
+        bool reads = false;
+        if (op == 22u || op == 23u || op == 25u) reads = (ii.lhs == reg);
+        else if (op == 1u || op == 24u || op == 26u || op == 50u) reads = false;
+        else if (op == 2u || op == 13u || op == 29u || op == 42u || op == 31u || op == 41u) reads = (ii.lhs == reg);
+        else if (op == 28u) reads = (ii.lhs == reg || ii.rhs == reg || ii.dst == reg);
+        else reads = (ii.lhs == reg || ii.rhs == reg);
+        if (reads) return false;
+        if (op == 23u || op == 52u) return true;
+        if (op == 22u) return false;
+        bool writes = (op != 30u && op != 43u && op != 32u && op != 28u && op != 25u && op != 50u);
+        if (writes && ii.dst == reg) return true;
+    }
+    return true;
+}
+
+static __device__ __forceinline__ uint32_t xt_enc_b4(uint32_t subop, uint8_t s, uint32_t r_idx, int32_t rel) {
+    return subop | ((r_idx & 0xFu) << 12) | ((uint32_t)s << 8) | (((uint32_t)(uint8_t)(int8_t)rel) << 16);
 }
 
 static __device__ __forceinline__ bool xt_cmp_subop(uint16_t op, uint32_t &true_op, bool &swap_lr, uint32_t &inv_op) {
@@ -6056,6 +6105,32 @@ static __device__ __forceinline__ bool xt_fused_cmp_br(
     GpuMirInst n = insts[off + k + 1u];
     uint32_t t_op, i_op; bool sw;
     return n.op == 22u && xt_cmp_subop(c.op, t_op, sw, i_op) && n.lhs == c.dst && c.dst < 64u && uses[c.dst] == 2u;
+}
+
+static __device__ __forceinline__ bool xt_foldable_const(
+    const GpuMirInst *insts,
+    uint32_t off,
+    uint32_t cnt,
+    uint32_t k,
+    const uint16_t *uses
+) {
+    if (k + 1u >= cnt) return false;
+    GpuMirInst cur = insts[off + k];
+    if (cur.op != 1u || cur.dst >= 64u || uses[cur.dst] != 2u) return false;
+    GpuMirInst nxt = insts[off + k + 1u];
+    if (nxt.rhs != cur.dst || nxt.lhs == cur.dst) return false;
+    uint32_t inv_b4, true_b4, r_idx;
+    switch (nxt.op) {
+    case 3u: return cur.imm >= -128LL && cur.imm <= 127LL;
+    case 4u: return cur.imm >= -127LL && cur.imm <= 128LL;
+    case 8u: return xt_is_pow2_mask(cur.imm);
+    case 11u: case 12u: case 40u: return cur.imm >= 0LL && cur.imm <= 31LL;
+    case 14u: case 15u:
+        return cur.imm == 0LL || (k + 2u < cnt && xt_fused_cmp_br(insts, off, cnt, k + 1u, uses) && xt_b4_for_fused_cmp(nxt.op, cur.imm, inv_b4, true_b4, r_idx));
+    case 16u: case 17u: case 18u: case 19u: case 46u: case 47u: case 48u: case 49u:
+        return k + 2u < cnt && xt_fused_cmp_br(insts, off, cnt, k + 1u, uses) && xt_b4_for_fused_cmp(nxt.op, cur.imm, inv_b4, true_b4, r_idx);
+    default: return false;
+    }
 }
 
 static __device__ __forceinline__ void xt_mov_rr(uint8_t *buf, uint32_t &pos, uint32_t stride, uint8_t rd, uint8_t rs, uint32_t &err) {
@@ -6377,6 +6452,13 @@ __global__ GPURUSTC_LAUNCH_BOUNDS_64 void k_mir_to_xtensa(
     auto emit_li32 = [&](uint8_t t, uint32_t val) {
         int32_t s = (int32_t)val;
         if (s >= -2048 && s <= 2047) { xt_movi(buf, pos, stride_bytes, t, s, err); return; }
+        if (val != 0u && (val & (val - 1u)) == 0u) {
+            xt_movi(buf, pos, stride_bytes, t, 1, err);
+            uint32_t sa = xt_ctz32(val);
+            uint32_t sh = 32u - (sa & 31u);
+            emit_u24_le(buf, pos, stride_bytes, 0x010000u | (((sh >> 4) & 1u) << 20) | ((uint32_t)t << 12) | ((uint32_t)t << 8) | ((sh & 0xFu) << 4), err);
+            return;
+        }
         if (xt_can_inline_imm(s)) {
             int32_t hi = (s + 128) >> 8;
             int32_t lo = s - (hi << 8);
@@ -6467,6 +6549,33 @@ __global__ GPURUSTC_LAUNCH_BOUNDS_64 void k_mir_to_xtensa(
                 k += 2u;
                 continue;
             }
+            uint32_t inv_b4, true_b4, r_idx;
+            if (use_imm && xt_b4_for_fused_cmp(in.op, imm_val, inv_b4, true_b4, r_idx)) {
+                uint8_t l = rread(s0, in.lhs);
+                if (lbl < 64u) {
+                    if ((label_seen_mask >> lbl) & 1ull) {
+                        int32_t rel = (int32_t)lpos[lbl] - (int32_t)(pos + 4u);
+                        if (rel >= -128 && rel <= 127) {
+                            emit_u24_le(buf, pos, stride_bytes, xt_enc_b4(inv_b4, l, r_idx, rel), err);
+                        } else {
+                            emit_u24_le(buf, pos, stride_bytes, xt_enc_b4(true_b4, l, r_idx, 2), err);
+                            int32_t jrel = (int32_t)lpos[lbl] - (int32_t)(pos + 4u);
+                            emit_u24_le(buf, pos, stride_bytes, xt_enc_j(jrel), err);
+                        }
+                    } else if (xt_lbl_inst[lbl] != 0xFFFFFFFFu && xt_lbl_inst[lbl] > k + 1u && (xt_lbl_inst[lbl] - (k + 1u)) <= 10u && !has_spills) {
+                        if (n_fx < 64u) { fx_pos[n_fx] = pos; fx_lbl[n_fx] = (uint8_t)lbl; fx_kind[n_fx] = 6u; fx_s[n_fx] = l; fx_t[n_fx] = (uint8_t)r_idx; fx_sub[n_fx] = inv_b4; n_fx++; }
+                        else err = 5u;
+                        emit_u24_le(buf, pos, stride_bytes, xt_enc_b4(inv_b4, l, r_idx, 0), err);
+                    } else {
+                        emit_u24_le(buf, pos, stride_bytes, xt_enc_b4(true_b4, l, r_idx, 2), err);
+                        if (n_fx < 64u) { fx_pos[n_fx] = pos; fx_lbl[n_fx] = (uint8_t)lbl; fx_kind[n_fx] = 0u; fx_s[n_fx] = 0u; fx_t[n_fx] = 0u; fx_sub[n_fx] = 0u; n_fx++; }
+                        else err = 5u;
+                        emit_u24_le(buf, pos, stride_bytes, xt_enc_j(0), err);
+                    }
+                }
+                k += 2u;
+                continue;
+            }
             uint32_t true_op, inv_op; bool swap_lr;
             if (xt_cmp_subop(in.op, true_op, swap_lr, inv_op)) {
                 uint8_t l = rread(s0, in.lhs);
@@ -6515,13 +6624,23 @@ __global__ GPURUSTC_LAUNCH_BOUNDS_64 void k_mir_to_xtensa(
             break;
         }
         case 1u: {
-            uint8_t d = dreg(in.dst);
-            emit_li32(d, (uint32_t)in.imm);
-            if (phys(in.dst) < 0) xt_s32i(buf, pos, stride_bytes, d, 1u, sdisp(in.dst), err);
+            if (k + 1u < fn.inst_count && insts[fn.inst_offset + k + 1u].op == 23u && insts[fn.inst_offset + k + 1u].lhs == in.dst) {
+                emit_li32(2u, (uint32_t)in.imm);
+                emit_u16_le(buf, pos, stride_bytes, 0xF01Du, err);
+                k += 1u;
+            } else {
+                uint8_t d = dreg(in.dst);
+                emit_li32(d, (uint32_t)in.imm);
+                if (phys(in.dst) < 0) xt_s32i(buf, pos, stride_bytes, d, 1u, sdisp(in.dst), err);
+            }
             break;
         }
         case 2u:
-            if (in.dst != in.lhs) {
+            if (k + 1u < fn.inst_count && insts[fn.inst_offset + k + 1u].op == 23u && insts[fn.inst_offset + k + 1u].lhs == in.dst) {
+                load_into(2u, in.lhs);
+                emit_u16_le(buf, pos, stride_bytes, 0xF01Du, err);
+                k += 1u;
+            } else if (in.dst != in.lhs) {
                 int8_t pd = phys(in.dst);
                 if (pd >= 0) load_into((uint8_t)pd, in.lhs);
                 else { uint8_t s = rread(s0, in.lhs); xt_s32i(buf, pos, stride_bytes, s, 1u, sdisp(in.dst), err); }
@@ -6601,17 +6720,37 @@ __global__ GPURUSTC_LAUNCH_BOUNDS_64 void k_mir_to_xtensa(
             break;
         }
         case 12u: {
-            uint8_t d = dreg(in.dst), l = rread(s0, in.lhs);
-            if (use_imm) {
-                uint32_t sa = (uint32_t)imm_val & 31u;
-                if (sa == 0u) xt_mov_rr(buf, pos, stride_bytes, d, l, err);
-                else emit_u24_le(buf, pos, stride_bytes, 0x210000u | (((sa >> 4) & 1u) << 20) | ((uint32_t)d << 12) | ((sa & 0xFu) << 8) | ((uint32_t)l << 4), err);
-            } else {
-                uint8_t r = rread(s1, in.rhs);
-                emit_u24_le(buf, pos, stride_bytes, 0x400000u | ((uint32_t)r << 8), err);
-                emit_u24_le(buf, pos, stride_bytes, 0xB10000u | ((uint32_t)d << 12) | ((uint32_t)l << 4), err);
+            bool emitted_abs = false;
+            if (use_imm && imm_val == 31LL && k + 2u < fn.inst_count) {
+                uint16_t m = in.dst, x_reg = in.lhs;
+                GpuMirInst i1 = insts[fn.inst_offset + k + 1u];
+                GpuMirInst i2 = insts[fn.inst_offset + k + 2u];
+                if (i1.op == 10u
+                    && ((i1.lhs == x_reg && i1.rhs == m) || (i1.lhs == m && i1.rhs == x_reg))
+                    && i1.dst != m
+                    && i2.op == 4u && i2.lhs == i1.dst && i2.rhs == m && i2.dst != m
+                    && xt_reg_dead_after(insts, fn.inst_offset, fn.inst_count, k + 2u, m)
+                    && (i2.dst == i1.dst || xt_reg_dead_after(insts, fn.inst_offset, fn.inst_count, k + 2u, i1.dst))) {
+                    uint8_t d = dreg(i2.dst), l = rread(s0, x_reg);
+                    xt_rrr(buf, pos, stride_bytes, 0x600000u, d, 1u, l, err); // abs d, l
+                    if (phys(i2.dst) < 0) xt_s32i(buf, pos, stride_bytes, d, 1u, sdisp(i2.dst), err);
+                    k += 2u;
+                    emitted_abs = true;
+                }
             }
-            if (phys(in.dst) < 0) xt_s32i(buf, pos, stride_bytes, d, 1u, sdisp(in.dst), err);
+            if (!emitted_abs) {
+                uint8_t d = dreg(in.dst), l = rread(s0, in.lhs);
+                if (use_imm) {
+                    uint32_t sa = (uint32_t)imm_val & 31u;
+                    if (sa == 0u) xt_mov_rr(buf, pos, stride_bytes, d, l, err);
+                    else emit_u24_le(buf, pos, stride_bytes, 0x210000u | (((sa >> 4) & 1u) << 20) | ((uint32_t)d << 12) | ((sa & 0xFu) << 8) | ((uint32_t)l << 4), err);
+                } else {
+                    uint8_t r = rread(s1, in.rhs);
+                    emit_u24_le(buf, pos, stride_bytes, 0x400000u | ((uint32_t)r << 8), err);
+                    emit_u24_le(buf, pos, stride_bytes, 0xB10000u | ((uint32_t)d << 12) | ((uint32_t)l << 4), err);
+                }
+                if (phys(in.dst) < 0) xt_s32i(buf, pos, stride_bytes, d, 1u, sdisp(in.dst), err);
+            }
             break;
         }
         case 41u: {
@@ -6770,6 +6909,10 @@ __global__ GPURUSTC_LAUNCH_BOUNDS_64 void k_mir_to_xtensa(
             case 5u:
                 if (rel < -128 || rel > 127) { err = 5u; break; }
                 xt_patch_u24(buf, p, xt_enc_bcc(fx_sub[f], fx_s[f], fx_t[f], rel));
+                break;
+            case 6u:
+                if (rel < -128 || rel > 127) { err = 5u; break; }
+                xt_patch_u24(buf, p, xt_enc_b4(fx_sub[f], fx_s[f], (uint32_t)fx_t[f], rel));
                 break;
             default: err = 5u; break;
             }

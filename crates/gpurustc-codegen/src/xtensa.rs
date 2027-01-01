@@ -137,6 +137,10 @@ fn can_inline_imm(v: i32) -> bool {
     if (-2048..=2047).contains(&v) {
         return true;
     }
+    let u = v as u32;
+    if u != 0 && (u & (u - 1)) == 0 {
+        return true;
+    }
     // movi lo (-2048..=2047) + addmi hi (-128..=127) << 8 covers -34816..=34559.
     let hi = (v + 128) >> 8;
     if (-128..=127).contains(&hi) {
@@ -160,6 +164,11 @@ fn emit_li32(buf: &mut Vec<u8>, t: u8, val: u32, lits: &[u32], lit_base: usize) 
     let s = val as i32;
     if (-2048..=2047).contains(&s) {
         emit_movi(buf, t, s);
+        return Ok(());
+    }
+    if val != 0 && (val & (val - 1)) == 0 {
+        emit_movi(buf, t, 1);
+        emit_slli(buf, t, t, val.trailing_zeros());
         return Ok(());
     }
     if can_inline_imm(s) {
@@ -349,6 +358,132 @@ fn encode_bcc(subop: u32, s: u8, t: u8, rel: i32) -> u32 {
 }
 
 #[inline]
+fn encode_b4(subop: u32, s: u8, r_idx: u32, rel: i32) -> u32 {
+    subop | ((r_idx & 0xF) << 12) | ((s as u32) << 8) | (((rel as u8) as u32) << 16)
+}
+
+#[inline]
+fn b4const_idx(v: i64) -> Option<u32> {
+    match v {
+        -1 => Some(0),
+        1 => Some(1),
+        2 => Some(2),
+        3 => Some(3),
+        4 => Some(4),
+        5 => Some(5),
+        6 => Some(6),
+        7 => Some(7),
+        8 => Some(8),
+        10 => Some(9),
+        12 => Some(10),
+        16 => Some(11),
+        32 => Some(12),
+        64 => Some(13),
+        128 => Some(14),
+        256 => Some(15),
+        _ => None,
+    }
+}
+
+#[inline]
+fn b4constu_idx(v: i64) -> Option<u32> {
+    match v {
+        32768 => Some(0),
+        65536 => Some(1),
+        2 => Some(2),
+        3 => Some(3),
+        4 => Some(4),
+        5 => Some(5),
+        6 => Some(6),
+        7 => Some(7),
+        8 => Some(8),
+        10 => Some(9),
+        12 => Some(10),
+        16 => Some(11),
+        32 => Some(12),
+        64 => Some(13),
+        128 => Some(14),
+        256 => Some(15),
+        _ => None,
+    }
+}
+
+#[inline]
+fn xt_b4_for_fused_cmp(op: u16, imm: i64) -> Option<(u32, u32, u32)> {
+    // Returns (inv_b4_op, true_b4_op, r_idx) for `Cmp*(s, imm) + BrIfZero`.
+    match op {
+        x if x == MirOp::CmpEq as u16 => b4const_idx(imm).map(|r| (0x66, 0x26, r)),
+        x if x == MirOp::CmpNe as u16 => b4const_idx(imm).map(|r| (0x26, 0x66, r)),
+        x if x == MirOp::CmpLt as u16 => b4const_idx(imm).map(|r| (0xE6, 0xA6, r)),
+        x if x == MirOp::CmpGe as u16 => b4const_idx(imm).map(|r| (0xA6, 0xE6, r)),
+        x if x == MirOp::CmpGt as u16 && imm < i32::MAX as i64 => {
+            b4const_idx(imm + 1).map(|r| (0xA6, 0xE6, r))
+        }
+        x if x == MirOp::CmpLe as u16 && imm < i32::MAX as i64 => {
+            b4const_idx(imm + 1).map(|r| (0xE6, 0xA6, r))
+        }
+        x if x == MirOp::CmpLtU as u16 => b4constu_idx(imm).map(|r| (0xF6, 0xB6, r)),
+        x if x == MirOp::CmpGeU as u16 => b4constu_idx(imm).map(|r| (0xB6, 0xF6, r)),
+        x if x == MirOp::CmpGtU as u16 && imm >= 0 && imm < u32::MAX as i64 => {
+            b4constu_idx(imm + 1).map(|r| (0xB6, 0xF6, r))
+        }
+        x if x == MirOp::CmpLeU as u16 && imm >= 0 && imm < u32::MAX as i64 => {
+            b4constu_idx(imm + 1).map(|r| (0xF6, 0xB6, r))
+        }
+        _ => None,
+    }
+}
+
+#[inline]
+fn xt_reg_dead_after(insts: &[MirInst], after_k: usize, reg: u16) -> bool {
+    for ii in &insts[(after_k + 1)..] {
+        let op = ii.op;
+        if op == MirOp::Nop as u16 {
+            continue;
+        }
+        if op == MirOp::Label as u16 || op == MirOp::Jmp as u16 {
+            return false;
+        }
+        let reads = if op == MirOp::BrIfZero as u16 || op == MirOp::Ret as u16 || op == MirOp::Arg as u16 {
+            ii.lhs == reg
+        } else if op == MirOp::ConstI64 as u16 || op == MirOp::Param as u16 || op == MirOp::Call as u16 || op == MirOp::Fence as u16 {
+            false
+        } else if op == MirOp::Copy as u16
+            || op == MirOp::Neg as u16
+            || op == MirOp::Load8 as u16
+            || op == MirOp::Load16 as u16
+            || op == MirOp::Load32 as u16
+            || op == MirOp::Rotr32 as u16
+        {
+            ii.lhs == reg
+        } else if op == MirOp::Store64 as u16 {
+            ii.lhs == reg || ii.rhs == reg || ii.dst == reg
+        } else {
+            ii.lhs == reg || ii.rhs == reg
+        };
+        if reads {
+            return false;
+        }
+        if op == MirOp::Ret as u16 || op == MirOp::Ret2 as u16 {
+            return true;
+        }
+        if op == MirOp::BrIfZero as u16 {
+            return false;
+        }
+        let writes = op != MirOp::Store8 as u16
+            && op != MirOp::Store16 as u16
+            && op != MirOp::Store32 as u16
+            && op != MirOp::Store64 as u16
+            && op != MirOp::Arg as u16
+            && op != MirOp::Fence as u16;
+        if writes && ii.dst == reg {
+            return true;
+        }
+    }
+    true
+}
+
+#[inline]
 pub fn encode_call8(off18: i32) -> u32 {
     0x000025 | (((off18 as u32) & 0x3FFFF) << 6)
 }
@@ -413,7 +548,17 @@ fn is_foldable_const_xtensa(insts: &[MirInst], k: usize, uses: &[u16; MCU_MAX_RE
         x if x == MirOp::Shl as u16 || x == MirOp::Shr as u16 || x == MirOp::ShrU as u16 => {
             (0..=31).contains(&cur.imm)
         }
-        x if x == MirOp::CmpEq as u16 || x == MirOp::CmpNe as u16 => cur.imm == 0,
+        x if x == MirOp::CmpEq as u16 || x == MirOp::CmpNe as u16 => {
+            cur.imm == 0
+                || (k + 2 < insts.len()
+                    && is_fused_cmp_br_xtensa(insts, k + 1, uses)
+                    && xt_b4_for_fused_cmp(nxt.op, cur.imm).is_some())
+        }
+        x if cmp_subop_and_swap(x).is_some() => {
+            k + 2 < insts.len()
+                && is_fused_cmp_br_xtensa(insts, k + 1, uses)
+                && xt_b4_for_fused_cmp(nxt.op, cur.imm).is_some()
+        }
         _ => false,
     }
 }
@@ -864,6 +1009,38 @@ pub fn emit_function_xtensa_with_relocs(
                 k += 2;
                 continue;
             }
+            if use_imm {
+                if let Some((inv_b4, true_b4, r_idx)) = xt_b4_for_fused_cmp(inst.op, imm_val) {
+                    let l = ra.resolve_read(&mut out, ra.s0, inst.lhs);
+                    if lbl < MAX_LABELS {
+                        if label_seen[lbl] {
+                            let rel = (label_pos[lbl] as i32) - (out.len() as i32 + 4);
+                            if (-128..=127).contains(&rel) {
+                                emit_u24(&mut out, encode_b4(inv_b4, l, r_idx, rel));
+                            } else {
+                                emit_u24(&mut out, encode_b4(true_b4, l, r_idx, 2));
+                                let jrel = (label_pos[lbl] as i32) - (out.len() as i32 + 4);
+                                emit_u24(&mut out, encode_j(jrel));
+                            }
+                        } else if label_inst[lbl] != u32::MAX
+                            && (label_inst[lbl] as usize) > k + 1
+                            && (label_inst[lbl] as usize) - (k + 1) <= 10
+                            && !has_spills
+                        {
+                            let p = out.len();
+                            emit_u24(&mut out, encode_b4(inv_b4, l, r_idx, 0));
+                            fixups.push((p, lbl, 6, l, r_idx as u8, inv_b4));
+                        } else {
+                            emit_u24(&mut out, encode_b4(true_b4, l, r_idx, 2));
+                            let p = out.len();
+                            emit_u24(&mut out, encode_j(0));
+                            fixups.push((p, lbl, 0, 0, 0, 0));
+                        }
+                    }
+                    k += 2;
+                    continue;
+                }
+            }
             if let Some((_true_op, swap, inv_op)) = cmp_subop_and_swap(inst.op) {
                 let mut l = ra.resolve_read(&mut out, ra.s0, inst.lhs);
                 let mut r = ra.resolve_read(&mut out, ra.s1, inst.rhs);
@@ -923,14 +1100,30 @@ pub fn emit_function_xtensa_with_relocs(
                 ra.store_from(&mut out, inst.dst, 10);
             }
             x if x == MirOp::ConstI64 as u16 => {
-                let d = ra.dst_reg(inst.dst);
-                emit_li32(&mut out, d, inst.imm as u32, &lits, lit_base)?;
-                if ra.phys(inst.dst) < 0 {
-                    emit_s32i(&mut out, d, SP, ra.spill_disp(inst.dst));
+                if k + 1 < insts.len()
+                    && insts[k + 1].op == MirOp::Ret as u16
+                    && insts[k + 1].lhs == inst.dst
+                {
+                    emit_li32(&mut out, 2, inst.imm as u32, &lits, lit_base)?;
+                    emit_retw_n(&mut out);
+                    k += 1;
+                } else {
+                    let d = ra.dst_reg(inst.dst);
+                    emit_li32(&mut out, d, inst.imm as u32, &lits, lit_base)?;
+                    if ra.phys(inst.dst) < 0 {
+                        emit_s32i(&mut out, d, SP, ra.spill_disp(inst.dst));
+                    }
                 }
             }
             x if x == MirOp::Copy as u16 => {
-                if inst.dst != inst.lhs {
+                if k + 1 < insts.len()
+                    && insts[k + 1].op == MirOp::Ret as u16
+                    && insts[k + 1].lhs == inst.dst
+                {
+                    ra.load_into(&mut out, 2, inst.lhs);
+                    emit_retw_n(&mut out);
+                    k += 1;
+                } else if inst.dst != inst.lhs {
                     let pd = ra.phys(inst.dst);
                     if pd >= 0 {
                         ra.load_into(&mut out, pd as u8, inst.lhs);
@@ -1110,17 +1303,46 @@ pub fn emit_function_xtensa_with_relocs(
                 }
             }
             x if x == MirOp::Shr as u16 => {
-                let d = ra.dst_reg(inst.dst);
-                let l = ra.resolve_read(&mut out, ra.s0, inst.lhs);
-                if use_imm {
-                    emit_srai(&mut out, d, l, imm_val as u32);
-                } else {
-                    let r = ra.resolve_read(&mut out, ra.s1, inst.rhs);
-                    emit_ssr(&mut out, r);
-                    emit_sra(&mut out, d, l);
+                // Recognize branchless abs `m = x >>s 31; t = x ^ m; dst = t - m` -> native `abs dst, x` (3 B vs 9 B)
+                let mut emitted_abs = false;
+                if use_imm && imm_val == 31 && k + 2 < insts.len() {
+                    let m = inst.dst;
+                    let x_reg = inst.lhs;
+                    let i1 = insts[k + 1];
+                    let i2 = insts[k + 2];
+                    if i1.op == MirOp::BitXor as u16
+                        && ((i1.lhs == x_reg && i1.rhs == m) || (i1.lhs == m && i1.rhs == x_reg))
+                        && i1.dst != m
+                        && i2.op == MirOp::Sub as u16
+                        && i2.lhs == i1.dst
+                        && i2.rhs == m
+                        && i2.dst != m
+                        && xt_reg_dead_after(insts, k + 2, m)
+                        && (i2.dst == i1.dst || xt_reg_dead_after(insts, k + 2, i1.dst))
+                    {
+                        let d = ra.dst_reg(i2.dst);
+                        let l = ra.resolve_read(&mut out, ra.s0, x_reg);
+                        emit_rrr(&mut out, 0x600000, d, 1, l); // abs d, l
+                        if ra.phys(i2.dst) < 0 {
+                            emit_s32i(&mut out, d, SP, ra.spill_disp(i2.dst));
+                        }
+                        k += 2;
+                        emitted_abs = true;
+                    }
                 }
-                if ra.phys(inst.dst) < 0 {
-                    emit_s32i(&mut out, d, SP, ra.spill_disp(inst.dst));
+                if !emitted_abs {
+                    let d = ra.dst_reg(inst.dst);
+                    let l = ra.resolve_read(&mut out, ra.s0, inst.lhs);
+                    if use_imm {
+                        emit_srai(&mut out, d, l, imm_val as u32);
+                    } else {
+                        let r = ra.resolve_read(&mut out, ra.s1, inst.rhs);
+                        emit_ssr(&mut out, r);
+                        emit_sra(&mut out, d, l);
+                    }
+                    if ra.phys(inst.dst) < 0 {
+                        emit_s32i(&mut out, d, SP, ra.spill_disp(inst.dst));
+                    }
                 }
             }
             x if x == MirOp::Rotr32 as u16 => {
@@ -1344,6 +1566,12 @@ pub fn emit_function_xtensa_with_relocs(
                     return Err((5, format!("Xtensa bcc offset out of range: {rel}")));
                 }
                 patch_u24(&mut out, p, encode_bcc(subop, s, t, rel));
+            }
+            6 => {
+                if !(-128..=127).contains(&rel) {
+                    return Err((5, format!("Xtensa b4const offset out of range: {rel}")));
+                }
+                patch_u24(&mut out, p, encode_b4(subop, s, t as u32, rel));
             }
             _ => return Err((5, "invalid Xtensa fixup kind".into())),
         }

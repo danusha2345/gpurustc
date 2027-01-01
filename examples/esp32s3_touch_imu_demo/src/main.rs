@@ -4,7 +4,7 @@
 use core::hint::black_box;
 use esp_hal::{
     Blocking,
-    gpio::{Level, Output, OutputConfig},
+    gpio::{Input, InputConfig, Level, Output, OutputConfig, Pull},
     i2c::master::{Config as I2cConfig, I2c},
     main,
     spi::{
@@ -542,7 +542,7 @@ fn emit_summary(log: &mut UsbLog<'_>, st: HilStats, fail_mask: u32, bus_label: &
             log.s("(idle)");
         }
     } else {
-        log.s("none");
+        log.s("sleep(0x15)");
     }
     log.s(" crc=");
     log.hex32(tele_crc);
@@ -919,7 +919,8 @@ fn main() -> ! {
 
     emit_summary(&mut log, stats, fail_mask, bus_label, devs, gp, 0, 0, None);
 
-    // 5. Continuous interactive loop: IMU + Touch + Spectrum + Horizon + periodic USB telemetry
+    // 5. Continuous interactive loop: IMU + Touch (CST816D wakes on touch / INT=GPIO46) + Spectrum + Horizon
+    let tp_int = Input::new(peripherals.GPIO46, InputConfig::default().with_pull(Pull::Up));
     let mut bars = [20u32; 15];
     let mut colors = [0x07E0u32; 15];
     let mut smooth = [-75i32; 15];
@@ -945,17 +946,23 @@ fn main() -> ! {
             (tri * 1200, tri * 192)
         };
 
-        let touch = if let Some(addr) = devs.touch_addr {
+        let touch = {
+            let addr = devs.touch_addr.unwrap_or(0x15);
             let mut tbuf = [0u8; 6];
-            if i2c.write_read(addr, &[0x01], &mut tbuf).is_ok() && tbuf[1] > 0 {
-                let tx = ((((tbuf[2] & 0x0F) as u16) << 8) | tbuf[3] as u16).min(LCD_W - 1);
-                let ty = ((((tbuf[4] & 0x0F) as u16) << 8) | tbuf[5] as u16).min(319);
-                Some((tx, ty))
+            if (devs.touch_addr.is_some() || tp_int.is_low() || (frame & 15) == 0)
+                && i2c.write_read(addr, &[0x01], &mut tbuf).is_ok()
+            {
+                devs.touch_addr = Some(addr);
+                if tbuf[1] > 0 {
+                    let tx = ((((tbuf[2] & 0x0F) as u16) << 8) | tbuf[3] as u16).min(LCD_W - 1);
+                    let ty = ((((tbuf[4] & 0x0F) as u16) << 8) | tbuf[5] as u16).min(319);
+                    Some((tx, ty))
+                } else {
+                    None
+                }
             } else {
                 None
             }
-        } else {
-            None
         };
 
         angle_q16 = unsafe { gpu_imu_fuse_q16(angle_q16, gx >> 4, ax * 2, 16) };

@@ -436,6 +436,11 @@ pub fn strip_64bit_norm_for_mcu_abi(module: &mut MirModule, abi: TargetAbi) {
         coalesce_inplace_loop_updates(&mut fi, next_reg);
         reuse_dead_vregs_for_target(&mut fi, &mut next_reg, fold_target);
         compact_vregs(&mut fi, &mut next_reg);
+        if is_xtensa {
+            // Re-run leaf tail-return folding after vreg reuse/compaction so functions
+            // whose pre-reuse distinct vreg count exceeded `reg_cap` still fold `Jmp(L_ret)` -> `Ret`.
+            fold_leaf_tail_returns(&mut fi, false);
+        }
 
         let new_off = new_insts.len() as u32;
         for inst in fi {
@@ -2088,7 +2093,29 @@ fn is_foldable_const_for_target(next_op: u16, imm: i64, target: FoldTarget) -> b
             {
                 (0..=31).contains(&imm)
             }
-            x if x == MirOp::CmpEq as u16 || x == MirOp::CmpNe as u16 => imm == 0,
+            x if x == MirOp::CmpEq as u16 || x == MirOp::CmpNe as u16 => {
+                imm == 0
+                    || matches!(
+                        imm,
+                        -1 | 1 | 2 | 3 | 4 | 5 | 6 | 7 | 8 | 10 | 12 | 16 | 32 | 64 | 128 | 256
+                    )
+            }
+            x if x == MirOp::CmpLt as u16 || x == MirOp::CmpGe as u16 => matches!(
+                imm,
+                -1 | 1 | 2 | 3 | 4 | 5 | 6 | 7 | 8 | 10 | 12 | 16 | 32 | 64 | 128 | 256
+            ),
+            x if x == MirOp::CmpGt as u16 || x == MirOp::CmpLe as u16 => matches!(
+                imm,
+                -2 | 0 | 1 | 2 | 3 | 4 | 5 | 6 | 7 | 9 | 11 | 15 | 31 | 63 | 127 | 255
+            ),
+            x if x == MirOp::CmpLtU as u16 || x == MirOp::CmpGeU as u16 => matches!(
+                imm,
+                2 | 3 | 4 | 5 | 6 | 7 | 8 | 10 | 12 | 16 | 32 | 64 | 128 | 256 | 32768 | 65536
+            ),
+            x if x == MirOp::CmpGtU as u16 || x == MirOp::CmpLeU as u16 => matches!(
+                imm,
+                1 | 2 | 3 | 4 | 5 | 6 | 7 | 9 | 11 | 15 | 31 | 63 | 127 | 255 | 32767 | 65535
+            ),
             _ => false,
         },
     }

@@ -1526,7 +1526,8 @@ fn exec_xtensa_slots(
                     (1, 0, _) => a[r] = a[s] & a[t],
                     (2, 0, _) => a[r] = a[s] | a[t],
                     (3, 0, _) => a[r] = a[s] ^ a[t],
-                    (6, 0, _) => a[r] = (a[t] as i32).wrapping_neg() as u32,
+                    (6, 0, _) if s == 0 => a[r] = (a[t] as i32).wrapping_neg() as u32, // neg
+                    (6, 0, _) if s == 1 => a[r] = (a[t] as i32).wrapping_abs() as u32, // abs
                     (11, 0, _) => a[r] = a[s].wrapping_mul(8).wrapping_add(a[t]),
                     (12, 0, _) => a[r] = a[s].wrapping_sub(a[t]),
                     _ if op1 == 0 && op2 == 4 => {
@@ -1669,6 +1670,25 @@ fn exec_xtensa_slots(
                         let off12 = sext(w >> 12, 12);
                         if a[s] != 0 {
                             target_pc = pc.wrapping_add(4).wrapping_add(off12 as u32);
+                        }
+                    } else if n == 2 || n == 3 {
+                        // B4CONST / B4CONSTU immediate branches: beqi(0x26), bnei(0x66),
+                        // blti(0xA6), bgei(0xE6), bltui(0xB6), bgeui(0xF6)
+                        const B4CONST: [i32; 16] = [-1, 1, 2, 3, 4, 5, 6, 7, 8, 10, 12, 16, 32, 64, 128, 256];
+                        const B4CONSTU: [u32; 16] = [32768, 65536, 2, 3, 4, 5, 6, 7, 8, 10, 12, 16, 32, 64, 128, 256];
+                        let rel = sext(w >> 16, 8);
+                        let low_byte = w & 0xFF;
+                        let take = match low_byte {
+                            0x26 => (a[s] as i32) == B4CONST[r],
+                            0x66 => (a[s] as i32) != B4CONST[r],
+                            0xA6 => (a[s] as i32) < B4CONST[r],
+                            0xE6 => (a[s] as i32) >= B4CONST[r],
+                            0xB6 => a[s] < B4CONSTU[r],
+                            0xF6 => a[s] >= B4CONSTU[r],
+                            _ => return Err(format!("unsupported Xtensa op0=6 0x{w:06x} at pc=0x{pc:08x}")),
+                        };
+                        if take {
+                            target_pc = pc.wrapping_add(4).wrapping_add(rel as u32);
                         }
                     } else {
                         return Err(format!("unsupported Xtensa op0=6 0x{w:06x} at pc=0x{pc:08x}"));
