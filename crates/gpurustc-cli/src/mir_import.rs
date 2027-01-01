@@ -630,10 +630,15 @@ enum BuiltinOptionOp {
     OptionUnwrap,
     OptionIsSome,
     OptionIsNone,
+    OptionOkOr,
+    OptionOr,
+    OptionAnd,
     ResultUnwrapOr,
     ResultUnwrap,
     ResultIsOk,
     ResultIsErr,
+    ResultOk,
+    ResultErr,
     PollIsReady,
     PollIsPending,
     OptionEq,
@@ -850,7 +855,8 @@ fn parse_builtin_option_callee(callee: &str) -> Option<BuiltinOptionOp> {
         if let Some(rest) = c.strip_prefix(prefix) {
             if let Some(close) = rest.rfind(">::") {
                 let inner = rest[..close].trim();
-                let method = rest[close + 3..].trim();
+                let method_raw = rest[close + 3..].trim();
+                let method = method_raw.split("::<").next().unwrap_or(method_raw).trim();
                 if ScalarTy::parse(inner)
                     .filter(|t| !matches!(t, ScalarTy::Slice(_) | ScalarTy::EnumTag))
                     .is_some()
@@ -860,6 +866,9 @@ fn parse_builtin_option_callee(callee: &str) -> Option<BuiltinOptionOp> {
                         "unwrap" | "unwrap_unchecked" => Some(BuiltinOptionOp::OptionUnwrap),
                         "is_some" => Some(BuiltinOptionOp::OptionIsSome),
                         "is_none" => Some(BuiltinOptionOp::OptionIsNone),
+                        "ok_or" => Some(BuiltinOptionOp::OptionOkOr),
+                        "or" => Some(BuiltinOptionOp::OptionOr),
+                        "and" => Some(BuiltinOptionOp::OptionAnd),
                         _ => None,
                     };
                 }
@@ -876,7 +885,8 @@ fn parse_builtin_option_callee(callee: &str) -> Option<BuiltinOptionOp> {
         if let Some(rest) = c.strip_prefix(prefix) {
             if let Some(close) = rest.rfind(">::") {
                 let inner = rest[..close].trim();
-                let method = rest[close + 3..].trim();
+                let method_raw = rest[close + 3..].trim();
+                let method = method_raw.split("::<").next().unwrap_or(method_raw).trim();
                 let parts = split_top_level_commas(inner);
                 if parts.len() == 2
                     && ScalarTy::parse(parts[0])
@@ -891,6 +901,8 @@ fn parse_builtin_option_callee(callee: &str) -> Option<BuiltinOptionOp> {
                         "unwrap" | "unwrap_unchecked" => Some(BuiltinOptionOp::ResultUnwrap),
                         "is_ok" => Some(BuiltinOptionOp::ResultIsOk),
                         "is_err" => Some(BuiltinOptionOp::ResultIsErr),
+                        "ok" => Some(BuiltinOptionOp::ResultOk),
+                        "err" => Some(BuiltinOptionOp::ResultErr),
                         _ => None,
                     };
                 }
@@ -1014,6 +1026,37 @@ fn parse_builtin_from_callee(callee: &str) -> Option<(ScalarTy, ScalarTy)> {
     let dst_ty = ScalarTy::parse(dst_str).filter(|t| t.is_int() || *t == ScalarTy::Bool)?;
     let src_ty = ScalarTy::parse(src_inner).filter(|t| t.is_int() || *t == ScalarTy::Bool)?;
     Some((src_ty, dst_ty))
+}
+
+/// Recognize `<&[T] as PartialEq>::{eq, ne}` / `<[T] as PartialEq>::{eq, ne}` for integer/bool slices.
+fn parse_builtin_slice_eq_callee(callee: &str) -> Option<(bool, PointeeTy)> {
+    let c = callee.trim();
+    let rest = c.strip_prefix('<')?;
+    let as_pos = rest.find(" as ")?;
+    let ty_str = rest[..as_pos].trim();
+    let after_as = &rest[as_pos + 4..];
+    let close_pos = after_as.rfind(">::")?;
+    let trait_part = after_as[..close_pos].trim();
+    let method = after_as[close_pos + 3..].trim();
+    let trait_base = trait_part.split('<').next().unwrap_or(trait_part).trim();
+    if trait_base != "PartialEq" && !trait_base.ends_with("::PartialEq") {
+        return None;
+    }
+    let slice_inner = ty_str
+        .strip_prefix("&mut ")
+        .or_else(|| ty_str.strip_prefix('&'))
+        .unwrap_or(ty_str)
+        .trim();
+    let elem = slice_inner.strip_prefix('[')?.strip_suffix(']')?.trim();
+    let pt = PointeeTy::parse(elem)?;
+    if matches!(pt, PointeeTy::Unit | PointeeTy::F32 | PointeeTy::F64) {
+        return None;
+    }
+    match method {
+        "eq" => Some((true, pt)),
+        "ne" => Some((false, pt)),
+        _ => None,
+    }
 }
 
 /// Recognize `<T as PartialEq>::eq` / `ne` for scalar types.
@@ -3422,6 +3465,165 @@ impl<'a> FnLowerer<'a> {
         Ok(())
     }
 
+    /// Lower enum-producing `Option`/`Result` combinators (`Option::ok_or`, `Option::or`,
+    /// `Option::and`, `Result::ok`, `Result::err`) into SROA `(tag_reg, payload_reg)`.
+    fn emit_builtin_option_enum_op(
+        &mut self,
+        tag_reg: u16,
+        payload_reg: u16,
+        op: BuiltinOptionOp,
+        args: &[u16],
+    ) -> Result<(), String> {
+        let zero = self.emit_const(0);
+        match op {
+            BuiltinOptionOp::OptionOkOr => {
+                // args = [opt_tag, opt_val, err_val] -> Result (tag=0 Ok, 1 Err)
+                if args.len() != 3 {
+                    return Err(format!("Option::ok_or expects 3 flat regs, got {}", args.len()));
+                }
+                let is_some = self.alloc_tmp();
+                self.cur_insts
+                    .push(MirInst::new(MirOp::CmpNe, is_some, args[0], zero, 0));
+                self.cur_insts
+                    .push(MirInst::new(MirOp::CmpEq, tag_reg, args[0], zero, 0));
+                self.emit_select(payload_reg, is_some, args[1], args[2]);
+            }
+            BuiltinOptionOp::OptionOr => {
+                // args = [a_tag, a_val, b_tag, b_val]
+                if args.len() != 4 {
+                    return Err(format!("Option::or expects 4 flat regs, got {}", args.len()));
+                }
+                let is_a_some = self.alloc_tmp();
+                let is_b_some = self.alloc_tmp();
+                self.cur_insts
+                    .push(MirInst::new(MirOp::CmpNe, is_a_some, args[0], zero, 0));
+                self.cur_insts
+                    .push(MirInst::new(MirOp::CmpNe, is_b_some, args[2], zero, 0));
+                self.cur_insts
+                    .push(MirInst::new(MirOp::BitOr, tag_reg, is_a_some, is_b_some, 0));
+                self.emit_select(payload_reg, is_a_some, args[1], args[3]);
+            }
+            BuiltinOptionOp::OptionAnd => {
+                // args = [a_tag, a_val, b_tag, b_val]
+                if args.len() != 4 {
+                    return Err(format!("Option::and expects 4 flat regs, got {}", args.len()));
+                }
+                let is_a_some = self.alloc_tmp();
+                let is_b_some = self.alloc_tmp();
+                self.cur_insts
+                    .push(MirInst::new(MirOp::CmpNe, is_a_some, args[0], zero, 0));
+                self.cur_insts
+                    .push(MirInst::new(MirOp::CmpNe, is_b_some, args[2], zero, 0));
+                self.cur_insts
+                    .push(MirInst::new(MirOp::BitAnd, tag_reg, is_a_some, is_b_some, 0));
+                self.cur_insts
+                    .push(MirInst::new(MirOp::Copy, payload_reg, args[3], 0, 0));
+            }
+            BuiltinOptionOp::ResultOk => {
+                // args = [res_tag, res_val] -> Option (tag=1 Some when res_tag==0)
+                if args.len() != 2 {
+                    return Err(format!("Result::ok expects 2 flat regs, got {}", args.len()));
+                }
+                self.cur_insts
+                    .push(MirInst::new(MirOp::CmpEq, tag_reg, args[0], zero, 0));
+                self.cur_insts
+                    .push(MirInst::new(MirOp::Copy, payload_reg, args[1], 0, 0));
+            }
+            BuiltinOptionOp::ResultErr => {
+                // args = [res_tag, res_val] -> Option (tag=1 Some when res_tag!=0)
+                if args.len() != 2 {
+                    return Err(format!("Result::err expects 2 flat regs, got {}", args.len()));
+                }
+                self.cur_insts
+                    .push(MirInst::new(MirOp::CmpNe, tag_reg, args[0], zero, 0));
+                self.cur_insts
+                    .push(MirInst::new(MirOp::Copy, payload_reg, args[1], 0, 0));
+            }
+            _ => return Err(format!("unexpected non-enum option op {op:?}")),
+        }
+        Ok(())
+    }
+
+    /// Lower `<&[T] as PartialEq>::{eq, ne}` (memcmp-style element loop) into `dst`.
+    fn emit_builtin_slice_eq_op(
+        &mut self,
+        dst: u16,
+        is_eq: bool,
+        pt: PointeeTy,
+        args: &[u16],
+    ) -> Result<(), String> {
+        if args.len() != 4 {
+            return Err(format!("slice PartialEq expects 4 flat regs, got {}", args.len()));
+        }
+        let (a_ptr, a_len, b_ptr, b_len) = (args[0], args[1], args[2], args[3]);
+        let elem_sz = pt
+            .byte_size()
+            .ok_or_else(|| format!("unsized slice pointee {:?} in PartialEq", pt))?;
+        let res = self.alloc_tmp();
+        self.cur_insts
+            .push(MirInst::new(MirOp::ConstI64, res, 0, 0, 0));
+        let lbl_hdr = self.alloc_synth_bb() as i64;
+        let lbl_match = self.alloc_synth_bb() as i64;
+        let lbl_done = self.alloc_synth_bb() as i64;
+        let len_eq = self.alloc_tmp();
+        self.cur_insts
+            .push(MirInst::new(MirOp::CmpEq, len_eq, a_len, b_len, 0));
+        self.cur_insts
+            .push(MirInst::new(MirOp::BrIfZero, 0, len_eq, 0, lbl_done));
+        let i = self.alloc_tmp();
+        self.cur_insts.push(MirInst::new(MirOp::ConstI64, i, 0, 0, 0));
+        let one = self.emit_const(1);
+        self.cur_insts
+            .push(MirInst::new(MirOp::Label, 0, 0, 0, lbl_hdr));
+        let cond = self.alloc_tmp();
+        self.cur_insts
+            .push(MirInst::new(MirOp::CmpLtU, cond, i, a_len, 0));
+        self.cur_insts
+            .push(MirInst::new(MirOp::BrIfZero, 0, cond, 0, lbl_match));
+        let off = if elem_sz == 1 {
+            i
+        } else {
+            let sh = self.emit_const(elem_sz.trailing_zeros() as i64);
+            let scaled = self.alloc_tmp();
+            self.cur_insts
+                .push(MirInst::new(MirOp::Shl, scaled, i, sh, 0));
+            scaled
+        };
+        let a_addr = self.alloc_tmp();
+        let b_addr = self.alloc_tmp();
+        self.cur_insts
+            .push(MirInst::new(MirOp::Add, a_addr, a_ptr, off, 0));
+        self.cur_insts
+            .push(MirInst::new(MirOp::Add, b_addr, b_ptr, off, 0));
+        let va = self.alloc_tmp();
+        let vb = self.alloc_tmp();
+        self.emit_load_from_addr(va, a_addr, pt)?;
+        self.emit_load_from_addr(vb, b_addr, pt)?;
+        let elem_eq = self.alloc_tmp();
+        self.cur_insts
+            .push(MirInst::new(MirOp::CmpEq, elem_eq, va, vb, 0));
+        self.cur_insts
+            .push(MirInst::new(MirOp::BrIfZero, 0, elem_eq, 0, lbl_done));
+        self.cur_insts.push(MirInst::new(MirOp::Add, i, i, one, 0));
+        self.cur_insts
+            .push(MirInst::new(MirOp::Jmp, 0, 0, 0, lbl_hdr));
+        self.cur_insts
+            .push(MirInst::new(MirOp::Label, 0, 0, 0, lbl_match));
+        self.cur_insts
+            .push(MirInst::new(MirOp::ConstI64, res, 0, 0, 1));
+        self.cur_insts
+            .push(MirInst::new(MirOp::Label, 0, 0, 0, lbl_done));
+        if is_eq {
+            self.cur_insts
+                .push(MirInst::new(MirOp::Copy, dst, res, 0, 0));
+        } else {
+            let zero = self.emit_const(0);
+            self.cur_insts
+                .push(MirInst::new(MirOp::CmpEq, dst, res, zero, 0));
+        }
+        Ok(())
+    }
+
     /// Lower `Option<T>` / `Result<T, E>` method calls (`unwrap_or`, `unwrap`, `is_some`, `is_none`,
     /// `is_ok`, `is_err`, `PartialEq::eq`, `PartialEq::ne`).
     fn emit_builtin_option_op(
@@ -3507,6 +3709,13 @@ impl<'a> FnLowerer<'a> {
                     self.cur_insts
                         .push(MirInst::new(MirOp::CmpEq, dst, eq, zero, 0));
                 }
+            }
+            BuiltinOptionOp::OptionOkOr
+            | BuiltinOptionOp::OptionOr
+            | BuiltinOptionOp::OptionAnd
+            | BuiltinOptionOp::ResultOk
+            | BuiltinOptionOp::ResultErr => {
+                return Err(format!("enum-producing op {op:?} routed to scalar emitter"));
             }
         }
         Ok(())
@@ -6775,6 +6984,7 @@ impl<'a> FnLowerer<'a> {
                         && parse_builtin_range_callee(callee).is_none()
                         && parse_builtin_option_callee(callee).is_none()
                         && parse_builtin_from_callee(callee).is_none()
+                        && parse_builtin_slice_eq_callee(callee).is_none()
                         && parse_builtin_scalar_eq_callee(callee).is_none()
                         && parse_builtin_int_callee(callee, self.place_type(dst_place)).is_none()
                         && parse_builtin_ptr_callee(callee).is_none()
@@ -6929,7 +7139,26 @@ impl<'a> FnLowerer<'a> {
                     } else if let Some((rng_op, rng_ty)) = parse_builtin_range_callee(callee) {
                         self.emit_builtin_range_op(dst_reg, rng_op, rng_ty, &arg_regs)?;
                     } else if let Some(opt_op) = parse_builtin_option_callee(callee) {
-                        self.emit_builtin_option_op(dst_reg, opt_op, &arg_regs)?;
+                        if matches!(
+                            opt_op,
+                            BuiltinOptionOp::OptionOkOr
+                                | BuiltinOptionOp::OptionOr
+                                | BuiltinOptionOp::OptionAnd
+                                | BuiltinOptionOp::ResultOk
+                                | BuiltinOptionOp::ResultErr
+                        ) {
+                            if dst_place.field.is_some() {
+                                return Err(format!("{opt_op:?} into SROA field unsupported"));
+                            }
+                            let tag_reg = self.reg_for_field(dst_local, 0)?;
+                            let payload_reg = self.reg_for_field(dst_local, 1)?;
+                            self.emit_builtin_option_enum_op(tag_reg, payload_reg, opt_op, &arg_regs)?;
+                            self.sroa_arity.insert(dst_local, 2);
+                            self.sroa_field_types.insert((dst_local, 0), ScalarTy::I64);
+                            self.enum_sroa_locals.insert(dst_local);
+                        } else {
+                            self.emit_builtin_option_op(dst_reg, opt_op, &arg_regs)?;
+                        }
                     } else if let Some((src_ty, dst_ty)) = parse_builtin_from_callee(callee) {
                         if arg_regs.len() != 1 {
                             return Err(format!("From::from expects 1 arg, got {}", arg_regs.len()));
@@ -6937,6 +7166,8 @@ impl<'a> FnLowerer<'a> {
                         let norm_src = self.alloc_tmp();
                         self.emit_normalize(norm_src, arg_regs[0], src_ty);
                         self.emit_normalize(dst_reg, norm_src, dst_ty);
+                    } else if let Some((is_eq, pt)) = parse_builtin_slice_eq_callee(callee) {
+                        self.emit_builtin_slice_eq_op(dst_reg, is_eq, pt, &arg_regs)?;
                     } else if let Some((is_eq, eq_ty)) = parse_builtin_scalar_eq_callee(callee) {
                         if arg_regs.len() != 2 {
                             return Err(format!("PartialEq expects 2 args, got {}", arg_regs.len()));
@@ -11872,6 +12103,167 @@ pub unsafe fn copy_and_fill_sum(src: *const u32, dst: *mut u32, fill: *mut u8, n
             assert_eq!(dst_buf, src_buf);
             assert_eq!(fill_buf, [0x11; 4]);
             assert_eq!(sum, (100 + 200 + 300 + 400) + 4 * 0x11);
+        }
+    }
+
+    #[test]
+    fn wave26_real_rustc_option_result_and_slice_eq_parity() {
+        let src = r#"
+#![no_std]
+pub fn opt_ok_or_chain(a: Option<u32>, fallback: u32) -> u32 {
+    let r: Result<u32, u32> = a.ok_or(fallback);
+    let o: Option<u32> = r.ok();
+    o.or(Some(fallback)).unwrap_or(0)
+}
+
+pub fn res_err_extract(r: Result<u32, u32>) -> u32 {
+    r.err().unwrap_or(999)
+}
+
+pub fn opt_and_select(a: Option<u32>, b: Option<u32>) -> u32 {
+    a.and(b).unwrap_or(77)
+}
+
+pub fn slice_u8_eq(a: &[u8], b: &[u8]) -> bool {
+    a == b
+}
+
+pub fn slice_u32_ne(a: &[u32], b: &[u32]) -> bool {
+    a != b
+}
+"#;
+        let tmp = std::env::temp_dir().join(format!("gpurustc_w26_opt_{}", std::process::id()));
+        let src_path = tmp.with_extension("rs");
+        let mir_path = tmp.with_extension("mir");
+        std::fs::write(&src_path, src).expect("write w26 src");
+        let status = std::process::Command::new("rustc")
+            .args([
+                "--edition",
+                "2024",
+                "--crate-type",
+                "lib",
+                "--emit=mir",
+                "-C",
+                "opt-level=0",
+                "-o",
+            ])
+            .arg(&mir_path)
+            .arg(&src_path)
+            .status()
+            .expect("invoke rustc on w26");
+        let _ = std::fs::remove_file(&src_path);
+        assert!(status.success(), "rustc failed on w26");
+        let mir_text = std::fs::read_to_string(&mir_path).expect("read w26 mir");
+        let _ = std::fs::remove_file(&mir_path);
+
+        // 1. AArch64 built-in 64-bit emulator verification
+        let (mut m_arm, rep_arm) =
+            parse_rustc_mir_for_target(&mir_text, TargetAbi::Aarch64).expect("parse w26 aarch64");
+        assert_eq!(rep_arm.imported_fns, 5, "all 5 functions should import: {rep_arm:?}");
+        gpurustc_codegen::optimize_mir_module_for_abi(
+            &mut m_arm,
+            gpurustc_ir::OptLevel::O2,
+            TargetAbi::Aarch64,
+        );
+        let res_arm = codegen_module_cpu(&m_arm, TargetAbi::Aarch64).expect("codegen w26 aarch64");
+        assert_eq!(
+            gpurustc_codegen::aarch64::emu_exec_aarch64_i64(&res_arm, "opt_ok_or_chain", &[1, 42, 10])
+                .unwrap(),
+            42
+        );
+        assert_eq!(
+            gpurustc_codegen::aarch64::emu_exec_aarch64_i64(&res_arm, "opt_ok_or_chain", &[0, 0, 10])
+                .unwrap(),
+            10
+        );
+        assert_eq!(
+            gpurustc_codegen::aarch64::emu_exec_aarch64_i64(&res_arm, "res_err_extract", &[0, 5])
+                .unwrap(),
+            999
+        );
+        assert_eq!(
+            gpurustc_codegen::aarch64::emu_exec_aarch64_i64(&res_arm, "res_err_extract", &[1, 88])
+                .unwrap(),
+            88
+        );
+        assert_eq!(
+            gpurustc_codegen::aarch64::emu_exec_aarch64_i64(&res_arm, "opt_and_select", &[1, 5, 1, 9])
+                .unwrap(),
+            9
+        );
+        assert_eq!(
+            gpurustc_codegen::aarch64::emu_exec_aarch64_i64(&res_arm, "opt_and_select", &[0, 5, 1, 9])
+                .unwrap(),
+            77
+        );
+
+        // 2. Native host x86-64 JIT verification (including live slice == / != memory loops!)
+        #[cfg(target_arch = "x86_64")]
+        {
+            let host_abi = TargetAbi::host_default();
+            let (mut m_x86, rep_x86) =
+                parse_rustc_mir_for_target(&mir_text, host_abi).expect("parse w26 x86");
+            assert_eq!(rep_x86.imported_fns, 5);
+            gpurustc_codegen::optimize_mir_module_for_abi(
+                &mut m_x86,
+                gpurustc_ir::OptLevel::O2,
+                host_abi,
+            );
+            let res_x86 = codegen_module_cpu(&m_x86, host_abi).expect("codegen w26 x86");
+
+            let b1 = b"gpurustc";
+            let b2 = b"gpurustc";
+            let b3 = b"gpurust!";
+            let b4 = b"gpu";
+            assert_eq!(
+                gpurustc_codegen::jit_exec_i64(
+                    &res_x86,
+                    "slice_u8_eq",
+                    &[b1.as_ptr() as i64, b1.len() as i64, b2.as_ptr() as i64, b2.len() as i64]
+                )
+                .unwrap(),
+                1
+            );
+            assert_eq!(
+                gpurustc_codegen::jit_exec_i64(
+                    &res_x86,
+                    "slice_u8_eq",
+                    &[b1.as_ptr() as i64, b1.len() as i64, b3.as_ptr() as i64, b3.len() as i64]
+                )
+                .unwrap(),
+                0
+            );
+            assert_eq!(
+                gpurustc_codegen::jit_exec_i64(
+                    &res_x86,
+                    "slice_u8_eq",
+                    &[b1.as_ptr() as i64, b1.len() as i64, b4.as_ptr() as i64, b4.len() as i64]
+                )
+                .unwrap(),
+                0
+            );
+
+            let w1: [u32; 3] = [10, 20, 30];
+            let w2: [u32; 3] = [10, 20, 30];
+            let w3: [u32; 3] = [10, 99, 30];
+            assert_eq!(
+                gpurustc_codegen::jit_exec_i64(
+                    &res_x86,
+                    "slice_u32_ne",
+                    &[w1.as_ptr() as i64, 3, w2.as_ptr() as i64, 3]
+                )
+                .unwrap(),
+                0
+            );
+            assert_eq!(
+                gpurustc_codegen::jit_exec_i64(
+                    &res_x86,
+                    "slice_u32_ne",
+                    &[w1.as_ptr() as i64, 3, w3.as_ptr() as i64, 3]
+                )
+                .unwrap(),
+                1
+            );
         }
     }
 }
