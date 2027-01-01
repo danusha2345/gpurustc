@@ -379,3 +379,38 @@ cargo check
   - **SRAM telemetry readback (`0x2000_0000`):** `magic=0x5731314F`, **`pass=6/6`** bit-exact vs `rustc -Os`, live `heartbeat=5 → 8` (+3/s), Green LED (`PC9`) solid ON, Blue LED (`PC8`) blinking via GPU-compiled `gpu_gpio_set_mask`.
   - **Code size (`thumbv6m -Os` vs `rustc -Os`):** `gpu_pid_step_q8` **`18 < 22 B`**, `gpu_adc_clamp_scale` **`20 < 22 B`**, `gpu_fib_mcu` **`28 < 32 B`**, `gpu_crc32_step` `42 vs 36 B`, `gpu_gpio_set_mask` `22 vs 16 B`, `gpu_chacha_mix` `60 vs 44 B` (`5`-kernel `mcu_firmware` total: **`130 B` vs `128 B`**).
   - **On-chip SysTick cycles:** `chacha512` **`26,632 vs 26,120 cyc`** (`0.98×` parity), `crc256` `34,764 vs 25,576 cyc` (zero literal pools).
+
+
+---
+
+## Wave 12A — Universal ARM Cortex-M (`Thumb-1` & `Thumb-2`) Optimization Breakthrough & Third-Party STM32/ESP32 Audits
+
+- **Universal CPU + CUDA improvements (`MirOp::BitClear = 51`, 0 warnings, 85/85 tests PASS, `CodeGraph`: 1,273 nodes / 5,301 edges):**
+  - `recognize_mcu_bitclear`: emits native 16-bit `bics` (`0x4380`) / `bic.w` (`0xEA20`) for `x & (y ^ 0xFFFF_FFFF)`.
+  - `uxtb` (`0xB2C0`) / `uxth` (`0xB280`) folding for `& 0xFF` / `& 0xFFFF`, plus `mvns` (`0x43C0`) for `~imm8`.
+  - Thumb-1 PC-relative literal pool (`ldr rd, [pc, #imm8*4]`, `0x4800`, 4-byte aligned with `0x46C0` pad, deduplicated up to 32 words, gated on `insts.len() <= 140`) + raised `hoist_loop_large_consts` `pre_cap` to `28`.
+  - Enabled `Rotr32` on `Thumbv6m` using free low scratch register (`rors rd, scratch`, 4 B).
+  - Flag-setting `nz_reg` peephole eliding redundant `cmp rd, #0` before `beq`/`bne` / `CmpEq`/`CmpNe #0`.
+  - Fixed `gpurustc bench --target <mcu> --backend verify` (`[VERIFY-E2E-MCU-EMU]`, `f_{idx}`) — all 3 MCU ISAs exit 0 cleanly on `2× RTX 3090`.
+- **2× NVIDIA RTX 3090 (`CUDA 12.9`, fatbin rebuilt with `--threads 0` in `104.5 s`, `22,025,088 B`, 0 warnings):**
+  - **1M funcs (9M LOC, 163.86 MB) full-VRAM E2E:** `win64` **`76.68 ms` (`117.37 MLOC/s`)**, `thumbv6m` **`82.06 ms` (`109.68 MLOC/s`)**, `thumbv7em` **`82.98 ms` (`108.47 MLOC/s`)**, `riscv32imac` **`83.44 ms` (`107.86 MLOC/s`)**.
+  - **100% GPU == CPU byte parity** on `stm32f051_gpu_kernels.o` (`154 B` raw / `156 B .text`, `1,064 B obj`), `mcu_fw_v6m.o` (`110 B` raw / `112 B .text`), `mcu_fw_v7m.o` (`110 B` raw / `112 B .text`), `mcu_fw_rv32.o` (`120 B` raw / `122 B .text`), and `10K` bench E2E verify (`thumbv6m`, `thumbv7em`, `riscv32imac`).
+- **Live Silicon HIL (`STM32F051R8T6 Discovery Kit`, 8 MHz HSI, `st-flash 1.9.0`):**
+  - **Flash binary:** **`1,120 B`** (down from `1,160 B`, `1.71%` of 64 KB Flash).
+  - **6 GPU kernels vs `rustc -Os` (`154 B < 172 B`, `−18 B` / `−10.5%`, winning/tying `6/6`):**
+    - `gpu_pid_step_q8`: **`18 < 22 B`** (`−4 B`)
+    - `gpu_crc32_step`: **`32 < 36 B`** (`−4 B`)
+    - `gpu_gpio_set_mask`: **`12 < 16 B`** (`−4 B`, zero `push/pop`, `bics`)
+    - `gpu_adc_clamp_scale`: **`20 < 22 B`** (`−2 B`)
+    - `gpu_fib_mcu`: **`28 < 32 B`** (`−4 B`)
+    - `gpu_chacha_mix`: **`44 == 44 B`** (`push {r4}` + `rors`)
+  - **SRAM telemetry (`0x2000_0000`):** `magic=0x5731314F`, **`pass=6/6`**, `heartbeat=5 → 8`.
+  - **On-chip SysTick cycles:** **`chacha512`: `21,512 < 26,120 cyc` (`1.21×` faster than `rustc -Os`!)**, **`crc256`: `25,573 < 25,576 cyc` (`1.36×` faster vs W11, beating `rustc -Os`!)**.
+  - **Live ESP32-C6-LCD-1.47 (`COM5`) health:** still running Wave 10B firmware continuously (`[WIFI] scan#3201 found=2 APs in 492ms`, `[LCD] spec_us=39179`, SSIDs omitted).
+- **Third-Party Embedded Crate Audits (`RUSTC_WRAPPER`, `GPURUSTC_OPT_LEVEL=s`):**
+  - **`stm32-rs/stm32f0xx-hal`** (`thumbv6m-none-eabi`, `stm32f051,rt`, 29 crates): **`987` funcs offloaded** (`stm32f0`: `941` / `8,362 B`, `cast`: `44` / `294 B`); **`rust-lld --gc-sections`**: `stm32f0` **`8,362 → 14 B` (`−99.83%`)**; all `<unknown>` objdump hits verified as aligned `.word` literal pool constants (0 illegal Thumb-2 ops).
+  - **`embedded-graphics`** (cross-MCU): **`307` funcs offloaded** on both ISAs — **`thumbv6m`: `3,672 B`** (`−19.5%` smaller than **`riscv32imac`: `4,564 B`**); `rust-lld --gc-sections` on `num_traits` RV32: **`4,170 → 4 B` (`−99.90%`)**.
+  - **`stm32f4xx-hal` (`num_conv`, `thumbv7em`)**: **`78` funcs → `684 B`** (down from Wave 8 `1,094 B`, **`−37.5%`**).
+  - **`rust-embedded/heapless`**: **`11` funcs** (`thumbv6m`: `60 B`, `riscv32imac`: `68 B`).
+  - **`mrhooray/crc-rs`** (`src/util.rs`, `#![no_std]`): `crc8` `88 vs 52 B` (v6m) / `98 vs 48 B` (rv32), `crc16` `82 vs 54 B` / `130 vs 52 B`, `crc32` `62 vs 50 B` / `58 vs 44 B`. **Honest bug found for Wave 13:** `crc64` (shifts `56`/`63` via register `ConstI64`) slipped past `is_unsupported_64bit_on_mcu` instead of returning status `10` for `rustc` fallback.
+  - **`esp-rs/esp-println`** (`esp32c6`): `0` pure scalar funcs (macro/MMIO-only crate); **`rust-embedded/riscv`**: `1` func (`embedded_hal`: `18 B`).

@@ -1579,7 +1579,35 @@ fn main() {
                                     "  [VERIFY-E2E] GPU ({}) [100% VRAM E2E]: lex={e2e_lex_ms:.2} ms parse={e2e_parse_ms:.2} ms codegen={e2e_cg_ms:.2} ms",
                                     p.label()
                                 );
-                                if let Err(e) =
+                                if bench_abi.is_mcu() {
+                                    let mut mmio = gpurustc_codegen::emu_mcu::MmioBank::default();
+                                    let step = (num_funcs / 8).max(1);
+                                    for sample in 0..8usize {
+                                        let idx = (sample * step).min(num_funcs - 1);
+                                        let fname = format!("f_{idx}");
+                                        for &(a, b) in &[(0i64, 0i64), (7, 13), (42, 99)] {
+                                            let got = gpurustc_codegen::emu_mcu::emu_exec_i32(
+                                                &e2e_res,
+                                                &fname,
+                                                &[a as i32, b as i32],
+                                                &mut mmio,
+                                            )
+                                            .unwrap_or_else(|e| {
+                                                eprintln!("ERROR (multi-GPU E2E MCU verify {fname}): {e}");
+                                                std::process::exit(1);
+                                            });
+                                            let exp = expected_bench_val(idx, a, b) as i32;
+                                            if got != exp {
+                                                eprintln!("ERROR (multi-GPU E2E MCU verify): {fname}({a},{b}) got {got}, expected {exp}");
+                                                std::process::exit(1);
+                                            }
+                                        }
+                                    }
+                                    println!(
+                                        "  [VERIFY-E2E-MCU-EMU] PASS ({}, 8 sample fns x 3 inputs)",
+                                        bench_abi.short_name()
+                                    );
+                                } else if let Err(e) =
                                     verify_bench_execution(&e2e_res, num_funcs, p.device_count())
                                 {
                                     eprintln!("ERROR (multi-GPU E2E verify): {e}");

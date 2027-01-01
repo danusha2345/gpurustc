@@ -83,7 +83,14 @@ fn emit_movt(buf: &mut Vec<u8>, rd: u8, imm16: u16) {
 }
 
 #[inline]
-fn emit_li32_v6m(buf: &mut Vec<u8>, rd: u8, val: u32) {
+fn emit_li32_v6m(
+    buf: &mut Vec<u8>,
+    rd: u8,
+    val: u32,
+    lit_vals: &mut Vec<u32>,
+    lit_fixups: &mut Vec<(usize, usize, u8)>,
+    allow_lit_pool: bool,
+) {
     if val <= 255 {
         emit_u16(buf, 0x2000 | ((rd as u16) << 8) | (val as u16));
         return;
@@ -94,11 +101,34 @@ fn emit_li32_v6m(buf: &mut Vec<u8>, rd: u8, val: u32) {
         emit_u16(buf, 0x4240 | ((rd as u16) << 3) | (rd as u16));
         return;
     }
+    let inv = !val;
+    if inv <= 255 {
+        emit_u16(buf, 0x2000 | ((rd as u16) << 8) | (inv as u16));
+        emit_u16(buf, 0x43C0 | ((rd as u16) << 3) | (rd as u16)); // mvns rd, rd
+        return;
+    }
     let tz = val.trailing_zeros();
     if tz > 0 && tz < 32 && (val >> tz) <= 255 {
         emit_u16(buf, 0x2000 | ((rd as u16) << 8) | ((val >> tz) as u16));
         emit_u16(buf, ((tz as u16) << 6) | ((rd as u16) << 3) | (rd as u16));
         return;
+    }
+    if allow_lit_pool && lit_fixups.len() < 64 {
+        let existing = lit_vals.iter().position(|&v| v == val);
+        let idx_opt = if let Some(i) = existing {
+            Some(i)
+        } else if lit_vals.len() < 32 {
+            let i = lit_vals.len();
+            lit_vals.push(val);
+            Some(i)
+        } else {
+            None
+        };
+        if let Some(lit_idx) = idx_opt {
+            lit_fixups.push((buf.len(), lit_idx, rd));
+            emit_u16(buf, 0x4800 | ((rd as u16) << 8)); // ldr rd, [pc, #imm8*4]
+            return;
+        }
     }
     let top: i32 = if (val >> 24) != 0 {
         3
@@ -121,11 +151,7 @@ fn emit_li32_v6m(buf: &mut Vec<u8>, rd: u8, val: u32) {
 }
 
 #[inline]
-fn emit_li32(buf: &mut Vec<u8>, rd: u8, val: u32, is_v6m: bool) {
-    if is_v6m {
-        emit_li32_v6m(buf, rd, val);
-        return;
-    }
+fn emit_li32(buf: &mut Vec<u8>, rd: u8, val: u32) {
     if val <= 255 && rd < 8 {
         // movs rd, #imm8 (16-bit)
         emit_u16(buf, 0x2000 | ((rd as u16) << 8) | (val as u16));
@@ -204,7 +230,7 @@ fn emit_add_ri(buf: &mut Vec<u8>, rd: u8, rn: u8, imm: i32) {
             return;
         }
     }
-    emit_li32(buf, R12, imm as u32, false);
+    emit_li32(buf, R12, imm as u32);
     emit_add_rr(buf, rd, rn, R12);
 }
 
@@ -297,19 +323,28 @@ fn emit_shift_imm(buf: &mut Vec<u8>, t1_op: u16, t2_op_hi: u16, rd: u8, rn: u8, 
         // lsls/lsrs/asrs rd, rn, #imm5 (16-bit T1)
         emit_u16(buf, t1_op | ((sh as u16) << 6) | ((rn as u16) << 3) | (rd as u16));
     } else {
-        emit_li32(buf, R12, sh as u32, false);
+        emit_li32(buf, R12, sh as u32);
         emit_shift_rr(buf, 0, t2_op_hi, rd, rn, R12, false);
     }
 }
 
 #[inline]
-fn emit_ror_imm(buf: &mut Vec<u8>, rd: u8, rm: u8, imm5: u8, is_v6m: bool) {
+fn emit_ror_imm(buf: &mut Vec<u8>, rd: u8, rm: u8, imm5: u8, is_v6m: bool, v6m_scratch: i8) {
     let sh = imm5 & 31;
     if sh == 0 {
         emit_mov_rr(buf, rd, rm);
         return;
     }
     if is_v6m {
+        if v6m_scratch >= 0 && v6m_scratch as u8 != rd && v6m_scratch as u8 != rm {
+            let sc = v6m_scratch as u8;
+            if rd != rm {
+                emit_mov_rr(buf, rd, rm);
+            }
+            emit_u16(buf, 0x2000 | ((sc as u16) << 8) | (sh as u16));
+            emit_u16(buf, 0x41C0 | ((sc as u16) << 3) | (rd as u16)); // rors rd, sc
+            return;
+        }
         let tmp = if rd == 0 { 1u8 } else { 0u8 };
         if rd != rm {
             emit_mov_rr(buf, rd, rm);
@@ -348,7 +383,7 @@ fn emit_ldr_sp(buf: &mut Vec<u8>, rt: u8, off: i32, is_v6m: bool) {
     if (0..=4095).contains(&off) {
         emit_t32(buf, 0xF8D0 | SP as u16, ((rt as u16) << 12) | (off as u16));
     } else {
-        emit_li32(buf, R12, off as u32, false);
+        emit_li32(buf, R12, off as u32);
         emit_add_rr(buf, R12, SP, R12);
         emit_t32(buf, 0xF8D0 | R12 as u16, (rt as u16) << 12);
     }
@@ -363,7 +398,7 @@ fn emit_str_sp(buf: &mut Vec<u8>, rt: u8, off: i32, is_v6m: bool) {
     if (0..=4095).contains(&off) {
         emit_t32(buf, 0xF8C0 | SP as u16, ((rt as u16) << 12) | (off as u16));
     } else {
-        emit_li32(buf, R12, off as u32, false);
+        emit_li32(buf, R12, off as u32);
         emit_add_rr(buf, R12, SP, R12);
         emit_t32(buf, 0xF8C0 | R12 as u16, (rt as u16) << 12);
     }
@@ -406,7 +441,7 @@ fn emit_sub_sp(buf: &mut Vec<u8>, bytes: i32, is_v6m: bool) {
             rem -= chunk;
         }
     } else {
-        emit_li32(buf, R12, bytes as u32, false);
+        emit_li32(buf, R12, bytes as u32);
         emit_sub_rr(buf, SP, SP, R12);
     }
 }
@@ -426,7 +461,7 @@ fn emit_add_sp(buf: &mut Vec<u8>, bytes: i32, is_v6m: bool) {
             rem -= chunk;
         }
     } else {
-        emit_li32(buf, R12, bytes as u32, false);
+        emit_li32(buf, R12, bytes as u32);
         emit_add_rr(buf, SP, SP, R12);
     }
 }
@@ -499,7 +534,14 @@ fn is_foldable_const_thumb(
     }
     match nxt.op {
         3 | 4 => (-255..=255).contains(&cur.imm),
-        8 | 9 | 10 => !is_v6m && (0..=255).contains(&cur.imm),
+        8 => {
+            if is_v6m {
+                cur.imm == 0xFF || cur.imm == 0xFFFF
+            } else {
+                (0..=255).contains(&cur.imm) || cur.imm == 0xFFFF
+            }
+        }
+        9 | 10 => !is_v6m && (0..=255).contains(&cur.imm),
         11 | 12 | 40 => (0..=31).contains(&cur.imm),
         14..=19 | 46..=49 => (0..=255).contains(&cur.imm),
         _ => false,
@@ -530,6 +572,7 @@ struct ThumbRegAlloc {
     has_call: bool,
     leaf_low_mode: bool,
     is_v6m: bool,
+    v6m_rotr_scratch: i8,
     n_spills_tracked: i32,
     spill_bytes: i32,
 }
@@ -581,7 +624,7 @@ impl ThumbRegAlloc {
                     bump(&mut reg_uses, &mut reg_score, inst.lhs, w);
                     bump(&mut reg_uses, &mut reg_score, inst.rhs, w);
                 }
-                3..=12 | 14..=19 | 40 | 44..=49 => {
+                3..=12 | 14..=19 | 40 | 44..=49 | 51 => {
                     bump(&mut reg_uses, &mut reg_score, inst.dst, w);
                     bump(&mut reg_uses, &mut reg_score, inst.lhs, w);
                     bump(&mut reg_uses, &mut reg_score, inst.rhs, w);
@@ -691,6 +734,33 @@ impl ThumbRegAlloc {
             }
         }
 
+        let mut v6m_rotr_scratch: i8 = -1;
+        if is_v6m {
+            let n_rotr = insts.iter().filter(|i| i.op == MirOp::Rotr32 as u16).count();
+            if n_rotr > 0 {
+                if !leaf_low_mode {
+                    v6m_rotr_scratch = 1;
+                } else {
+                    for p in 0..4usize {
+                        if !phys_taken[p] {
+                            v6m_rotr_scratch = p as i8;
+                            break;
+                        }
+                    }
+                    if v6m_rotr_scratch < 0 && n_rotr >= 2 {
+                        for p in 4..8usize {
+                            if !phys_taken[p] {
+                                saved_mask |= 1u16 << p;
+                                n_saved += 1;
+                                v6m_rotr_scratch = p as i8;
+                                break;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
         let mut n_spills_tracked = 0i32;
         for r in 0..MCU_MAX_REGS {
             if vreg_phys[r] == -1 && reg_uses[r] > 0 && !skip_reg[r] {
@@ -722,6 +792,7 @@ impl ThumbRegAlloc {
             has_call,
             leaf_low_mode,
             is_v6m,
+            v6m_rotr_scratch,
             n_spills_tracked,
             spill_bytes,
         }
@@ -894,9 +965,13 @@ pub fn emit_function_thumb_with_relocs(
     let mut b_fixups: Vec<(usize, usize)> = Vec::new();
     let mut bcn_fixups: Vec<(usize, usize, u8)> = Vec::new();
     let mut bn_fixups: Vec<(usize, usize)> = Vec::new();
+    let mut lit_vals: Vec<u32> = Vec::new();
+    let mut lit_fixups: Vec<(usize, usize, u8)> = Vec::new();
+    let allow_lit_pool = is_v6m && insts.len() <= 140;
     let mut call_relocs: Vec<CallReloc> = Vec::new();
     let mut has_folded_imm = false;
     let mut folded_imm = 0i64;
+    let mut nz_reg: i8 = -1;
 
     let mut seen_non_entry = false;
     let mut k = 0usize;
@@ -911,6 +986,8 @@ pub fn emit_function_thumb_with_relocs(
         let use_imm = has_folded_imm;
         let imm_val = folded_imm;
         has_folded_imm = false;
+        let prev_nz = nz_reg;
+        nz_reg = -1;
 
         if inst.op == MirOp::Label as u16
             || inst.op == MirOp::Jmp as u16
@@ -958,13 +1035,21 @@ pub fn emit_function_thumb_with_relocs(
                     && insts[k + 1].op == MirOp::Ret as u16
                     && insts[k + 1].lhs == inst.dst
                 {
-                    emit_li32(&mut out, R0, inst.imm as u32, is_v6m);
+                    if is_v6m {
+                        emit_li32_v6m(&mut out, R0, inst.imm as u32, &mut lit_vals, &mut lit_fixups, allow_lit_pool);
+                    } else {
+                        emit_li32(&mut out, R0, inst.imm as u32);
+                    }
                     emit_u16(&mut out, 0x4770);
                     k += 2;
                     continue;
                 }
                 let d = ra.dst_reg(inst.dst);
-                emit_li32(&mut out, d, inst.imm as u32, is_v6m);
+                if is_v6m {
+                    emit_li32_v6m(&mut out, d, inst.imm as u32, &mut lit_vals, &mut lit_fixups, allow_lit_pool);
+                } else {
+                    emit_li32(&mut out, d, inst.imm as u32);
+                }
                 if ra.phys(inst.dst) < 0 {
                     emit_str_sp(&mut out, d, ra.spill_disp(inst.dst), is_v6m);
                 }
@@ -1001,12 +1086,21 @@ pub fn emit_function_thumb_with_relocs(
                         -(imm_val as i32)
                     };
                     emit_add_ri(&mut out, d, l, iv);
+                    if ra.phys(inst.dst) >= 0 && d < 8 && l < 8 && iv != 0 {
+                        nz_reg = d as i8;
+                    }
                 } else {
                     let r = ra.resolve_read(&mut out, R1, inst.rhs);
                     if x == MirOp::Add as u16 {
                         emit_add_rr(&mut out, d, l, r);
+                        if ra.phys(inst.dst) >= 0 && d < 8 && l < 8 && r < 8 && d != l && d != r {
+                            nz_reg = d as i8;
+                        }
                     } else {
                         emit_sub_rr(&mut out, d, l, r);
+                        if ra.phys(inst.dst) >= 0 && d < 8 && l < 8 && r < 8 {
+                            nz_reg = d as i8;
+                        }
                     }
                 }
                 if ra.phys(inst.dst) < 0 {
@@ -1027,7 +1121,11 @@ pub fn emit_function_thumb_with_relocs(
                     } else {
                         (0x1000u16, 0xFA40u16)
                     };
-                    emit_shift_imm(&mut out, t1_op, t2_hi, d, l, (imm_val as u8) & 31);
+                    let sh = (imm_val as u8) & 31;
+                    emit_shift_imm(&mut out, t1_op, t2_hi, d, l, sh);
+                    if ra.phys(inst.dst) >= 0 && d < 8 && l < 8 && sh != 0 {
+                        nz_reg = d as i8;
+                    }
                 } else {
                     let r = ra.resolve_read(&mut out, R1, inst.rhs);
                     let (t1_rr, hi) = if x == MirOp::Shl as u16 {
@@ -1050,19 +1148,34 @@ pub fn emit_function_thumb_with_relocs(
                 || x == MirOp::RemU as u16
                 || x == MirOp::BitAnd as u16
                 || x == MirOp::BitOr as u16
-                || x == MirOp::BitXor as u16 =>
+                || x == MirOp::BitXor as u16
+                || x == MirOp::BitClear as u16 =>
             {
                 let d = ra.dst_reg(inst.dst);
                 let l = ra.resolve_read(&mut out, R0, inst.lhs);
                 if use_imm && (x == MirOp::BitAnd as u16 || x == MirOp::BitOr as u16 || x == MirOp::BitXor as u16) {
-                    let hi = if x == MirOp::BitAnd as u16 {
-                        0xF000u16 // and.w rd, rn, #imm8
-                    } else if x == MirOp::BitOr as u16 {
-                        0xF040u16 // orr.w rd, rn, #imm8
+                    if x == MirOp::BitAnd as u16 && imm_val == 0xFF {
+                        if d < 8 && l < 8 {
+                            emit_u16(&mut out, 0xB2C0 | ((l as u16) << 3) | (d as u16)); // uxtb
+                        } else {
+                            emit_t32(&mut out, 0xFA5F, 0xF080 | ((d as u16) << 8) | (l as u16)); // uxtb.w
+                        }
+                    } else if x == MirOp::BitAnd as u16 && imm_val == 0xFFFF {
+                        if d < 8 && l < 8 {
+                            emit_u16(&mut out, 0xB280 | ((l as u16) << 3) | (d as u16)); // uxth
+                        } else {
+                            emit_t32(&mut out, 0xFA1F, 0xF080 | ((d as u16) << 8) | (l as u16)); // uxth.w
+                        }
                     } else {
-                        0xF080u16 // eor.w rd, rn, #imm8
-                    };
-                    emit_t32(&mut out, hi | l as u16, ((d as u16) << 8) | ((imm_val as u16) & 0xFF));
+                        let hi = if x == MirOp::BitAnd as u16 {
+                            0xF000u16 // and.w rd, rn, #imm8
+                        } else if x == MirOp::BitOr as u16 {
+                            0xF040u16 // orr.w rd, rn, #imm8
+                        } else {
+                            0xF080u16 // eor.w rd, rn, #imm8
+                        };
+                        emit_t32(&mut out, hi | l as u16, ((d as u16) << 8) | ((imm_val as u16) & 0xFF));
+                    }
                 } else {
                     let r = ra.resolve_read(&mut out, R1, inst.rhs);
                     match x {
@@ -1079,11 +1192,47 @@ pub fn emit_function_thumb_with_relocs(
                         }
                         o if o == MirOp::BitAnd as u16 => {
                             emit_comm_logic_t1(&mut out, 0x4000, 0xEA00, d, l, r);
+                            if ra.phys(inst.dst) >= 0 && d < 8 && l < 8 && r < 8 {
+                                nz_reg = d as i8;
+                            }
                         }
                         o if o == MirOp::BitOr as u16 => {
                             emit_comm_logic_t1(&mut out, 0x4300, 0xEA40, d, l, r);
+                            if ra.phys(inst.dst) >= 0 && d < 8 && l < 8 && r < 8 {
+                                nz_reg = d as i8;
+                            }
                         }
-                        _ => emit_comm_logic_t1(&mut out, 0x4040, 0xEA80, d, l, r),
+                        o if o == MirOp::BitClear as u16 => {
+                            if d < 8 && l < 8 && r < 8 {
+                                if d == l {
+                                    emit_u16(&mut out, 0x4380 | ((r as u16) << 3) | (d as u16)); // bics
+                                    if ra.phys(inst.dst) >= 0 {
+                                        nz_reg = d as i8;
+                                    }
+                                } else if d != r {
+                                    emit_mov_rr(&mut out, d, l);
+                                    emit_u16(&mut out, 0x4380 | ((r as u16) << 3) | (d as u16)); // bics
+                                    if ra.phys(inst.dst) >= 0 {
+                                        nz_reg = d as i8;
+                                    }
+                                } else if is_v6m {
+                                    emit_mov_rr(&mut out, R12, l);
+                                    emit_u16(&mut out, 0x4380 | ((d as u16) << 3) | (l as u16));
+                                    emit_mov_rr(&mut out, d, l);
+                                    emit_mov_rr(&mut out, l, R12);
+                                } else {
+                                    emit_t32(&mut out, 0xEA20 | l as u16, ((d as u16) << 8) | r as u16); // bic.w
+                                }
+                            } else {
+                                emit_t32(&mut out, 0xEA20 | l as u16, ((d as u16) << 8) | r as u16); // bic.w
+                            }
+                        }
+                        _ => {
+                            emit_comm_logic_t1(&mut out, 0x4040, 0xEA80, d, l, r);
+                            if ra.phys(inst.dst) >= 0 && d < 8 && l < 8 && r < 8 {
+                                nz_reg = d as i8;
+                            }
+                        }
                     }
                 }
                 if ra.phys(inst.dst) < 0 {
@@ -1094,7 +1243,7 @@ pub fn emit_function_thumb_with_relocs(
                 let sh = (inst.imm as u8) & 31;
                 let d = ra.dst_reg(inst.dst);
                 let l = ra.resolve_read(&mut out, R0, inst.lhs);
-                emit_ror_imm(&mut out, d, l, sh, is_v6m);
+                emit_ror_imm(&mut out, d, l, sh, is_v6m, ra.v6m_rotr_scratch);
                 if ra.phys(inst.dst) < 0 {
                     emit_str_sp(&mut out, d, ra.spill_disp(inst.dst), is_v6m);
                 }
@@ -1103,6 +1252,9 @@ pub fn emit_function_thumb_with_relocs(
                 let d = ra.dst_reg(inst.dst);
                 let l = ra.resolve_read(&mut out, R0, inst.lhs);
                 emit_rsb_zero(&mut out, d, l);
+                if ra.phys(inst.dst) >= 0 && d < 8 && l < 8 {
+                    nz_reg = d as i8;
+                }
                 if ra.phys(inst.dst) < 0 {
                     emit_str_sp(&mut out, d, ra.spill_disp(inst.dst), is_v6m);
                 }
@@ -1167,7 +1319,13 @@ pub fn emit_function_thumb_with_relocs(
             {
                 let l = ra.resolve_read(&mut out, R0, inst.lhs);
                 if use_imm {
-                    emit_cmp_imm8(&mut out, l, imm_val as u8);
+                    let skip_cmp = (x == MirOp::CmpEq as u16 || x == MirOp::CmpNe as u16)
+                        && imm_val == 0
+                        && ra.phys(inst.lhs) >= 0
+                        && l as i8 == prev_nz;
+                    if !skip_cmp {
+                        emit_cmp_imm8(&mut out, l, imm_val as u8);
+                    }
                 } else {
                     let r = ra.resolve_read(&mut out, R1, inst.rhs);
                     emit_cmp_rr(&mut out, l, r);
@@ -1307,7 +1465,9 @@ pub fn emit_function_thumb_with_relocs(
             x if x == MirOp::BrIfZero as u16 => {
                 let lbl = inst.imm as usize;
                 let l = ra.resolve_read(&mut out, R0, inst.lhs);
-                emit_cmp_imm8(&mut out, l, 0);
+                if !(ra.phys(inst.lhs) >= 0 && l as i8 == prev_nz) {
+                    emit_cmp_imm8(&mut out, l, 0);
+                }
                 if lbl < MAX_LABELS {
                     if label_seen[lbl] {
                         let rel = (label_pos[lbl] as i64) - (out.len() as i64 + 4);
@@ -1419,6 +1579,24 @@ pub fn emit_function_thumb_with_relocs(
         let (hw1, hw2) = encode_b_w_or_bl(rel as i32, false);
         out[patch..patch + 2].copy_from_slice(&hw1.to_le_bytes());
         out[patch + 2..patch + 4].copy_from_slice(&hw2.to_le_bytes());
+    }
+    if is_v6m && !lit_vals.is_empty() {
+        if (out.len() & 3) != 0 {
+            emit_u16(&mut out, 0x46C0); // mov r8, r8 (2-byte literal pool alignment)
+        }
+        let pool_base = out.len();
+        for &v in &lit_vals {
+            out.extend_from_slice(&v.to_le_bytes());
+        }
+        for (patch, lit_idx, rd) in lit_fixups {
+            let pc_aligned = (patch + 4) & !3;
+            let disp = (pool_base + lit_idx * 4) as i64 - pc_aligned as i64;
+            if disp < 0 || (disp & 3) != 0 || (disp >> 2) > 255 {
+                return Err((5, format!("Thumb-1 literal pool offset out of range: {disp}")));
+            }
+            let hw = 0x4800 | ((rd as u16) << 8) | ((disp >> 2) as u16);
+            out[patch..patch + 2].copy_from_slice(&hw.to_le_bytes());
+        }
     }
 
     Ok((out, call_relocs))

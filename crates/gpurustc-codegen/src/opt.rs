@@ -32,6 +32,7 @@ fn is_pure_op(op: u16) -> bool {
         || op == MirOp::ShrU as u16
         || op == MirOp::Rotr32 as u16
         || (op >= MirOp::CmpLtU as u16 && op <= MirOp::CmpGeU as u16)
+        || op == MirOp::BitClear as u16
 }
 
 #[inline]
@@ -54,6 +55,7 @@ fn is_cse_eligible(op: u16) -> bool {
         || op == MirOp::ShrU as u16
         || op == MirOp::Rotr32 as u16
         || (op >= MirOp::CmpLtU as u16 && op <= MirOp::CmpGeU as u16)
+        || op == MirOp::BitClear as u16
 }
 
 #[inline]
@@ -99,6 +101,7 @@ fn for_each_read_reg(inst: &MirInst, mut f: impl FnMut(u16)) {
         || op == MirOp::FCmpLt64 as u16
         || op == MirOp::ShrU as u16
         || (op >= MirOp::DivU as u16 && op <= MirOp::CmpGeU as u16)
+        || op == MirOp::BitClear as u16
     {
         f(inst.lhs);
         f(inst.rhs);
@@ -134,6 +137,7 @@ fn remap_read_regs(inst: &mut MirInst, mut f: impl FnMut(u16) -> u16) {
         || op == MirOp::FCmpLt64 as u16
         || op == MirOp::ShrU as u16
         || (op >= MirOp::DivU as u16 && op <= MirOp::CmpGeU as u16)
+        || op == MirOp::BitClear as u16
     {
         inst.lhs = f(inst.lhs);
         inst.rhs = f(inst.rhs);
@@ -310,8 +314,9 @@ pub fn strip_64bit_norm_for_mcu_abi(module: &mut MirModule, abi: TargetAbi) {
         coalesce_dead_copies(&mut fi, next_reg);
         normalize_counted_loops(&mut fi, &mut next_reg);
         hoist_diamond_common_prefix(&mut fi);
-        if !is_v6m {
-            recognize_mcu_rotr32(&mut fi, next_reg);
+        recognize_mcu_rotr32(&mut fi, next_reg);
+        if is_thumb {
+            recognize_mcu_bitclear(&mut fi, next_reg);
         }
         fold_signed_range_checks(&mut fi, &mut next_reg, is_thumb);
         fold_leaf_tail_returns(&mut fi, is_thumb);
@@ -891,6 +896,20 @@ fn opt_local_pass(src_slice: &[MirInst], next_reg: &mut usize, enable_o2: bool) 
                     _ => {}
                 }
             }
+            x if x == MirOp::BitClear as u16 => match (cl, cr) {
+                (Some(a), Some(b)) => folded_const = Some(a & !b),
+                (_, Some(0)) => {
+                    simplified_copy = Some(inst.lhs);
+                    result_non_neg = lhs_nn;
+                }
+                (_, Some(-1)) => folded_const = Some(0),
+                _ if inst.lhs == inst.rhs => folded_const = Some(0),
+                _ => {
+                    if lhs_nn {
+                        result_non_neg = true;
+                    }
+                }
+            },
             x if x == MirOp::BitOr as u16 => match (cl, cr) {
                 (Some(a), Some(b)) => folded_const = Some(a | b),
                 (_, Some(0)) => {
@@ -1743,10 +1762,14 @@ fn is_mcu_foldable_const_for_op(next_op: u16, imm: i64, is_thumb: bool, is_v6m: 
     if is_thumb {
         match next_op {
             x if x == MirOp::Add as u16 || x == MirOp::Sub as u16 => (-255..=255).contains(&imm),
-            x if x == MirOp::BitAnd as u16
-                || x == MirOp::BitOr as u16
-                || x == MirOp::BitXor as u16 =>
-            {
+            x if x == MirOp::BitAnd as u16 => {
+                if is_v6m {
+                    imm == 0xFF || imm == 0xFFFF
+                } else {
+                    (0..=255).contains(&imm) || imm == 0xFFFF
+                }
+            }
+            x if x == MirOp::BitOr as u16 || x == MirOp::BitXor as u16 => {
                 !is_v6m && (0..=255).contains(&imm)
             }
             x if x == MirOp::Shl as u16
@@ -2220,6 +2243,75 @@ fn hoist_diamond_common_prefix(insts: &mut Vec<MirInst>) {
     }
 }
 
+/// Recognize `x & (y ^ 0xFFFF_FFFF)` (bitwise-NOT clear) within a basic block
+/// and emit `MirOp::BitClear(dst, x, y)` so ARM Cortex-M emits native `bics`/`bic.w`.
+fn recognize_mcu_bitclear(insts: &mut [MirInst], next_reg: usize) {
+    let nregs = max_reg_in(insts, 0).max(next_reg);
+    if nregs == 0 {
+        return;
+    }
+    let mut const_neg1 = vec![false; nregs];
+    let mut not_of: Vec<Option<u16>> = vec![None; nregs];
+    for inst in insts.iter_mut() {
+        let op = inst.op;
+        if op == MirOp::Nop as u16 {
+            continue;
+        }
+        if op == MirOp::Label as u16
+            || op == MirOp::Jmp as u16
+            || op == MirOp::BrIfZero as u16
+            || op == MirOp::Ret as u16
+            || op == MirOp::Call as u16
+        {
+            const_neg1.fill(false);
+            not_of.fill(None);
+            continue;
+        }
+        if op == MirOp::BitAnd as u16 {
+            let l = inst.lhs as usize;
+            let r = inst.rhs as usize;
+            if r < nregs {
+                if let Some(y) = not_of[r] {
+                    *inst = MirInst::new(MirOp::BitClear, inst.dst, inst.lhs, y, 0);
+                } else if l < nregs {
+                    if let Some(y) = not_of[l] {
+                        *inst = MirInst::new(MirOp::BitClear, inst.dst, inst.rhs, y, 0);
+                    }
+                }
+            } else if l < nregs {
+                if let Some(y) = not_of[l] {
+                    *inst = MirInst::new(MirOp::BitClear, inst.dst, inst.rhs, y, 0);
+                }
+            }
+        }
+        let d = inst.dst as usize;
+        if !writes_dst(inst.op) || d >= nregs {
+            continue;
+        }
+        let mut new_neg1 = false;
+        let mut new_not = None;
+        if inst.op == MirOp::ConstI64 as u16 && (inst.imm as u32) == 0xFFFF_FFFF {
+            new_neg1 = true;
+        } else if inst.op == MirOp::BitXor as u16 {
+            let l = inst.lhs as usize;
+            let r = inst.rhs as usize;
+            if r < nregs && const_neg1[r] {
+                new_not = Some(inst.lhs);
+            } else if l < nregs && const_neg1[l] {
+                new_not = Some(inst.rhs);
+            }
+        }
+        // Invalidate any stale not_of pointing at overwritten dst register
+        for slot in not_of.iter_mut() {
+            if *slot == Some(inst.dst) {
+                *slot = None;
+            }
+        }
+        const_neg1[d] = new_neg1;
+        not_of[d] = new_not;
+    }
+}
+
 /// Recognize `(x >>u k1) | (x << k2)` with `k1 + k2 == 32` directly on native
 /// 32-bit MCU registers (no `& 0xFFFF_FFFF` mask needed) and emit `MirOp::Rotr32`.
 fn recognize_mcu_rotr32(insts: &mut [MirInst], next_reg: usize) {
@@ -2531,7 +2623,7 @@ fn hoist_loop_large_consts(insts: &mut Vec<MirInst>, next_reg: usize, is_thumb: 
             }
         }
     }
-    let pre_cap = if is_thumb { 14usize } else { 20usize };
+    let pre_cap = 28usize;
     if distinct > pre_cap {
         return;
     }

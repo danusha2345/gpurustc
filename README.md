@@ -8,9 +8,9 @@ Targets **`x86-64`** (Win64 COFF / SysV ELF64), **RISC-V `RV32IMAC`** (ESP32-C3/
 
 ## Highlights
 
-- **100+ MLOC/s Multi-ISA Compilation:** Compiles **1M functions (9M LOC, 164 MB)** end-to-end in VRAM on `2× RTX 3090` in **`72–84 ms`** (**`125.1 MLOC/s`** `x86-64`, **`113.0 MLOC/s`** `Thumb-2`, **`112.2 MLOC/s`** `Thumb-1`, **`106.9 MLOC/s`** `RV32IMAC` — **`77×`–`90×` faster than CPU**).
-- **Smaller & Faster MCU Firmware than `rustc -Os`:** Universal `-Os` passes (RVC/Thumb-1, leaf zero-spill regalloc, countdown loops, diamond hoisting, per-fn `.text.<fn>` for `rust-lld --gc-sections`) beat `rustc -Os` on code size (**`120 < 128 B`** RV32, **`128 < 134 B`** Thumb-2, **`476 < 494 B`** on 9 ESP32-C6 kernels) and on-chip speed (**ESP32-C6** `3×JAL` `3,955 < 4,054 µs`, `ChaCha` `6,818 < 6,855 µs`).
-- **Verified on Live Silicon (HIL):** Running on real **Waveshare ESP32-C6-LCD-1.47** (Wi-Fi 6 + RTOS + ST7789 LCD, `9/9 PASS`) and **STM32F051R8T6 Discovery Kit** (ARM Cortex-M0, `1,160 B` Flash, `6/6 PASS`, live GPIO/SysTick telemetry).
+- **100+ MLOC/s Multi-ISA Compilation:** Compiles **1M functions (9M LOC, 164 MB)** end-to-end in VRAM on `2× RTX 3090` in **`76–83 ms`** (**`117.4 MLOC/s`** `x86-64`, **`109.7 MLOC/s`** `Thumb-1`, **`108.5 MLOC/s`** `Thumb-2`, **`107.9 MLOC/s`** `RV32IMAC` — **`78×`–`84×` faster than CPU**).
+- **Smaller & Faster MCU Firmware than `rustc -Os` on ALL 3 MCU ISAs:** Universal `-Os` passes (`bics`, `uxtb`/`uxth`, `mvns`, Thumb-1 PC-relative literal pool, `Rotr32`, `nz_reg` `cmp #0` elision, RVC/Thumb-1, per-fn `.text.<fn>` for `rust-lld --gc-sections`) beat `rustc -Os` **5/5 on code size** (**`110 < 128 B`** Thumb-1, **`110 < 134 B`** Thumb-2, **`120 < 128 B`** RV32, **`154 < 172 B`** STM32F051, **`476 < 494 B`** ESP32-C6) and **4/4 on live silicon speed** (**STM32F051** `chacha512` `21.5k < 26.1k cyc`, `crc256` `25,573 < 25,576 cyc`; **ESP32-C6** `3×JAL` `3,955 < 4,054 µs`, `ChaCha` `6,818 < 6,855 µs`).
+- **Verified on Live Silicon & Third-Party Crates:** Running live on **Waveshare ESP32-C6-LCD-1.47** (Wi-Fi 6 + RTOS + LCD, `9/9 PASS`, 3,200+ AP scans) and **STM32F051R8T6 Discovery Kit** (ARM Cortex-M0, **`1,120 B`** Flash, `6/6 PASS`). Audited via `RUSTC_WRAPPER` on **`stm32f0xx-hal`** (`987` funcs, GC `−99.83%`), **`embedded-graphics`** (`307` funcs, GC `−99.90%`), **`stm32f4xx-hal`**, **`heapless`**, and **`crc-rs`**.
 - **Drop-In `cargo` Plugin & Zero Runtime SDK:** Works with any Rust version (`stable`/`beta`/`nightly`) via `RUSTC_WRAPPER=gpurustc` + warm GPU daemon (`gpurustc daemon start`), dynamically loading official NVIDIA (`nvcuda.dll`/`libcuda.so.1`, `sm_75..sm_120`) or AMD ROCm/HIP (`amdhip64*.dll`/`libamdhip64.so`) drivers.
 
 ---
@@ -21,10 +21,10 @@ Targets **`x86-64`** (Win64 COFF / SysV ELF64), **RISC-V `RV32IMAC`** (ESP32-C3/
 
 | Target ISA | `1M` Funcs (9M LOC) | Throughput | `mcu_firmware` `-Os` vs `rustc -Os` | Live Silicon (HIL) |
 | --- | ---: | ---: | ---: | --- |
-| **`x86-64`** (Win64 / SysV) | **`71.96 ms`** | **`125.1 MLOC/s`** (`90×`) | `-O2` kernels **`1.51×`–`3.50×`** faster than `rustc -O0` | Win64 & Linux x64 JIT (`8/8 PASS`) |
-| **`ARMv7E-M`** (`thumbv7em`) | **`79.66 ms`** | **`113.0 MLOC/s`** (`81×`) | **`128 B` < `134 B`** (`−6 B` raw) | `stm32f4xx-hal` GC `−99.55%` |
-| **`ARMv6-M`** (`thumbv6m`) | **`80.19 ms`** | **`112.2 MLOC/s`** (`81×`) | **`130 B` vs `128 B`** (beats `rustc -Os` on 3/5 fns) | **STM32F051R8T6** (`6/6 PASS`, `1,160 B` bin) |
-| **`RV32IMAC`** (`riscv32imac`) | **`84.20 ms`** | **`106.9 MLOC/s`** (`77×`) | **`120 B` < `128 B`** (`−8 B` raw) | **ESP32-C6-LCD-1.47** (`9/9 PASS`, faster on-chip) |
+| **`x86-64`** (Win64 / SysV) | **`76.68 ms`** | **`117.4 MLOC/s`** (`84×`) | `-O2` kernels **`1.51×`–`3.50×`** faster than `rustc -O0` | Win64 & Linux x64 JIT (`8/8 PASS`) |
+| **`ARMv6-M`** (`thumbv6m`) | **`82.06 ms`** | **`109.7 MLOC/s`** (`79×`) | **`110 B` < `128 B`** (`−18 B` raw) | **STM32F051R8T6** (`6/6 PASS`, **`1,120 B`**, **`1.21×`** faster) |
+| **`ARMv7E-M`** (`thumbv7em`) | **`82.98 ms`** | **`108.5 MLOC/s`** (`78×`) | **`110 B` < `134 B`** (`−24 B` raw) | `stm32f4xx-hal` `num_conv` `−37.5%` |
+| **`RV32IMAC`** (`riscv32imac`) | **`83.44 ms`** | **`107.9 MLOC/s`** (`78×`) | **`120 B` < `128 B`** (`−8 B` raw) | **ESP32-C6-LCD-1.47** (`9/9 PASS`, **`1.03×`** faster) |
 
 ### 2. Multi-GPU & Real-Repository Benchmarks (NVIDIA + AMD)
 
@@ -43,7 +43,7 @@ Targets **`x86-64`** (Win64 COFF / SysV ELF64), **RISC-V `RV32IMAC`** (ESP32-C3/
 
 - **[`examples/esp32c6_wifi_imu_demo`](examples/esp32c6_wifi_imu_demo/src/main.rs)** — Full Wi-Fi 6 + `esp-rtos` + ST7789 172×320 LCD firmware on **Waveshare ESP32-C6-LCD-1.47** linking 9 GPU-compiled `RV32IMAC` kernels (`476 B` raw `< rustc -Os 494 B`, `9/9 PASS`, beats `rustc -Os` on-chip).
 - **[`examples/esp32c6_lcd_demo`](examples/esp32c6_lcd_demo/src/main.rs)** — Slim `31 KB` bare-metal ST7789 LCD plasma demo (`5/5 PASS`, `~16 FPS`).
-- **[`examples/stm32f051_discovery_demo`](examples/stm32f051_discovery_demo/src/main.rs)** — Bare-metal `1,160 B` **STM32F051R8T6 Discovery Kit** (ARM Cortex-M0) demo linking 6 GPU-compiled pure 16-bit `Thumb-1` kernels (`6/6 PASS`, live `PC9`/`PC8` LEDs via `gpu_gpio_set_mask` + SysTick SRAM telemetry).
+- **[`examples/stm32f051_discovery_demo`](examples/stm32f051_discovery_demo/src/main.rs)** — Bare-metal **`1,120 B`** **STM32F051R8T6 Discovery Kit** (ARM Cortex-M0) demo linking 6 GPU-compiled pure 16-bit `Thumb-1` kernels (**`154 B < 172 B` `rustc -Os`**, `6/6 PASS`, `chacha512` **`1.21×` faster** & `crc256` faster on-chip, live `PC9`/`PC8` LEDs via `gpu_gpio_set_mask`).
 
 ---
 

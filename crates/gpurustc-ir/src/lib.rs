@@ -139,6 +139,7 @@ pub enum MirOp {
     CmpGtU = 48,    // dst = ((lhs as u64) > (rhs as u64))
     CmpGeU = 49,    // dst = ((lhs as u64) >= (rhs as u64))
     Fence = 50,     // compiler/hardware memory barrier (never reordered/hoisted/DCE'd)
+    BitClear = 51,  // dst = lhs & !rhs (ARM BIC/BICS)
 }
 
 /// Optimization level shared by CPU/GPU optimizer and daemon cache keys.

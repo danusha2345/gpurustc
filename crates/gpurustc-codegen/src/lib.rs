@@ -2727,4 +2727,133 @@ mod tests {
         assert!(elf.windows(4).any(|w| w == [6, 12, 7, b'M']));
         assert!(elf.windows(2).any(|w| w == [9, 1]));
     }
+
+    #[test]
+    fn wave12a_thumb_bics_uxtb_litpool_rotr_and_nz_elision() {
+        // 1. gpio_bic: (cur & (clear ^ 0xFFFF_FFFF)) | set  -> bics (no push/pop on v6-M!)
+        let gpio_bic = vec![
+            MirInst::new(MirOp::Param, 0, 0, 0, 0),
+            MirInst::new(MirOp::Param, 1, 0, 0, 1),
+            MirInst::new(MirOp::Param, 2, 0, 0, 2),
+            MirInst::new(MirOp::Load32, 3, 0, 0, 0),
+            MirInst::new(MirOp::ConstI64, 4, 0, 0, 0xFFFF_FFFF),
+            MirInst::new(MirOp::BitXor, 5, 2, 4, 0),
+            MirInst::new(MirOp::BitAnd, 6, 3, 5, 0),
+            MirInst::new(MirOp::BitOr, 7, 6, 1, 0),
+            MirInst::new(MirOp::Store32, 0, 0, 7, 0),
+            MirInst::new(MirOp::Ret, 0, 7, 0, 0),
+        ];
+        // 2. crc_litpool: uxtb + literal pool hoisted out of loop + nz_reg cmp #0 elision
+        let crc_litpool = vec![
+            MirInst::new(MirOp::Param, 0, 0, 0, 0),
+            MirInst::new(MirOp::Param, 1, 0, 0, 1),
+            MirInst::new(MirOp::ConstI64, 2, 0, 0, 0xFF),
+            MirInst::new(MirOp::BitAnd, 3, 1, 2, 0),
+            MirInst::new(MirOp::BitXor, 4, 0, 3, 0),
+            MirInst::new(MirOp::ConstI64, 5, 0, 0, 0),
+            MirInst::new(MirOp::Label, 0, 0, 0, 0),
+            MirInst::new(MirOp::ConstI64, 6, 0, 0, 8),
+            MirInst::new(MirOp::CmpLtU, 7, 5, 6, 0),
+            MirInst::new(MirOp::BrIfZero, 0, 7, 0, 2),
+            MirInst::new(MirOp::ConstI64, 8, 0, 0, 1),
+            MirInst::new(MirOp::BitAnd, 9, 4, 8, 0),
+            MirInst::new(MirOp::BrIfZero, 0, 9, 0, 1),
+            MirInst::new(MirOp::ConstI64, 10, 0, 0, 1),
+            MirInst::new(MirOp::ShrU, 11, 4, 10, 0),
+            MirInst::new(MirOp::ConstI64, 12, 0, 0, 0xEDB8_8320),
+            MirInst::new(MirOp::BitXor, 4, 11, 12, 0),
+            MirInst::new(MirOp::Jmp, 0, 0, 0, 3),
+            MirInst::new(MirOp::Label, 0, 0, 0, 1),
+            MirInst::new(MirOp::ConstI64, 13, 0, 0, 1),
+            MirInst::new(MirOp::ShrU, 4, 4, 13, 0),
+            MirInst::new(MirOp::Label, 0, 0, 0, 3),
+            MirInst::new(MirOp::ConstI64, 14, 0, 0, 1),
+            MirInst::new(MirOp::Add, 5, 5, 14, 0),
+            MirInst::new(MirOp::Jmp, 0, 0, 0, 0),
+            MirInst::new(MirOp::Label, 0, 0, 0, 2),
+            MirInst::new(MirOp::Ret, 0, 4, 0, 0),
+        ];
+        // 3. uxth_and_mvns: ((x & 0xFFFF) ^ 0xFFFF_FF00) rotated right by 13 and 7
+        let uxth_and_mvns = vec![
+            MirInst::new(MirOp::Param, 0, 0, 0, 0),
+            MirInst::new(MirOp::ConstI64, 1, 0, 0, 0xFFFF),
+            MirInst::new(MirOp::BitAnd, 2, 0, 1, 0),
+            MirInst::new(MirOp::ConstI64, 3, 0, 0, 0xFFFF_FF00u32 as i64),
+            MirInst::new(MirOp::BitXor, 4, 2, 3, 0),
+            MirInst::new(MirOp::Rotr32, 5, 4, 0, 13),
+            MirInst::new(MirOp::Rotr32, 6, 5, 0, 7),
+            MirInst::new(MirOp::Ret, 0, 6, 0, 0),
+        ];
+
+        let mut expected_crc = 0xFFFF_FFFFu32 ^ 0x31;
+        for _ in 0..8 {
+            expected_crc = if (expected_crc & 1) != 0 {
+                (expected_crc >> 1) ^ 0xEDB8_8320
+            } else {
+                expected_crc >> 1
+            };
+        }
+
+        for abi in [TargetAbi::Thumbv6m, TargetAbi::Thumbv7em] {
+            let mut m = MirModule::default();
+            let mut off = 0u32;
+            for (name, insts, params, regs) in [
+                ("gpio_bic", gpio_bic.clone(), 3u16, 8u16),
+                ("crc_litpool", crc_litpool.clone(), 2u16, 15u16),
+                ("uxth_and_mvns", uxth_and_mvns.clone(), 1u16, 7u16),
+            ] {
+                m.func_names.push(name.into());
+                m.funcs.push(MirFuncHeader {
+                    inst_offset: off,
+                    inst_count: insts.len() as u32,
+                    param_count: params,
+                    reg_count: regs,
+                    flags: 0,
+                });
+                off += insts.len() as u32;
+                m.insts.extend(insts);
+            }
+            optimize_mir_module_with_level(&mut m, gpurustc_ir::OptLevel::Os);
+            strip_64bit_norm_for_mcu_abi(&mut m, abi);
+            let res = codegen_module_cpu(&m, abi).expect("wave12a codegen");
+
+            let mut mmio = emu_mcu::MmioBank::default();
+            mmio.regs.insert(0x4800_0814, 0x0000_00F0);
+            let gpio_out = emu_mcu::emu_exec_i32(
+                &res,
+                "gpio_bic",
+                &[0x4800_0814u32 as i32, 0x05, 0x20],
+                &mut mmio,
+            )
+            .unwrap() as u32;
+            assert_eq!(gpio_out, 0x0000_00D5, "{abi:?} gpio_bic");
+            assert_eq!(mmio.regs.get(&0x4800_0814).copied().unwrap(), 0x0000_00D5);
+
+            let crc_out = emu_mcu::emu_exec_i32(
+                &res,
+                "crc_litpool",
+                &[0xFFFF_FFFFu32 as i32, 0x131],
+                &mut mmio,
+            )
+            .unwrap() as u32;
+            assert_eq!(crc_out, expected_crc, "{abi:?} crc_litpool");
+
+            let exp_ux = (((0x1234_5678u32 & 0xFFFF) ^ 0xFFFF_FF00).rotate_right(13)).rotate_right(7);
+            let got_ux = emu_mcu::emu_exec_i32(
+                &res,
+                "uxth_and_mvns",
+                &[0x1234_5678u32 as i32],
+                &mut mmio,
+            )
+            .unwrap() as u32;
+            assert_eq!(got_ux, exp_ux, "{abi:?} uxth_and_mvns");
+
+            if abi == TargetAbi::Thumbv6m {
+                assert!(res.metas[0].code_len <= 14, "v6m gpio_bic len={} B", res.metas[0].code_len);
+                assert!(res.metas[1].code_len <= 34, "v6m crc_litpool len={} B", res.metas[1].code_len);
+            } else {
+                assert!(res.metas[0].code_len <= 14, "v7em gpio_bic len={} B", res.metas[0].code_len);
+            }
+        }
+    }
 }

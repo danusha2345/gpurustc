@@ -524,6 +524,11 @@ struct Apsr {
 }
 
 impl Apsr {
+    fn set_nz(&mut self, v: u32) {
+        self.n = (v as i32) < 0;
+        self.z = v == 0;
+    }
+
     fn set_sub(&mut self, a: u32, b: u32) {
         let (res, borrow) = a.overflowing_sub(b);
         let sa = (a as i32) < 0;
@@ -622,16 +627,19 @@ fn exec_thumbv7m(
                 let rd = ((hw1 >> 8) & 7) as usize;
                 let imm = (hw1 & 0xFF) as u32;
                 r[rd] = imm;
+                apsr.set_nz(r[rd]);
                 pc = next_pc;
             } else if (hw1 & 0xF800) == 0x3000 {
                 // adds rd, #imm8
                 let rd = ((hw1 >> 8) & 7) as usize;
                 r[rd] = r[rd].wrapping_add((hw1 & 0xFF) as u32);
+                apsr.set_nz(r[rd]);
                 pc = next_pc;
             } else if (hw1 & 0xF800) == 0x3800 {
                 // subs rd, #imm8
                 let rd = ((hw1 >> 8) & 7) as usize;
                 r[rd] = r[rd].wrapping_sub((hw1 & 0xFF) as u32);
+                apsr.set_nz(r[rd]);
                 pc = next_pc;
             } else if (hw1 & 0xFE00) == 0x1800 {
                 // adds rd, rn, rm
@@ -639,6 +647,7 @@ fn exec_thumbv7m(
                 let rn = ((hw1 >> 3) & 7) as usize;
                 let rm = ((hw1 >> 6) & 7) as usize;
                 r[rd] = r[rn].wrapping_add(r[rm]);
+                apsr.set_nz(r[rd]);
                 pc = next_pc;
             } else if (hw1 & 0xFE00) == 0x1A00 {
                 // subs rd, rn, rm
@@ -646,6 +655,7 @@ fn exec_thumbv7m(
                 let rn = ((hw1 >> 3) & 7) as usize;
                 let rm = ((hw1 >> 6) & 7) as usize;
                 r[rd] = r[rn].wrapping_sub(r[rm]);
+                apsr.set_nz(r[rd]);
                 pc = next_pc;
             } else if (hw1 & 0xFE00) == 0x1C00 {
                 // adds rd, rn, #imm3
@@ -653,6 +663,7 @@ fn exec_thumbv7m(
                 let rn = ((hw1 >> 3) & 7) as usize;
                 let imm = ((hw1 >> 6) & 7) as u32;
                 r[rd] = r[rn].wrapping_add(imm);
+                apsr.set_nz(r[rd]);
                 pc = next_pc;
             } else if (hw1 & 0xFE00) == 0x1E00 {
                 // subs rd, rn, #imm3
@@ -660,6 +671,7 @@ fn exec_thumbv7m(
                 let rn = ((hw1 >> 3) & 7) as usize;
                 let imm = ((hw1 >> 6) & 7) as u32;
                 r[rd] = r[rn].wrapping_sub(imm);
+                apsr.set_nz(r[rd]);
                 pc = next_pc;
             } else if (hw1 & 0xF800) == 0x0000 {
                 // lsls rd, rn, #imm5
@@ -667,6 +679,7 @@ fn exec_thumbv7m(
                 let rn = ((hw1 >> 3) & 7) as usize;
                 let sh = ((hw1 >> 6) & 31) as u32;
                 r[rd] = r[rn].wrapping_shl(sh);
+                apsr.set_nz(r[rd]);
                 pc = next_pc;
             } else if (hw1 & 0xF800) == 0x0800 {
                 // lsrs rd, rn, #imm5
@@ -674,6 +687,7 @@ fn exec_thumbv7m(
                 let rn = ((hw1 >> 3) & 7) as usize;
                 let sh = ((hw1 >> 6) & 31) as u32;
                 r[rd] = if sh == 0 { 0 } else { r[rn].wrapping_shr(sh) };
+                apsr.set_nz(r[rd]);
                 pc = next_pc;
             } else if (hw1 & 0xF800) == 0x1000 {
                 // asrs rd, rn, #imm5
@@ -685,16 +699,19 @@ fn exec_thumbv7m(
                 } else {
                     ((r[rn] as i32).wrapping_shr(sh)) as u32
                 };
+                apsr.set_nz(r[rd]);
                 pc = next_pc;
             } else if (hw1 & 0xFFC0) == 0x4000 {
                 let rd = (hw1 & 7) as usize;
                 let rm = ((hw1 >> 3) & 7) as usize;
                 r[rd] &= r[rm];
+                apsr.set_nz(r[rd]);
                 pc = next_pc;
             } else if (hw1 & 0xFFC0) == 0x4040 {
                 let rd = (hw1 & 7) as usize;
                 let rm = ((hw1 >> 3) & 7) as usize;
                 r[rd] ^= r[rm];
+                apsr.set_nz(r[rd]);
                 pc = next_pc;
             } else if (hw1 & 0xFFC0) == 0x4080 {
                 // lsls rdn, rm (Thumb-1)
@@ -702,6 +719,7 @@ fn exec_thumbv7m(
                 let rm = ((hw1 >> 3) & 7) as usize;
                 let sh = r[rm] & 0xFF;
                 r[rd] = if sh >= 32 { 0 } else { r[rd] << sh };
+                apsr.set_nz(r[rd]);
                 pc = next_pc;
             } else if (hw1 & 0xFFC0) == 0x40C0 {
                 // lsrs rdn, rm (Thumb-1)
@@ -709,6 +727,7 @@ fn exec_thumbv7m(
                 let rm = ((hw1 >> 3) & 7) as usize;
                 let sh = r[rm] & 0xFF;
                 r[rd] = if sh >= 32 { 0 } else { r[rd] >> sh };
+                apsr.set_nz(r[rd]);
                 pc = next_pc;
             } else if (hw1 & 0xFFC0) == 0x4100 {
                 // asrs rdn, rm (Thumb-1)
@@ -720,18 +739,21 @@ fn exec_thumbv7m(
                 } else {
                     ((r[rd] as i32) >> sh) as u32
                 };
+                apsr.set_nz(r[rd]);
                 pc = next_pc;
             } else if (hw1 & 0xFFC0) == 0x41C0 {
                 // rors rdn, rm (Thumb-1)
                 let rd = (hw1 & 7) as usize;
                 let rm = ((hw1 >> 3) & 7) as usize;
                 r[rd] = r[rd].rotate_right(r[rm] & 31);
+                apsr.set_nz(r[rd]);
                 pc = next_pc;
             } else if (hw1 & 0xFFC0) == 0x4240 {
                 // rsbs rd, rn, #0
                 let rd = (hw1 & 7) as usize;
                 let rn = ((hw1 >> 3) & 7) as usize;
                 r[rd] = 0u32.wrapping_sub(r[rn]);
+                apsr.set_nz(r[rd]);
                 pc = next_pc;
             } else if (hw1 & 0xFFC0) == 0x4280 {
                 // cmp rn, rm (low regs)
@@ -743,12 +765,47 @@ fn exec_thumbv7m(
                 let rd = (hw1 & 7) as usize;
                 let rm = ((hw1 >> 3) & 7) as usize;
                 r[rd] |= r[rm];
+                apsr.set_nz(r[rd]);
                 pc = next_pc;
             } else if (hw1 & 0xFFC0) == 0x4340 {
                 // muls rdm, rn
                 let rd = (hw1 & 7) as usize;
                 let rn = ((hw1 >> 3) & 7) as usize;
                 r[rd] = r[rd].wrapping_mul(r[rn]);
+                apsr.set_nz(r[rd]);
+                pc = next_pc;
+            } else if (hw1 & 0xFFC0) == 0x4380 {
+                // bics rd, rm (Thumb-1)
+                let rd = (hw1 & 7) as usize;
+                let rm = ((hw1 >> 3) & 7) as usize;
+                r[rd] &= !r[rm];
+                apsr.set_nz(r[rd]);
+                pc = next_pc;
+            } else if (hw1 & 0xFFC0) == 0x43C0 {
+                // mvns rd, rm (Thumb-1)
+                let rd = (hw1 & 7) as usize;
+                let rm = ((hw1 >> 3) & 7) as usize;
+                r[rd] = !r[rm];
+                apsr.set_nz(r[rd]);
+                pc = next_pc;
+            } else if (hw1 & 0xFFC0) == 0xB2C0 {
+                // uxtb rd, rm (Thumb-1)
+                let rd = (hw1 & 7) as usize;
+                let rm = ((hw1 >> 3) & 7) as usize;
+                r[rd] = r[rm] & 0xFF;
+                pc = next_pc;
+            } else if (hw1 & 0xFFC0) == 0xB280 {
+                // uxth rd, rm (Thumb-1)
+                let rd = (hw1 & 7) as usize;
+                let rm = ((hw1 >> 3) & 7) as usize;
+                r[rd] = r[rm] & 0xFFFF;
+                pc = next_pc;
+            } else if (hw1 & 0xF800) == 0x4800 {
+                // ldr rt, [pc, #imm8*4] (literal pool inside code section!)
+                let rt = ((hw1 >> 8) & 7) as usize;
+                let off = ((hw1 & 0xFF) as u32) << 2;
+                let addr = ((pc + 4) & !3).wrapping_add(off);
+                r[rt] = mem.fetch_u32(addr)?;
                 pc = next_pc;
             } else if (hw1 & 0xFF00) == 0x4400 {
                 // add rd, rm (high/low reg)
@@ -959,6 +1016,9 @@ fn exec_thumbv7m(
             r[rd] = r[rm].rotate_right(sh as u32);
         } else if (hw1 & 0xFFF0) == 0xEA00 {
             r[rd] = r[rn] & r[rm];
+        } else if (hw1 & 0xFFF0) == 0xEA20 {
+            // bic.w rd, rn, rm
+            r[rd] = r[rn] & !r[rm];
         } else if (hw1 & 0xFFF0) == 0xEA40 {
             r[rd] = r[rn] | r[rm];
         } else if (hw1 & 0xFFF0) == 0xEA80 {
@@ -1003,6 +1063,12 @@ fn exec_thumbv7m(
             } else {
                 (a / b) as u32
             };
+        } else if hw1 == 0xFA5F && (hw2 & 0xF0F0) == 0xF080 {
+            // uxtb.w rd, rm
+            r[rd] = r[rm] & 0xFF;
+        } else if hw1 == 0xFA1F && (hw2 & 0xF0F0) == 0xF080 {
+            // uxth.w rd, rm
+            r[rd] = r[rm] & 0xFFFF;
         } else if (hw1 & 0xFFF0) == 0xFA00 {
             r[rd] = r[rn].wrapping_shl(r[rm] & 255);
         } else if (hw1 & 0xFFF0) == 0xFA20 {
