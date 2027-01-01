@@ -7088,16 +7088,16 @@ static __device__ __forceinline__ void aa_li64(
 
 static __device__ __forceinline__ int32_t aa_cmp_cond(uint16_t op) {
     switch (op) {
-    case 14u: return 0;
-    case 15u: return 1;
-    case 39u: return 2;
-    case 36u: return 3;
-    case 38u: return 8;
-    case 37u: return 9;
-    case 19u: return 10;
-    case 16u: return 11;
-    case 18u: return 12;
-    case 17u: return 13;
+    case 14u: return 0;  // CmpEq
+    case 15u: return 1;  // CmpNe
+    case 49u: return 2;  // CmpGeU
+    case 46u: return 3;  // CmpLtU
+    case 48u: return 8;  // CmpGtU
+    case 47u: return 9;  // CmpLeU
+    case 19u: return 10; // CmpGe
+    case 16u: return 11; // CmpLt
+    case 18u: return 12; // CmpGt
+    case 17u: return 13; // CmpLe
     default: return -1;
     }
 }
@@ -7142,17 +7142,6 @@ __global__ GPURUSTC_LAUNCH_BOUNDS_64 void k_mir_to_aarch64(
     uint32_t pos = 0u;
     uint32_t err = 0u;
 
-    for (uint32_t k = 0u; k < fn.inst_count; ++k) {
-        uint16_t op = insts[fn.inst_offset + k].op;
-        if ((op >= 44u && op <= 49u) || (op >= 53u && op <= 61u)) {
-            meta_out[fid].code_offset = base_off;
-            meta_out[fid].code_len = 0u;
-            meta_out[fid].status = 10u;
-            meta_out[fid].reserved = 0u;
-            return;
-        }
-    }
-
     uint16_t reg_uses[64];
     uint32_t reg_score[64];
     int8_t vreg_phys[64];
@@ -7188,11 +7177,11 @@ __global__ GPURUSTC_LAUNCH_BOUNDS_64 void k_mir_to_aarch64(
         GpuMirInst in = insts[fn.inst_offset + k];
         uint16_t op = in.op;
         if (op == 0u || op == 20u || op == 21u || op == 50u) {
-        } else if (op == 1u || op == 24u) {
+        } else if (op == 1u || op == 24u || op == 60u) {
             add_use(in.dst, depth);
-        } else if (op == 22u || op == 23u || op == 25u) {
+        } else if (op == 22u || op == 23u || op == 61u || op == 25u) {
             add_use(in.lhs, depth);
-        } else if (op == 2u || op == 13u || op == 27u || op == 31u || op == 42u || op == 29u || op == 41u || op == 26u) {
+        } else if (op == 2u || op == 13u || op == 27u || op == 31u || op == 42u || op == 29u || op == 41u || op == 37u || op == 38u || op == 57u || op == 58u || op == 26u) {
             add_use(in.dst, depth);
             if (op != 26u) add_use(in.lhs, depth);
         } else if (op == 28u || op == 32u || op == 43u || op == 30u || op == 52u) {
@@ -7225,7 +7214,7 @@ __global__ GPURUSTC_LAUNCH_BOUNDS_64 void k_mir_to_aarch64(
     if (!has_call) {
         for (uint32_t k = 0u; k < fn.inst_count; ++k) {
             GpuMirInst in = insts[fn.inst_offset + k];
-            if (in.op == 24u && in.imm >= 0 && in.imm <= 7 && in.dst < 64u) {
+            if ((in.op == 24u || in.op == 60u) && in.imm >= 0 && in.imm <= 7 && in.dst < 64u) {
                 int r = (int)in.dst;
                 int p = (int)in.imm;
                 if (vreg_phys[r] < 0 && ((used_phys_mask >> p) & 1u) == 0u && (((skip_mask >> r) & 1ull) == 0ull)) {
@@ -7317,7 +7306,7 @@ __global__ GPURUSTC_LAUNCH_BOUNDS_64 void k_mir_to_aarch64(
 
     for (uint32_t k = 0u; k < fn.inst_count; ++k) {
         GpuMirInst in = insts[fn.inst_offset + k];
-        if (in.op == 24u) {
+        if (in.op == 24u || in.op == 60u) {
             if (in.imm < 0 || in.imm > 7) { err = 3u; break; }
             uint8_t src_reg = (uint8_t)in.imm;
             int8_t pd = phys(in.dst);
@@ -7365,7 +7354,7 @@ __global__ GPURUSTC_LAUNCH_BOUNDS_64 void k_mir_to_aarch64(
         }
 
         switch (in.op) {
-        case 0u: case 24u: break;
+        case 0u: case 24u: case 60u: break;
         case 50u: aa_emit_u32(buf, pos, stride_bytes, 0xD5033BBFu, err); break;
         case 20u: if (in.imm >= 0 && in.imm < 64) lpos[in.imm] = pos; break;
         case 1u: {
@@ -7400,20 +7389,20 @@ __global__ GPURUSTC_LAUNCH_BOUNDS_64 void k_mir_to_aarch64(
             if (phys(in.dst) < 0) aa_str_sp(buf, pos, stride_bytes, d, soff(in.dst), err);
             break;
         }
-        case 40u: {
+        case 62u: {
             uint8_t d = dreg(in.dst), l = rread(IP0, in.lhs), r = rread(IP1, in.rhs);
             aa_emit_u32(buf, pos, stride_bytes, 0x9BC07C00u | ((uint32_t)r << 16) | ((uint32_t)l << 5) | (uint32_t)d, err);
             if (phys(in.dst) < 0) aa_str_sp(buf, pos, stride_bytes, d, soff(in.dst), err);
             break;
         }
-        case 6u: case 34u: {
+        case 6u: case 44u: {
             uint8_t d = dreg(in.dst), l = rread(IP0, in.lhs), r = rread(IP1, in.rhs);
             uint32_t base = (in.op == 6u) ? 0x9AC00C00u : 0x9AC00800u;
             aa_emit_u32(buf, pos, stride_bytes, base | ((uint32_t)r << 16) | ((uint32_t)l << 5) | (uint32_t)d, err);
             if (phys(in.dst) < 0) aa_str_sp(buf, pos, stride_bytes, d, soff(in.dst), err);
             break;
         }
-        case 7u: case 35u: {
+        case 7u: case 45u: {
             uint8_t d = dreg(in.dst), l = rread(IP0, in.lhs), r = rread(IP1, in.rhs);
             uint8_t q = (l != IP0 && r != IP0) ? IP0 : ((d != l && d != r) ? d : IP0);
             uint32_t base = (in.op == 7u) ? 0x9AC00C00u : 0x9AC00800u;
@@ -7436,7 +7425,7 @@ __global__ GPURUSTC_LAUNCH_BOUNDS_64 void k_mir_to_aarch64(
             if (phys(in.dst) < 0) aa_str_sp(buf, pos, stride_bytes, d, soff(in.dst), err);
             break;
         }
-        case 11u: case 12u: case 33u: {
+        case 11u: case 12u: case 40u: {
             uint8_t d = dreg(in.dst), l = rread(IP0, in.lhs), r = rread(IP1, in.rhs);
             uint32_t base = (in.op == 11u) ? 0x9AC02000u : ((in.op == 12u) ? 0x9AC02800u : 0x9AC02400u);
             aa_emit_u32(buf, pos, stride_bytes, base | ((uint32_t)r << 16) | ((uint32_t)l << 5) | (uint32_t)d, err);
@@ -7457,7 +7446,7 @@ __global__ GPURUSTC_LAUNCH_BOUNDS_64 void k_mir_to_aarch64(
             break;
         }
         case 14u: case 15u: case 16u: case 17u: case 18u: case 19u:
-        case 36u: case 37u: case 38u: case 39u: {
+        case 46u: case 47u: case 48u: case 49u: {
             uint32_t cond = (uint32_t)aa_cmp_cond(in.op);
             uint8_t d = dreg(in.dst), l = rread(IP0, in.lhs);
             if (use_imm) {
@@ -7514,7 +7503,73 @@ __global__ GPURUSTC_LAUNCH_BOUNDS_64 void k_mir_to_aarch64(
             else if (in.dst >= 64u || reg_uses[in.dst] > 0u) aa_str_sp(buf, pos, stride_bytes, 0u, soff(in.dst), err);
             break;
         }
-        case 23u:
+        case 33u: case 34u: case 35u: case 36u: {
+            uint8_t d = dreg(in.dst), l = rread(IP0, in.lhs), r = rread(IP1, in.rhs);
+            aa_emit_u32(buf, pos, stride_bytes, 0x9E670000u | ((uint32_t)l << 5), err);
+            aa_emit_u32(buf, pos, stride_bytes, 0x9E670001u | ((uint32_t)r << 5), err);
+            uint32_t fp_op = (in.op == 33u) ? 0x1E612800u : ((in.op == 34u) ? 0x1E613800u : ((in.op == 35u) ? 0x1E610800u : 0x1E611800u));
+            aa_emit_u32(buf, pos, stride_bytes, fp_op, err);
+            aa_emit_u32(buf, pos, stride_bytes, 0x9E660000u | (uint32_t)d, err);
+            if (phys(in.dst) < 0) aa_str_sp(buf, pos, stride_bytes, d, soff(in.dst), err);
+            break;
+        }
+        case 37u: {
+            uint8_t d = dreg(in.dst), l = rread(IP0, in.lhs);
+            aa_emit_u32(buf, pos, stride_bytes, 0x9E620000u | ((uint32_t)l << 5), err);
+            aa_emit_u32(buf, pos, stride_bytes, 0x9E660000u | (uint32_t)d, err);
+            if (phys(in.dst) < 0) aa_str_sp(buf, pos, stride_bytes, d, soff(in.dst), err);
+            break;
+        }
+        case 38u: {
+            uint8_t d = dreg(in.dst), l = rread(IP0, in.lhs);
+            aa_emit_u32(buf, pos, stride_bytes, 0x9E670000u | ((uint32_t)l << 5), err);
+            aa_emit_u32(buf, pos, stride_bytes, 0x9E780000u | (uint32_t)d, err);
+            if (phys(in.dst) < 0) aa_str_sp(buf, pos, stride_bytes, d, soff(in.dst), err);
+            break;
+        }
+        case 39u: {
+            uint8_t d = dreg(in.dst), l = rread(IP0, in.lhs), r = rread(IP1, in.rhs);
+            aa_emit_u32(buf, pos, stride_bytes, 0x9E670000u | ((uint32_t)l << 5), err);
+            aa_emit_u32(buf, pos, stride_bytes, 0x9E670001u | ((uint32_t)r << 5), err);
+            aa_emit_u32(buf, pos, stride_bytes, 0x1E612000u, err);
+            aa_emit_u32(buf, pos, stride_bytes, 0x9A9F57E0u | (uint32_t)d, err);
+            if (phys(in.dst) < 0) aa_str_sp(buf, pos, stride_bytes, d, soff(in.dst), err);
+            break;
+        }
+        case 53u: case 54u: case 55u: case 56u: {
+            uint8_t d = dreg(in.dst), l = rread(IP0, in.lhs), r = rread(IP1, in.rhs);
+            aa_emit_u32(buf, pos, stride_bytes, 0x1E270000u | ((uint32_t)l << 5), err);
+            aa_emit_u32(buf, pos, stride_bytes, 0x1E270001u | ((uint32_t)r << 5), err);
+            uint32_t fp_op = (in.op == 53u) ? 0x1E212800u : ((in.op == 54u) ? 0x1E213800u : ((in.op == 55u) ? 0x1E210800u : 0x1E211800u));
+            aa_emit_u32(buf, pos, stride_bytes, fp_op, err);
+            aa_emit_u32(buf, pos, stride_bytes, 0x1E260000u | (uint32_t)d, err);
+            if (phys(in.dst) < 0) aa_str_sp(buf, pos, stride_bytes, d, soff(in.dst), err);
+            break;
+        }
+        case 57u: {
+            uint8_t d = dreg(in.dst), l = rread(IP0, in.lhs);
+            aa_emit_u32(buf, pos, stride_bytes, 0x1E220000u | ((uint32_t)l << 5), err);
+            aa_emit_u32(buf, pos, stride_bytes, 0x1E260000u | (uint32_t)d, err);
+            if (phys(in.dst) < 0) aa_str_sp(buf, pos, stride_bytes, d, soff(in.dst), err);
+            break;
+        }
+        case 58u: {
+            uint8_t d = dreg(in.dst), l = rread(IP0, in.lhs);
+            aa_emit_u32(buf, pos, stride_bytes, 0x1E270000u | ((uint32_t)l << 5), err);
+            aa_emit_u32(buf, pos, stride_bytes, 0x1E380000u | (uint32_t)d, err);
+            if (phys(in.dst) < 0) aa_str_sp(buf, pos, stride_bytes, d, soff(in.dst), err);
+            break;
+        }
+        case 59u: {
+            uint8_t d = dreg(in.dst), l = rread(IP0, in.lhs), r = rread(IP1, in.rhs);
+            aa_emit_u32(buf, pos, stride_bytes, 0x1E270000u | ((uint32_t)l << 5), err);
+            aa_emit_u32(buf, pos, stride_bytes, 0x1E270001u | ((uint32_t)r << 5), err);
+            aa_emit_u32(buf, pos, stride_bytes, 0x1E212000u, err);
+            aa_emit_u32(buf, pos, stride_bytes, 0x9A9F57E0u | (uint32_t)d, err);
+            if (phys(in.dst) < 0) aa_str_sp(buf, pos, stride_bytes, d, soff(in.dst), err);
+            break;
+        }
+        case 23u: case 61u:
             load_into(0u, in.lhs);
             emit_epi();
             break;

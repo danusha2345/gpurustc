@@ -232,9 +232,16 @@ impl AaRegAlloc {
             }
             let op = inst.op;
             if op == MirOp::Nop as u16 || op == MirOp::Label as u16 || op == MirOp::Jmp as u16 || op == MirOp::Fence as u16 {
-            } else if op == MirOp::ConstI64 as u16 || op == MirOp::Param as u16 {
+            } else if op == MirOp::ConstI64 as u16
+                || op == MirOp::Param as u16
+                || op == MirOp::FParam32 as u16
+            {
                 add_use(inst.dst, depth);
-            } else if op == MirOp::BrIfZero as u16 || op == MirOp::Ret as u16 || op == MirOp::Arg as u16 {
+            } else if op == MirOp::BrIfZero as u16
+                || op == MirOp::Ret as u16
+                || op == MirOp::FRet32 as u16
+                || op == MirOp::Arg as u16
+            {
                 add_use(inst.lhs, depth);
             } else if op == MirOp::Copy as u16
                 || op == MirOp::Neg as u16
@@ -243,6 +250,10 @@ impl AaRegAlloc {
                 || op == MirOp::Load16 as u16
                 || op == MirOp::Load8 as u16
                 || op == MirOp::Rotr32 as u16
+                || op == MirOp::I64ToF64 as u16
+                || op == MirOp::F64ToI64 as u16
+                || op == MirOp::I32ToF32 as u16
+                || op == MirOp::F32ToI32 as u16
                 || op == MirOp::Call as u16
             {
                 add_use(inst.dst, depth);
@@ -286,7 +297,7 @@ impl AaRegAlloc {
         // First: in leaf mode, pin Param(0..=7) to their exact ABI register x0..x7!
         if !has_call {
             for inst in insts {
-                if inst.op == MirOp::Param as u16
+                if (inst.op == MirOp::Param as u16 || inst.op == MirOp::FParam32 as u16)
                     && (0..=7).contains(&inst.imm)
                     && (inst.dst as usize) < AA_MAX_REGS
                 {
@@ -438,16 +449,6 @@ pub fn emit_function_aarch64_with_relocs(
     func: &MirFuncHeader,
     insts: &[MirInst],
 ) -> Result<(Vec<u8>, Vec<CallReloc>), (u32, String)> {
-    // Reject f64/f32 ops cleanly (status 10) until FP/NEON AArch64 wave
-    for inst in insts {
-        if (inst.op >= 44 && inst.op <= 49) || (inst.op >= 53 && inst.op <= 61) {
-            return Err((
-                gpurustc_ir::CODEGEN_STATUS_UNSUPPORTED_64BIT_ON_MCU,
-                format!("float op {} not yet lowered on AArch64", inst.op),
-            ));
-        }
-    }
-
     let ra = AaRegAlloc::build(func, insts);
     if ra.frame_sz > 4095 || (ra.n_spills > 0 && ra.save_bytes + (ra.n_spills - 1) * 8 > 32760) {
         return Err((5, format!("AArch64 frame size {} exceeds imm12 limit", ra.frame_sz)));
@@ -470,7 +471,7 @@ pub fn emit_function_aarch64_with_relocs(
 
     // Move incoming AAPCS64 arguments x0..x7 into allocated homes (if not already pinned).
     for inst in insts {
-        if inst.op == MirOp::Param as u16 {
+        if inst.op == MirOp::Param as u16 || inst.op == MirOp::FParam32 as u16 {
             if !(0..=7).contains(&inst.imm) {
                 return Err((3, format!("AArch64 param {} exceeds x0..x7", inst.imm)));
             }
@@ -527,7 +528,7 @@ pub fn emit_function_aarch64_with_relocs(
         }
 
         match inst.op {
-            x if x == MirOp::Nop as u16 || x == MirOp::Param as u16 => {}
+            x if x == MirOp::Nop as u16 || x == MirOp::Param as u16 || x == MirOp::FParam32 as u16 => {}
             x if x == MirOp::Fence as u16 => emit_u32(&mut out, 0xD503_3BBF), // dmb ish
             x if x == MirOp::Label as u16 => {
                 if (0..MAX_LABELS as i64).contains(&inst.imm) {
@@ -784,7 +785,111 @@ pub fn emit_function_aarch64_with_relocs(
                     emit_str_sp(&mut out, 0, ra.spill_off(inst.dst));
                 }
             }
-            x if x == MirOp::Ret as u16 => {
+            x if x == MirOp::FAdd64 as u16
+                || x == MirOp::FSub64 as u16
+                || x == MirOp::FMul64 as u16
+                || x == MirOp::FDiv64 as u16 =>
+            {
+                let d = ra.dst_reg(inst.dst);
+                let l = ra.resolve_read(&mut out, IP0, inst.lhs);
+                let r = ra.resolve_read(&mut out, IP1, inst.rhs);
+                emit_u32(&mut out, 0x9E67_0000 | ((l as u32) << 5));     // fmov d0, xl
+                emit_u32(&mut out, 0x9E67_0001 | ((r as u32) << 5));     // fmov d1, xr
+                let fp_op = match x {
+                    o if o == MirOp::FAdd64 as u16 => 0x1E61_2800,
+                    o if o == MirOp::FSub64 as u16 => 0x1E61_3800,
+                    o if o == MirOp::FMul64 as u16 => 0x1E61_0800,
+                    _ => 0x1E61_1800,
+                };
+                emit_u32(&mut out, fp_op);
+                emit_u32(&mut out, 0x9E66_0000 | (d as u32));            // fmov xd, d0
+                if ra.phys(inst.dst) < 0 {
+                    emit_str_sp(&mut out, d, ra.spill_off(inst.dst));
+                }
+            }
+            x if x == MirOp::I64ToF64 as u16 => {
+                let d = ra.dst_reg(inst.dst);
+                let l = ra.resolve_read(&mut out, IP0, inst.lhs);
+                emit_u32(&mut out, 0x9E62_0000 | ((l as u32) << 5));     // scvtf d0, xl
+                emit_u32(&mut out, 0x9E66_0000 | (d as u32));            // fmov xd, d0
+                if ra.phys(inst.dst) < 0 {
+                    emit_str_sp(&mut out, d, ra.spill_off(inst.dst));
+                }
+            }
+            x if x == MirOp::F64ToI64 as u16 => {
+                let d = ra.dst_reg(inst.dst);
+                let l = ra.resolve_read(&mut out, IP0, inst.lhs);
+                emit_u32(&mut out, 0x9E67_0000 | ((l as u32) << 5));     // fmov d0, xl
+                emit_u32(&mut out, 0x9E78_0000 | (d as u32));            // fcvtzs xd, d0
+                if ra.phys(inst.dst) < 0 {
+                    emit_str_sp(&mut out, d, ra.spill_off(inst.dst));
+                }
+            }
+            x if x == MirOp::FCmpLt64 as u16 => {
+                let d = ra.dst_reg(inst.dst);
+                let l = ra.resolve_read(&mut out, IP0, inst.lhs);
+                let r = ra.resolve_read(&mut out, IP1, inst.rhs);
+                emit_u32(&mut out, 0x9E67_0000 | ((l as u32) << 5));     // fmov d0, xl
+                emit_u32(&mut out, 0x9E67_0001 | ((r as u32) << 5));     // fmov d1, xr
+                emit_u32(&mut out, 0x1E61_2000);                         // fcmp d0, d1
+                emit_u32(&mut out, 0x9A9F_57E0 | (d as u32));            // cset xd, MI (N=1, NaN-safe!)
+                if ra.phys(inst.dst) < 0 {
+                    emit_str_sp(&mut out, d, ra.spill_off(inst.dst));
+                }
+            }
+            x if x == MirOp::FAdd32 as u16
+                || x == MirOp::FSub32 as u16
+                || x == MirOp::FMul32 as u16
+                || x == MirOp::FDiv32 as u16 =>
+            {
+                let d = ra.dst_reg(inst.dst);
+                let l = ra.resolve_read(&mut out, IP0, inst.lhs);
+                let r = ra.resolve_read(&mut out, IP1, inst.rhs);
+                emit_u32(&mut out, 0x1E27_0000 | ((l as u32) << 5));     // fmov s0, wl
+                emit_u32(&mut out, 0x1E27_0001 | ((r as u32) << 5));     // fmov s1, wr
+                let fp_op = match x {
+                    o if o == MirOp::FAdd32 as u16 => 0x1E21_2800,
+                    o if o == MirOp::FSub32 as u16 => 0x1E21_3800,
+                    o if o == MirOp::FMul32 as u16 => 0x1E21_0800,
+                    _ => 0x1E21_1800,
+                };
+                emit_u32(&mut out, fp_op);
+                emit_u32(&mut out, 0x1E26_0000 | (d as u32));            // fmov wd, s0
+                if ra.phys(inst.dst) < 0 {
+                    emit_str_sp(&mut out, d, ra.spill_off(inst.dst));
+                }
+            }
+            x if x == MirOp::I32ToF32 as u16 => {
+                let d = ra.dst_reg(inst.dst);
+                let l = ra.resolve_read(&mut out, IP0, inst.lhs);
+                emit_u32(&mut out, 0x1E22_0000 | ((l as u32) << 5));     // scvtf s0, wl
+                emit_u32(&mut out, 0x1E26_0000 | (d as u32));            // fmov wd, s0
+                if ra.phys(inst.dst) < 0 {
+                    emit_str_sp(&mut out, d, ra.spill_off(inst.dst));
+                }
+            }
+            x if x == MirOp::F32ToI32 as u16 => {
+                let d = ra.dst_reg(inst.dst);
+                let l = ra.resolve_read(&mut out, IP0, inst.lhs);
+                emit_u32(&mut out, 0x1E27_0000 | ((l as u32) << 5));     // fmov s0, wl
+                emit_u32(&mut out, 0x1E38_0000 | (d as u32));            // fcvtzs wd, s0
+                if ra.phys(inst.dst) < 0 {
+                    emit_str_sp(&mut out, d, ra.spill_off(inst.dst));
+                }
+            }
+            x if x == MirOp::FCmpLt32 as u16 => {
+                let d = ra.dst_reg(inst.dst);
+                let l = ra.resolve_read(&mut out, IP0, inst.lhs);
+                let r = ra.resolve_read(&mut out, IP1, inst.rhs);
+                emit_u32(&mut out, 0x1E27_0000 | ((l as u32) << 5));     // fmov s0, wl
+                emit_u32(&mut out, 0x1E27_0001 | ((r as u32) << 5));     // fmov s1, wr
+                emit_u32(&mut out, 0x1E21_2000);                         // fcmp s0, s1
+                emit_u32(&mut out, 0x9A9F_57E0 | (d as u32));            // cset xd, MI (NaN-safe!)
+                if ra.phys(inst.dst) < 0 {
+                    emit_str_sp(&mut out, d, ra.spill_off(inst.dst));
+                }
+            }
+            x if x == MirOp::Ret as u16 || x == MirOp::FRet32 as u16 => {
                 ra.load_into(&mut out, 0, inst.lhs);
                 emit_epilogue(&mut out, &ra);
             }
@@ -858,6 +963,7 @@ pub fn emu_exec_aarch64_i64(res: &CodegenResult, func_name: &str, args: &[i64]) 
     const RET_SENTINEL: u64 = 0xFFFF_FFFF_FFFF_FFF0;
 
     let mut x = [0u64; 32]; // x[31] = SP
+    let mut d_reg = [0u64; 32]; // FP d0..d31 / s0..s31 raw bits
     x[31] = STACK_TOP - 64;
     x[30] = RET_SENTINEL;
     for (i, &a) in args.iter().take(8).enumerate() {
@@ -880,6 +986,8 @@ pub fn emu_exec_aarch64_i64(res: &CodegenResult, func_name: &str, args: &[i64]) 
             1 => !z,              // NE
             2 => c,               // CS/HS
             3 => !c,              // CC/LO
+            4 => n,               // MI (N == 1, IEEE-754 ordered <)
+            5 => !n,              // PL (N == 0)
             8 => c && !z,         // HI
             9 => !c || z,         // LS
             10 => n == v,         // GE
@@ -1102,6 +1210,62 @@ pub fn emu_exec_aarch64_i64(res: &CodegenResult, func_name: &str, args: &[i64]) 
             let off = ((w >> 10) & 0xFFF) as u64;
             let o = (x[rn].wrapping_add(off) - STACK_BASE) as usize;
             mem[o] = read_reg(rd, &x) as u8;
+        } else if (w & 0xFFFF_FC00) == 0x9E67_0000 {
+            d_reg[rd] = read_reg(rn, &x); // fmov dd, xn
+        } else if (w & 0xFFFF_FC00) == 0x9E66_0000 {
+            write_reg(rd, d_reg[rn], &mut x); // fmov xd, dn
+        } else if (w & 0xFFFF_FC00) == 0x1E27_0000 {
+            d_reg[rd] = (read_reg(rn, &x) as u32) as u64; // fmov sd, wn
+        } else if (w & 0xFFFF_FC00) == 0x1E26_0000 {
+            write_reg(rd, (d_reg[rn] as u32) as u64, &mut x); // fmov wd, sn
+        } else if (w & 0xFFFF_FC00) == 0x9E62_0000 {
+            d_reg[rd] = ((read_reg(rn, &x) as i64) as f64).to_bits(); // scvtf dd, xn
+        } else if (w & 0xFFFF_FC00) == 0x9E78_0000 {
+            write_reg(rd, (f64::from_bits(d_reg[rn]) as i64) as u64, &mut x); // fcvtzs xd, dn
+        } else if (w & 0xFFFF_FC00) == 0x1E22_0000 {
+            d_reg[rd] = ((read_reg(rn, &x) as i32) as f32).to_bits() as u64; // scvtf sd, wn
+        } else if (w & 0xFFFF_FC00) == 0x1E38_0000 {
+            write_reg(rd, ((f32::from_bits(d_reg[rn] as u32) as i32) as u32) as u64, &mut x); // fcvtzs wd, sn
+        } else if (w & 0xFFE0_FC00) == 0x1E60_2800 {
+            d_reg[rd] = (f64::from_bits(d_reg[rn]) + f64::from_bits(d_reg[rm])).to_bits();
+        } else if (w & 0xFFE0_FC00) == 0x1E60_3800 {
+            d_reg[rd] = (f64::from_bits(d_reg[rn]) - f64::from_bits(d_reg[rm])).to_bits();
+        } else if (w & 0xFFE0_FC00) == 0x1E60_0800 {
+            d_reg[rd] = (f64::from_bits(d_reg[rn]) * f64::from_bits(d_reg[rm])).to_bits();
+        } else if (w & 0xFFE0_FC00) == 0x1E60_1800 {
+            d_reg[rd] = (f64::from_bits(d_reg[rn]) / f64::from_bits(d_reg[rm])).to_bits();
+        } else if (w & 0xFFE0_FC00) == 0x1E20_2800 {
+            d_reg[rd] = (f32::from_bits(d_reg[rn] as u32) + f32::from_bits(d_reg[rm] as u32)).to_bits() as u64;
+        } else if (w & 0xFFE0_FC00) == 0x1E20_3800 {
+            d_reg[rd] = (f32::from_bits(d_reg[rn] as u32) - f32::from_bits(d_reg[rm] as u32)).to_bits() as u64;
+        } else if (w & 0xFFE0_FC00) == 0x1E20_0800 {
+            d_reg[rd] = (f32::from_bits(d_reg[rn] as u32) * f32::from_bits(d_reg[rm] as u32)).to_bits() as u64;
+        } else if (w & 0xFFE0_FC00) == 0x1E20_1800 {
+            d_reg[rd] = (f32::from_bits(d_reg[rn] as u32) / f32::from_bits(d_reg[rm] as u32)).to_bits() as u64;
+        } else if (w & 0xFFE0_FC1F) == 0x1E60_2000 {
+            let a = f64::from_bits(d_reg[rn]);
+            let b = f64::from_bits(d_reg[rm]);
+            nzcv = if a.is_nan() || b.is_nan() {
+                (false, false, true, true)
+            } else if a < b {
+                (true, false, false, false)
+            } else if a == b {
+                (false, true, true, false)
+            } else {
+                (false, false, true, false)
+            };
+        } else if (w & 0xFFE0_FC1F) == 0x1E20_2000 {
+            let a = f32::from_bits(d_reg[rn] as u32);
+            let b = f32::from_bits(d_reg[rm] as u32);
+            nzcv = if a.is_nan() || b.is_nan() {
+                (false, false, true, true)
+            } else if a < b {
+                (true, false, false, false)
+            } else if a == b {
+                (false, true, true, false)
+            } else {
+                (false, false, true, false)
+            };
         } else {
             return Err(format!("unsupported AArch64 instruction 0x{w:08x} at pc=0x{pc:016x}"));
         }

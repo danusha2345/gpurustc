@@ -4083,4 +4083,113 @@ mod tests {
         assert_eq!(aarch64::emu_exec_aarch64_i64(&res, "aa_fib_rec", &[10]).unwrap(), 55);
         assert_eq!(aarch64::emu_exec_aarch64_i64(&res, "aa_fib_rec", &[15]).unwrap(), 610);
     }
+
+    #[test]
+    fn wave24_aarch64_fp_f64_f32_and_unsigned_parity() {
+        let mut m = MirModule::default();
+
+        // Func 0: f64 arithmetic + fdiv + i64<->f64 + NaN-safe FCmpLt64
+        let f0_off = m.insts.len() as u32;
+        m.insts.extend_from_slice(&[
+            MirInst::new(MirOp::Param, 0, 0, 0, 0),     // a: f64 bits
+            MirInst::new(MirOp::Param, 1, 0, 0, 1),     // b: f64 bits
+            MirInst::new(MirOp::Param, 2, 0, 0, 2),     // k: i64
+            MirInst::new(MirOp::FAdd64, 3, 0, 1, 0),    // a + b
+            MirInst::new(MirOp::FSub64, 4, 3, 1, 0),    // (a + b) - b
+            MirInst::new(MirOp::FMul64, 5, 4, 1, 0),    // * b
+            MirInst::new(MirOp::FDiv64, 6, 5, 1, 0),    // / b
+            MirInst::new(MirOp::I64ToF64, 7, 2, 0, 0),  // k as f64
+            MirInst::new(MirOp::FAdd64, 8, 6, 7, 0),    // + k
+            MirInst::new(MirOp::F64ToI64, 9, 8, 0, 0),  // as i64
+            MirInst::new(MirOp::FCmpLt64, 10, 0, 1, 0), // a < b (0 on NaN)
+            MirInst::new(MirOp::Add, 11, 9, 10, 0),
+            MirInst::new(MirOp::Ret, 0, 11, 0, 0),
+        ]);
+        m.func_names.push("aa_f64".into());
+        m.funcs.push(MirFuncHeader {
+            inst_offset: f0_off,
+            inst_count: (m.insts.len() as u32) - f0_off,
+            param_count: 3,
+            reg_count: 12,
+            flags: 0,
+        });
+
+        // Func 1: f32 arithmetic + fdiv + i32<->f32 + NaN-safe FCmpLt32
+        let f1_off = m.insts.len() as u32;
+        m.insts.extend_from_slice(&[
+            MirInst::new(MirOp::FParam32, 0, 0, 0, 0),
+            MirInst::new(MirOp::FParam32, 1, 0, 0, 1),
+            MirInst::new(MirOp::Param, 2, 0, 0, 2),
+            MirInst::new(MirOp::FMul32, 3, 0, 1, 0),
+            MirInst::new(MirOp::FDiv32, 4, 3, 1, 0),
+            MirInst::new(MirOp::I32ToF32, 5, 2, 0, 0),
+            MirInst::new(MirOp::FAdd32, 6, 4, 5, 0),
+            MirInst::new(MirOp::F32ToI32, 7, 6, 0, 0),
+            MirInst::new(MirOp::FCmpLt32, 8, 0, 1, 0),
+            MirInst::new(MirOp::Add, 9, 7, 8, 0),
+            MirInst::new(MirOp::FRet32, 0, 9, 0, 0),
+        ]);
+        m.func_names.push("aa_f32".into());
+        m.funcs.push(MirFuncHeader {
+            inst_offset: f1_off,
+            inst_count: (m.insts.len() as u32) - f1_off,
+            param_count: 3,
+            reg_count: 10,
+            flags: 0,
+        });
+
+        // Func 2: unsigned DivU, RemU, ShrU, CmpLtU
+        let f2_off = m.insts.len() as u32;
+        m.insts.extend_from_slice(&[
+            MirInst::new(MirOp::Param, 0, 0, 0, 0),
+            MirInst::new(MirOp::Param, 1, 0, 0, 1),
+            MirInst::new(MirOp::DivU, 2, 0, 1, 0),
+            MirInst::new(MirOp::RemU, 3, 0, 1, 0),
+            MirInst::new(MirOp::CmpLtU, 4, 0, 1, 0),
+            MirInst::new(MirOp::Add, 5, 2, 3, 0),
+            MirInst::new(MirOp::Add, 6, 5, 4, 0),
+            MirInst::new(MirOp::Ret, 0, 6, 0, 0),
+        ]);
+        m.func_names.push("aa_unsigned".into());
+        m.funcs.push(MirFuncHeader {
+            inst_offset: f2_off,
+            inst_count: (m.insts.len() as u32) - f2_off,
+            param_count: 2,
+            reg_count: 7,
+            flags: 0,
+        });
+
+        let res = codegen_module_cpu(&m, TargetAbi::Aarch64).expect("AArch64 FP codegen");
+        assert_eq!(
+            aarch64::emu_exec_aarch64_i64(
+                &res,
+                "aa_f64",
+                &[(3.5_f64).to_bits() as i64, (7.0_f64).to_bits() as i64, 10]
+            )
+            .unwrap(),
+            13 + 1
+        );
+        assert_eq!(
+            aarch64::emu_exec_aarch64_i64(
+                &res,
+                "aa_f64",
+                &[(3.5_f64).to_bits() as i64, f64::NAN.to_bits() as i64, 10]
+            )
+            .unwrap(),
+            0 // NaN arithmetic -> 0, FCmpLt64(3.5, NaN) -> 0
+        );
+        assert_eq!(
+            aarch64::emu_exec_aarch64_i64(
+                &res,
+                "aa_f32",
+                &[(4.25_f32).to_bits() as i64, (2.0_f32).to_bits() as i64, 5]
+            )
+            .unwrap(),
+            9 + 0
+        );
+        assert_eq!(
+            aarch64::emu_exec_aarch64_i64(&res, "aa_unsigned", &[100, 7]).unwrap(),
+            (100 / 7) + (100 % 7) + 0
+        );
+    }
 }

@@ -512,7 +512,11 @@ fn verify_bench_execution(
         for &idx in &indices {
             let fn_name = format!("f_{idx}");
             for &(a, b) in &inputs {
-                let got = gpurustc_codegen::jit_exec_i64(res, &fn_name, &[a, b])?;
+                let got = if res.abi.is_aarch64() {
+                    gpurustc_codegen::aarch64::emu_exec_aarch64_i64(res, &fn_name, &[a, b])?
+                } else {
+                    gpurustc_codegen::jit_exec_i64(res, &fn_name, &[a, b])?
+                };
                 let expected = expected_bench_val(idx, a, b);
                 if got != expected {
                     return Err(format!(
@@ -1228,16 +1232,16 @@ fn collect_rs_files(dir: &Path, out: &mut Vec<PathBuf>) -> Result<(), String> {
 
 fn print_usage() {
     eprintln!(
-        "gpurustc v{} — 5-ISA GPU-Accelerated Rust Compiler (NVIDIA CUDA + AMD HIP)",
+        "gpurustc v{} — 6-ISA GPU-Accelerated Rust Compiler (NVIDIA CUDA + AMD HIP)",
         env!("CARGO_PKG_VERSION")
     );
     eprintln!("Usage:");
-    eprintln!("  gpurustc compile <file.rs> -o <out.obj|out.o> [--emit coff|elf|riscv32imac|thumbv7em|thumbv6m|xtensa-esp32s3] [--target win64|sysv|riscv32imac|thumbv7em|thumbv6m|xtensa-esp32s3] [--opt-level 0|1|2|s] [--backend auto|gpu|cuda|hip|cpu|verify] [--gpu-backend auto|cuda|hip] [--gpus auto|all|0|0,1] [--no-opt]");
+    eprintln!("  gpurustc compile <file.rs> -o <out.obj|out.o> [--emit coff|elf|aarch64|riscv32imac|thumbv7em|thumbv6m|xtensa-esp32s3] [--target win64|sysv|aarch64|riscv32imac|thumbv7em|thumbv6m|xtensa-esp32s3] [--opt-level 0|1|2|s] [--backend auto|gpu|cuda|hip|cpu|verify] [--gpu-backend auto|cuda|hip] [--gpus auto|all|0|0,1] [--no-opt]");
     eprintln!("  gpurustc run <file.rs> --fn <name> [--arg <i64> ...] [--opt-level 0|1|2|s] [--backend auto|gpu|cuda|hip|cpu|verify] [--gpu-backend auto|cuda|hip] [--gpus auto|all|0|0,1] [--no-opt]");
     eprintln!("  gpurustc bench-exec <file.rs> --fn <name> [--arg <i64> ...] [--iters 1000] [--opt-level 0|1|2|s] [--backend auto|gpu|cuda|hip|cpu|verify] [--gpu-backend auto|cuda|hip] [--gpus auto|all|0|0,1] [--no-opt]");
-    eprintln!("  gpurustc bench [--funcs 10000] [--target win64|sysv|riscv32imac|thumbv7em|thumbv6m|xtensa-esp32s3] [--opt-level 0|1|2|s] [--backend auto|gpu|cuda|hip|cpu|verify] [--gpu-backend auto|cuda|hip] [--gpus auto|all|0|0,1] [--dump-src <path.rs>] [--compare-rustc] [--verify-exec] [--no-opt]");
+    eprintln!("  gpurustc bench [--funcs 10000] [--target win64|sysv|aarch64|riscv32imac|thumbv7em|thumbv6m|xtensa-esp32s3] [--opt-level 0|1|2|s] [--backend auto|gpu|cuda|hip|cpu|verify] [--gpu-backend auto|cuda|hip] [--gpus auto|all|0|0,1] [--dump-src <path.rs>] [--compare-rustc] [--verify-exec] [--no-opt]");
     eprintln!("  gpurustc corpus <dir> [--backend auto|gpu|cuda|hip|cpu|verify] [--gpu-backend auto|cuda|hip] [--gpus auto|all|0|0,1]");
-    eprintln!("  gpurustc mir-compile <file.mir> [--fn <name> --arg <i64> ...] [-o <out.obj|out.o>] [--emit coff|elf|riscv32imac|thumbv7em|thumbv6m|xtensa-esp32s3] [--target win64|sysv|riscv32imac|thumbv7em|thumbv6m|xtensa-esp32s3] [--opt-level 0|1|2|s] [--backend auto|gpu|cuda|hip|cpu|verify] [--gpu-backend auto|cuda|hip] [--gpus auto|all|0|0,1] [--no-opt]");
+    eprintln!("  gpurustc mir-compile <file.mir> [--fn <name> --arg <i64> ...] [-o <out.obj|out.o>] [--emit coff|elf|aarch64|riscv32imac|thumbv7em|thumbv6m|xtensa-esp32s3] [--target win64|sysv|aarch64|riscv32imac|thumbv7em|thumbv6m|xtensa-esp32s3] [--opt-level 0|1|2|s] [--backend auto|gpu|cuda|hip|cpu|verify] [--gpu-backend auto|cuda|hip] [--gpus auto|all|0|0,1] [--no-opt]");
     eprintln!("  gpurustc doctor");
     eprintln!("  gpurustc cargo-stats <summary.ndjson>");
     eprintln!("  gpurustc daemon start|status|stop [--background] [--gpus auto|all|0,1] [--gpu-backend auto|cuda|hip] [--cache-mb auto|N] [--idle-secs 600]");
