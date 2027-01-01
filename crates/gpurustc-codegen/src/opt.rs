@@ -4765,7 +4765,8 @@ fn reuse_dead_vregs_for_target(
         let mut seen_def_gen = vec![0u32; max_r];
         let mut rbd_gen = vec![0u32; max_r];
         let mut epoch = 0u32;
-        for _ in 0..8 {
+        let mut converged = false;
+        for _ in 0..32 {
             let mut changed = false;
             for &(s, e) in &loops {
                 epoch = epoch.wrapping_add(1);
@@ -4808,8 +4809,12 @@ fn reuse_dead_vregs_for_target(
                 }
             }
             if !changed {
+                converged = true;
                 break;
             }
+        }
+        if !converged {
+            return;
         }
     }
 

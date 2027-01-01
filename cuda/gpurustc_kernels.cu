@@ -6749,7 +6749,8 @@ __global__ GPURUSTC_LAUNCH_BOUNDS_64 void k_mir_to_xtensa(
                 uint16_t m = in.dst, x_reg = in.lhs;
                 GpuMirInst i1 = insts[fn.inst_offset + k + 1u];
                 GpuMirInst i2 = insts[fn.inst_offset + k + 2u];
-                if (i1.op == 10u
+                if (m != x_reg
+                    && i1.op == 10u
                     && ((i1.lhs == x_reg && i1.rhs == m) || (i1.lhs == m && i1.rhs == x_reg))
                     && i1.dst != m
                     && i2.op == 4u && i2.lhs == i1.dst && i2.rhs == m && i2.dst != m

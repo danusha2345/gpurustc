@@ -3835,5 +3835,29 @@ mod tests {
                 res_gap.metas[0].code_len
             );
         }
+
+        // Bug 11 (WaveAudit): Xtensa abs peephole must require m != x_reg.
+        // Counterexample: r0 = r0 >>s 31; r1 = r0 ^ r0; r2 = r1 - r0 => on x=-5 must return 1 (NOT 5).
+        {
+            let insts = vec![
+                MirInst::new(MirOp::Param, 0, 0, 0, 0),
+                MirInst::new(MirOp::ConstI64, 3, 0, 0, 31),
+                MirInst::new(MirOp::Shr, 0, 0, 3, 0),    // m == x_reg == 0!
+                MirInst::new(MirOp::BitXor, 1, 0, 0, 0), // 0
+                MirInst::new(MirOp::Sub, 2, 1, 0, 0),    // -m = 1 for x < 0
+                MirInst::new(MirOp::Ret, 0, 2, 0, 0),
+            ];
+            let m = make_single("bug11_xtensa_abs_alias", insts, 1, 4);
+            let res = codegen_module_cpu(&m, TargetAbi::XtensaEsp32s3).expect("bug11 codegen");
+            assert_eq!(
+                emu_mcu::emu_exec_i32(&res, "bug11_xtensa_abs_alias", &[-5], &mut mmio).unwrap(),
+                1,
+                "Bug 11: m == x_reg must NOT fold into hardware abs"
+            );
+            assert_eq!(
+                emu_mcu::emu_exec_i32(&res, "bug11_xtensa_abs_alias", &[5], &mut mmio).unwrap(),
+                0
+            );
+        }
     }
 }

@@ -1356,7 +1356,8 @@ pub fn emit_function_xtensa_with_relocs(
                     let x_reg = inst.lhs;
                     let i1 = insts[k + 1];
                     let i2 = insts[k + 2];
-                    if i1.op == MirOp::BitXor as u16
+                    if m != x_reg
+                        && i1.op == MirOp::BitXor as u16
                         && ((i1.lhs == x_reg && i1.rhs == m) || (i1.lhs == m && i1.rhs == x_reg))
                         && i1.dst != m
                         && i2.op == MirOp::Sub as u16

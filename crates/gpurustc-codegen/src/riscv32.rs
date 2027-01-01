@@ -384,7 +384,7 @@ pub fn has_unsupported_64bit_on_mcu(insts: &[MirInst]) -> bool {
             _ => {
                 let writes = !matches!(
                     inst.op,
-                    0 | 20 | 21 | 22 | 23 | 25 | 28 | 30 | 32 | 43 | 50
+                    0 | 20 | 21 | 22 | 23 | 25 | 28 | 30 | 32 | 43 | 50 | 52 | 61
                 );
                 if writes && (inst.dst as usize) < max_r {
                     cval[inst.dst as usize] = None;
