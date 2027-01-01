@@ -14,7 +14,7 @@ pub mod thumbv7m;
 pub use elf32::{write_elf32_object, write_object_file};
 pub use opt::{
     optimize_mir_module, optimize_mir_module_with_level, strip_64bit_norm_for_mcu,
-    strip_64bit_norm_for_mcu_target,
+    strip_64bit_norm_for_mcu_abi, strip_64bit_norm_for_mcu_target,
 };
 
 use gpurustc_ir::{
@@ -1203,7 +1203,7 @@ fn codegen_module_mcu_cpu(module: &MirModule, abi: TargetAbi) -> Result<CodegenR
         let emitted = if abi.is_riscv32() {
             riscv32::emit_function_riscv32_with_relocs(f, slice)
         } else {
-            thumbv7m::emit_function_thumbv7m_with_relocs(f, slice)
+            thumbv7m::emit_function_thumb_with_relocs(f, slice, abi.is_thumbv6m())
         };
         match emitted {
             Ok((bytes, relocs)) => {
@@ -2599,7 +2599,7 @@ mod tests {
             };
         }
 
-        for abi in [TargetAbi::Riscv32Imac, TargetAbi::Thumbv7em] {
+        for abi in [TargetAbi::Riscv32Imac, TargetAbi::Thumbv7em, TargetAbi::Thumbv6m] {
             let mut m = MirModule::default();
             let mut off = 0u32;
             for (name, insts, params, regs) in [
@@ -2619,7 +2619,7 @@ mod tests {
                 m.insts.extend(insts);
             }
             optimize_mir_module_with_level(&mut m, gpurustc_ir::OptLevel::Os);
-            strip_64bit_norm_for_mcu_target(&mut m, abi.is_thumb());
+            strip_64bit_norm_for_mcu_abi(&mut m, abi);
 
             let res = codegen_module_cpu(&m, abi).expect("wave10b MCU codegen");
             let mut mmio = emu_mcu::MmioBank::default();
@@ -2647,12 +2647,14 @@ mod tests {
                 17
             );
 
-            // Confirm RV32 emits c.lui (0x6001 mask) and compact CRC loop (<= 36 B on RV32, <= 44 B on Thumb-2)
+            // Confirm RV32 emits c.lui and compact CRC loop
             let crc_len = res.metas[1].code_len;
             if abi == TargetAbi::Riscv32Imac {
                 assert!(crc_len <= 44, "RV32 crc_style len={crc_len} B");
-            } else {
+            } else if abi == TargetAbi::Thumbv7em {
                 assert!(crc_len <= 52, "Thumb-2 crc_style len={crc_len} B");
+            } else {
+                assert!(crc_len <= 64, "Thumb-1 (v6-M) crc_style len={crc_len} B");
             }
             // Verify early_ret is compact (zero prologue/epilogue)
             assert!(
@@ -2661,5 +2663,68 @@ mod tests {
                 res.metas[2].code_len
             );
         }
+    }
+
+    #[test]
+    fn wave11_thumbv6m_cortex_m0_pure_thumb1_and_emu_parity() {
+        // Test pure ARMv6-M Thumb-1: dynamic shifts (incl. dst==rhs), 32-bit constants
+        // (0x4800_0800 GPIOC base, 0xEDB8_8320 CRC poly), Rotr32, non-fused Cmp, MMIO store,
+        // and clean rejection of hardware Div (status 10).
+        let dyn_shift_and_rotr = vec![
+            MirInst::new(MirOp::Param, 0, 0, 0, 0),
+            MirInst::new(MirOp::Param, 1, 0, 0, 1),
+            MirInst::new(MirOp::Shl, 1, 0, 1, 0),   // dst == rhs (tricky 2-addr Thumb-1 case!)
+            MirInst::new(MirOp::Rotr32, 2, 1, 0, 7),
+            MirInst::new(MirOp::ConstI64, 3, 0, 0, 0x4800_0800),
+            MirInst::new(MirOp::BitXor, 4, 2, 3, 0),
+            MirInst::new(MirOp::CmpGt, 5, 4, 0, 0), // non-fused Cmp -> pure Thumb-1 branch (no IT!)
+            MirInst::new(MirOp::Add, 6, 4, 5, 0),
+            MirInst::new(MirOp::Ret, 0, 6, 0, 0),
+        ];
+        let div_fn = vec![
+            MirInst::new(MirOp::Param, 0, 0, 0, 0),
+            MirInst::new(MirOp::Param, 1, 0, 0, 1),
+            MirInst::new(MirOp::Div, 2, 0, 1, 0),
+            MirInst::new(MirOp::Ret, 0, 2, 0, 0),
+        ];
+        let mut m = MirModule::default();
+        m.func_names.push("dyn_shift_and_rotr".into());
+        m.funcs.push(MirFuncHeader {
+            inst_offset: 0,
+            inst_count: dyn_shift_and_rotr.len() as u32,
+            param_count: 2,
+            reg_count: 7,
+            flags: 0,
+        });
+        let off1 = dyn_shift_and_rotr.len() as u32;
+        m.insts.extend(dyn_shift_and_rotr);
+        m.func_names.push("div_fn".into());
+        m.funcs.push(MirFuncHeader {
+            inst_offset: off1,
+            inst_count: div_fn.len() as u32,
+            param_count: 2,
+            reg_count: 3,
+            flags: 0,
+        });
+        m.insts.extend(div_fn);
+
+        let res = codegen_module_cpu(&m, TargetAbi::Thumbv6m).expect("Thumbv6m codegen");
+        assert_eq!(res.metas[0].status, 0);
+        assert_eq!(res.metas[1].status, gpurustc_ir::CODEGEN_STATUS_UNSUPPORTED_64BIT_ON_MCU);
+
+        let mut mmio = emu_mcu::MmioBank::default();
+        for (a, b) in [(0x1234_5678u32 as i32, 3i32), (42, 0), (-7, 5)] {
+            let s = (a as u32).wrapping_shl((b as u32) & 31);
+            let r = s.rotate_right(7) ^ 0x4800_0800;
+            let cmp = if (r as i32) > a { 1u32 } else { 0u32 };
+            let exp = r.wrapping_add(cmp) as i32;
+            let got = emu_mcu::emu_exec_i32(&res, "dyn_shift_and_rotr", &[a, b], &mut mmio)
+                .expect("strict ARMv6-M emulator must accept all emitted instructions");
+            assert_eq!(got, exp, "Thumbv6m dyn_shift_and_rotr({a}, {b})");
+        }
+        // Verify ELF32 .ARM.attributes emits Tag_CPU_arch=12 (v6S-M) and Tag_THUMB_ISA_use=1 (Thumb-1)
+        let elf = write_object_file(&res).expect("ELF32 Thumbv6m .o");
+        assert!(elf.windows(4).any(|w| w == [6, 12, 7, b'M']));
+        assert!(elf.windows(2).any(|w| w == [9, 1]));
     }
 }

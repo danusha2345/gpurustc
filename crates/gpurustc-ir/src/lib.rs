@@ -221,6 +221,7 @@ pub enum TargetAbi {
     SysV = 1,
     Riscv32Imac = 2,
     Thumbv7em = 3,
+    Thumbv6m = 4,
 }
 
 impl TargetAbi {
@@ -237,6 +238,7 @@ impl TargetAbi {
             1 => Some(Self::SysV),
             2 => Some(Self::Riscv32Imac),
             3 => Some(Self::Thumbv7em),
+            4 => Some(Self::Thumbv6m),
             _ => None,
         }
     }
@@ -246,7 +248,7 @@ impl TargetAbi {
     }
 
     pub const fn is_mcu(self) -> bool {
-        matches!(self, Self::Riscv32Imac | Self::Thumbv7em)
+        matches!(self, Self::Riscv32Imac | Self::Thumbv7em | Self::Thumbv6m)
     }
 
     pub const fn is_riscv32(self) -> bool {
@@ -254,20 +256,24 @@ impl TargetAbi {
     }
 
     pub const fn is_thumb(self) -> bool {
-        matches!(self, Self::Thumbv7em)
+        matches!(self, Self::Thumbv7em | Self::Thumbv6m)
+    }
+
+    pub const fn is_thumbv6m(self) -> bool {
+        matches!(self, Self::Thumbv6m)
     }
 
     pub const fn object_extension(self) -> &'static str {
         match self {
             Self::Win64 => ".obj",
-            Self::SysV | Self::Riscv32Imac | Self::Thumbv7em => ".o",
+            Self::SysV | Self::Riscv32Imac | Self::Thumbv7em | Self::Thumbv6m => ".o",
         }
     }
 
     pub const fn code_alignment(self) -> usize {
         match self {
             Self::Win64 | Self::SysV => 16,
-            Self::Riscv32Imac | Self::Thumbv7em => 4,
+            Self::Riscv32Imac | Self::Thumbv7em | Self::Thumbv6m => 4,
         }
     }
 
@@ -277,6 +283,7 @@ impl TargetAbi {
             Self::SysV => "sysv",
             Self::Riscv32Imac => "riscv32imac",
             Self::Thumbv7em => "thumbv7em",
+            Self::Thumbv6m => "thumbv6m",
         }
     }
 
@@ -284,6 +291,13 @@ impl TargetAbi {
         let t = triple.trim().to_ascii_lowercase();
         if t.starts_with("riscv32") || t == "rv32imac" || t == "rv32im" || t == "rv32" {
             Some(Self::Riscv32Imac)
+        } else if t.starts_with("thumbv6m")
+            || t == "thumb1"
+            || t == "cortex-m0"
+            || t == "cortex-m0+"
+            || t == "armv6m"
+        {
+            Some(Self::Thumbv6m)
         } else if t.starts_with("thumbv7m")
             || t.starts_with("thumbv7em")
             || t.starts_with("thumbv8m")

@@ -361,3 +361,21 @@ export GPURUSTC_MIR_OFFLOAD=1
 cargo check
 ./target/release/gpurustc cargo-stats
 ```
+
+
+---
+
+## Wave 11 — ARM Cortex-M0 (`TargetAbi::Thumbv6m`, Pure 16-bit Thumb-1) & Live STM32F051R8T6 Discovery Kit HIL
+
+- **New 4th target ISA (`TargetAbi::Thumbv6m`):** Pure 16-bit ARMv6-M Thumb-1 codegen across CPU (`thumbv7m.rs` `is_v6m`), CUDA (`k_mir_to_thumbv7m` `abi == 4u`), ELF32 (`.ARM.attributes` `Tag_CPU_arch=12` v6S-M, `Tag_THUMB_ISA_use=1` Thumb-1), strict ARMv6-M emulator (rejecting any non-`BL`/`DMB` 32-bit Thumb-2 instruction and `IT` blocks), and `strip_64bit_norm_for_mcu_abi` (including function-wide single-definition constant tracking surviving `-O2` LICM hoisting).
+- **2× NVIDIA RTX 3090 (`CUDA 12.9`, `--threads 0` fatbin rebuild in `104.5 s`, 0 warnings):**
+  - **100% GPU↔CPU byte parity** verified on `stm32f051_gpu_kernels.o` (6 funcs), `examples/mcu_firmware.rs` (all 3 MCU ISAs), and `10,000` funcs (`[VERIFY-MCU-EMU] PASS (thumbv6m)`).
+  - **1,000,000 functions (9,000,000 LOC, 163.86 MB) full-VRAM E2E:**
+    - **`thumbv6m` (`ARMv6-M`):** **`80.19 ms`** (**`112.24 MLOC/s`**, **`2,043.4 MB/s`**) vs CPU **`6,483.99 ms`** (**`80.9×`** speedup)
+    - **`thumbv7em` (`ARMv7E-M`):** **`79.66 ms`** (**`112.98 MLOC/s`**, **`2,057.0 MB/s`**)
+    - **`riscv32imac` (`RV32IMAC`):** **`84.20 ms`** (**`106.89 MLOC/s`**, **`1,946.1 MB/s`**)
+- **Live Silicon HIL (`STM32F051R8T6 Discovery Kit`, 64 KB Flash, 8 KB SRAM, 8 MHz HSI, ST-LINK/V2 `st-flash 1.9.0`):**
+  - Standalone `#![no_std]` demo [`examples/stm32f051_discovery_demo`](../examples/stm32f051_discovery_demo/src/main.rs): **`1,160 B`** total Flash binary (`1.77%` of 64 KB), `0 B` `.bss`/`.data`.
+  - **SRAM telemetry readback (`0x2000_0000`):** `magic=0x5731314F`, **`pass=6/6`** bit-exact vs `rustc -Os`, live `heartbeat=5 → 8` (+3/s), Green LED (`PC9`) solid ON, Blue LED (`PC8`) blinking via GPU-compiled `gpu_gpio_set_mask`.
+  - **Code size (`thumbv6m -Os` vs `rustc -Os`):** `gpu_pid_step_q8` **`18 < 22 B`**, `gpu_adc_clamp_scale` **`20 < 22 B`**, `gpu_fib_mcu` **`28 < 32 B`**, `gpu_crc32_step` `42 vs 36 B`, `gpu_gpio_set_mask` `22 vs 16 B`, `gpu_chacha_mix` `60 vs 44 B` (`5`-kernel `mcu_firmware` total: **`130 B` vs `128 B`**).
+  - **On-chip SysTick cycles:** `chacha512` **`26,632 vs 26,120 cyc`** (`0.98×` parity), `crc256` `34,764 vs 25,576 cyc` (zero literal pools).

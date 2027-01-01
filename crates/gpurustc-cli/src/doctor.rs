@@ -55,6 +55,7 @@ pub fn run_doctor() -> i32 {
         TargetAbi::SysV => "SysV (ELF64 .o)",
         TargetAbi::Riscv32Imac => "RISC-V RV32IMAC (ELF32 .o)",
         TargetAbi::Thumbv7em => "ARM Cortex-M Thumb-2 (ELF32 .o)",
+        TargetAbi::Thumbv6m => "ARM Cortex-M0 Thumb-1 (ELF32 .o)",
     };
 
     println!("gpurustc doctor (v{version})");
@@ -252,7 +253,7 @@ pub fn run_doctor() -> i32 {
                 failed = true;
             }
         }
-        TargetAbi::Riscv32Imac | TargetAbi::Thumbv7em => {}
+        TargetAbi::Riscv32Imac | TargetAbi::Thumbv7em | TargetAbi::Thumbv6m => {}
     }
 
     for pool in &active_pools {

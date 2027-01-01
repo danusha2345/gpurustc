@@ -177,7 +177,8 @@ pub fn emu_exec_i32(
     let entry_pc = CODE_BASE + meta.code_offset;
     match res.abi {
         TargetAbi::Riscv32Imac => exec_rv32(&res.code, entry_pc, args, mmio),
-        TargetAbi::Thumbv7em => exec_thumbv7m(&res.code, entry_pc, args, mmio),
+        TargetAbi::Thumbv7em => exec_thumbv7m(&res.code, entry_pc, args, mmio, false),
+        TargetAbi::Thumbv6m => exec_thumbv7m(&res.code, entry_pc, args, mmio, true),
         other => Err(format!("emu_exec_i32 requires MCU TargetAbi (got {other:?})")),
     }
 }
@@ -557,6 +558,7 @@ fn exec_thumbv7m(
     entry_pc: u32,
     args: &[i32],
     mmio: &mut MmioBank,
+    strict_v6m: bool,
 ) -> Result<i32, String> {
     let mut mem = EmuMem::new(code, mmio);
     let mut r = [0u32; 16];
@@ -592,6 +594,9 @@ fn exec_thumbv7m(
                 // nop
                 pc = next_pc;
             } else if (hw1 & 0xFF00) == 0xBF00 {
+                if strict_v6m {
+                    return Err(format!("illegal Thumb-2 IT insn 0x{hw1:04x} on ARMv6-M at pc=0x{pc:08x}"));
+                }
                 // IT block (ARMv7-M Table A7-3: bit 3 == firstcond[0] for T, !firstcond[0] for E)
                 let firstcond = ((hw1 >> 4) & 0xF) as u8;
                 let mask = (hw1 & 0xF) as u8;
@@ -691,6 +696,37 @@ fn exec_thumbv7m(
                 let rm = ((hw1 >> 3) & 7) as usize;
                 r[rd] ^= r[rm];
                 pc = next_pc;
+            } else if (hw1 & 0xFFC0) == 0x4080 {
+                // lsls rdn, rm (Thumb-1)
+                let rd = (hw1 & 7) as usize;
+                let rm = ((hw1 >> 3) & 7) as usize;
+                let sh = r[rm] & 0xFF;
+                r[rd] = if sh >= 32 { 0 } else { r[rd] << sh };
+                pc = next_pc;
+            } else if (hw1 & 0xFFC0) == 0x40C0 {
+                // lsrs rdn, rm (Thumb-1)
+                let rd = (hw1 & 7) as usize;
+                let rm = ((hw1 >> 3) & 7) as usize;
+                let sh = r[rm] & 0xFF;
+                r[rd] = if sh >= 32 { 0 } else { r[rd] >> sh };
+                pc = next_pc;
+            } else if (hw1 & 0xFFC0) == 0x4100 {
+                // asrs rdn, rm (Thumb-1)
+                let rd = (hw1 & 7) as usize;
+                let rm = ((hw1 >> 3) & 7) as usize;
+                let sh = r[rm] & 0xFF;
+                r[rd] = if sh >= 32 {
+                    ((r[rd] as i32) >> 31) as u32
+                } else {
+                    ((r[rd] as i32) >> sh) as u32
+                };
+                pc = next_pc;
+            } else if (hw1 & 0xFFC0) == 0x41C0 {
+                // rors rdn, rm (Thumb-1)
+                let rd = (hw1 & 7) as usize;
+                let rm = ((hw1 >> 3) & 7) as usize;
+                r[rd] = r[rd].rotate_right(r[rm] & 31);
+                pc = next_pc;
             } else if (hw1 & 0xFFC0) == 0x4240 {
                 // rsbs rd, rn, #0
                 let rd = (hw1 & 7) as usize;
@@ -755,6 +791,18 @@ fn exec_thumbv7m(
                 let rn = ((hw1 >> 3) & 7) as usize;
                 let off = (((hw1 >> 6) & 31) as u32) << 1;
                 r[rt] = mem.load_u16(r[rn].wrapping_add(off)) as u32;
+                pc = next_pc;
+            } else if (hw1 & 0xF800) == 0x9000 {
+                // str rt, [sp, #imm8*4] (Thumb-1)
+                let rt = ((hw1 >> 8) & 7) as usize;
+                let off = ((hw1 & 0xFF) as u32) << 2;
+                mem.store_u32(r[13].wrapping_add(off), r[rt]);
+                pc = next_pc;
+            } else if (hw1 & 0xF800) == 0x9800 {
+                // ldr rt, [sp, #imm8*4] (Thumb-1)
+                let rt = ((hw1 >> 8) & 7) as usize;
+                let off = ((hw1 & 0xFF) as u32) << 2;
+                r[rt] = mem.load_u32(r[13].wrapping_add(off));
                 pc = next_pc;
             } else if (hw1 & 0xF000) == 0xD000 && ((hw1 >> 8) & 0xF) < 0xE {
                 // b<cc>.n
@@ -837,6 +885,15 @@ fn exec_thumbv7m(
         }
 
         let hw2 = mem.fetch_u16(pc + 2)?;
+        if strict_v6m {
+            let is_bl = (hw1 & 0xF800) == 0xF000 && (hw2 & 0xD000) == 0xD000;
+            let is_dmb = hw1 == 0xF3BF && (hw2 & 0xFFF0) == 0x8F50;
+            if !is_bl && !is_dmb {
+                return Err(format!(
+                    "illegal 32-bit Thumb-2 insn 0x{hw1:04x}_0x{hw2:04x} on ARMv6-M at pc=0x{pc:08x}"
+                ));
+            }
+        }
         let mut next_pc = pc + 4;
         if !cond_exec {
             pc = next_pc;

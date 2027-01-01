@@ -53,14 +53,14 @@ fn build_riscv_attributes() -> Vec<u8> {
     out
 }
 
-fn build_arm_attributes() -> Vec<u8> {
+fn build_arm_attributes(is_v6m: bool) -> Vec<u8> {
     let mut sub = Vec::new();
     sub.push(1u8); // Tag_File
     let sub_len_pos = sub.len();
     sub.extend_from_slice(&0u32.to_le_bytes());
-    sub.extend_from_slice(&[6, 13]); // Tag_CPU_arch = v7E-M
+    sub.extend_from_slice(&[6, if is_v6m { 12 } else { 13 }]); // Tag_CPU_arch = v6S-M (12) / v7E-M (13)
     sub.extend_from_slice(&[7, b'M']); // Tag_CPU_arch_profile = 'M'
-    sub.extend_from_slice(&[9, 2]); // Tag_THUMB_ISA_use = Thumb-2
+    sub.extend_from_slice(&[9, if is_v6m { 1 } else { 2 }]); // Tag_THUMB_ISA_use = Thumb-1 (1) / Thumb-2 (2)
     sub.extend_from_slice(&[18, 4]); // Tag_ABI_PCS_wchar_t
     sub.extend_from_slice(&[24, 1]); // Tag_ABI_align_needed
     sub.extend_from_slice(&[25, 1]); // Tag_ABI_align_preserved
@@ -106,12 +106,12 @@ pub fn write_elf32_object_with_ext_calls(
             0u32,
             true,
         ),
-        TargetAbi::Thumbv7em => (
+        TargetAbi::Thumbv7em | TargetAbi::Thumbv6m => (
             EM_ARM,
             EF_ARM_EABI_VER5,
             b".ARM.attributes\0".as_slice(),
             SHT_ARM_ATTRIBUTES,
-            build_arm_attributes(),
+            build_arm_attributes(res.abi.is_thumbv6m()),
             1u32, // Mandatory Thumb interworking LSB on ARM STT_FUNC symbols
             false,
         ),
@@ -528,11 +528,13 @@ fn write_elf32_single_text(
 /// Unified object-file writer dispatching by `res.abi`:
 /// - `Win64` -> COFF `.obj`
 /// - `SysV` -> ELF64 `.o`
-/// - `Riscv32Imac` / `Thumbv7em` -> ELF32 `.o`
+/// - `Riscv32Imac` / `Thumbv7em` / `Thumbv6m` -> ELF32 `.o`
 pub fn write_object_file(res: &CodegenResult) -> Result<Vec<u8>, String> {
     match res.abi {
         TargetAbi::Win64 => Ok(write_coff_x64(res)),
         TargetAbi::SysV => Ok(write_elf64_x86_64(res)),
-        TargetAbi::Riscv32Imac | TargetAbi::Thumbv7em => write_elf32_object(res),
+        TargetAbi::Riscv32Imac | TargetAbi::Thumbv7em | TargetAbi::Thumbv6m => {
+            write_elf32_object(res)
+        }
     }
 }

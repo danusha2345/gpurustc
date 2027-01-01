@@ -5,7 +5,7 @@
 //! exact MMIO/division safety (never hoisting `Load*`, `Store*`, `Call`,
 //! `Div`, or `Rem` out of loops).
 
-use gpurustc_ir::{MirInst, MirModule, MirOp, OptLevel};
+use gpurustc_ir::{MirInst, MirModule, MirOp, OptLevel, TargetAbi};
 
 use crate::{MAX_LABELS, MAX_TRACKED_REGS};
 
@@ -191,12 +191,40 @@ pub fn strip_64bit_norm_for_mcu(module: &mut MirModule) {
 
 /// Target-aware variant of [`strip_64bit_norm_for_mcu`] (`is_thumb = true` for Thumb-2).
 pub fn strip_64bit_norm_for_mcu_target(module: &mut MirModule, is_thumb: bool) {
+    let abi = if is_thumb {
+        TargetAbi::Thumbv7em
+    } else {
+        TargetAbi::Riscv32Imac
+    };
+    strip_64bit_norm_for_mcu_abi(module, abi);
+}
+
+/// Full ABI-aware MCU normalization pass (`Riscv32Imac`, `Thumbv7em`, `Thumbv6m`).
+pub fn strip_64bit_norm_for_mcu_abi(module: &mut MirModule, abi: TargetAbi) {
+    let is_thumb = abi.is_thumb();
+    let is_v6m = abi.is_thumbv6m();
     let mut new_insts = Vec::with_capacity(module.insts.len());
     for func in &mut module.funcs {
         let s = func.inst_offset as usize;
         let e = s.saturating_add(func.inst_count as usize).min(module.insts.len());
         let mut fi = module.insts[s..e].to_vec();
         let mut next_reg = max_reg_in(&fi, func.reg_count);
+
+        // Track function-wide single-definition constants (survives LICM hoisting
+        // of `32` / `0xFFFF_FFFF` out of loops at `-O2`) alongside per-block `cval`.
+        let mut def_count = vec![0u32; next_reg];
+        let mut single_const = vec![None::<i64>; next_reg];
+        for inst in &fi {
+            if writes_dst(inst.op) && (inst.dst as usize) < next_reg {
+                let d = inst.dst as usize;
+                def_count[d] += 1;
+                if def_count[d] == 1 && inst.op == MirOp::ConstI64 as u16 {
+                    single_const[d] = Some(inst.imm);
+                } else {
+                    single_const[d] = None;
+                }
+            }
+        }
 
         // Identify constant registers holding 32 or 0xFFFF_FFFF in each basic block.
         let mut cval = vec![None::<i64>; next_reg];
@@ -224,14 +252,18 @@ pub fn strip_64bit_norm_for_mcu_target(module: &mut MirModule, is_thumb: bool) {
                 }
                 x if x == MirOp::Shl as u16 => {
                     let d = inst.dst as usize;
-                    let rhs_is_32 = (inst.rhs as usize) < next_reg && cval[inst.rhs as usize] == Some(32);
+                    let rhs_is_32 = (inst.rhs as usize) < next_reg
+                        && (cval[inst.rhs as usize] == Some(32)
+                            || single_const[inst.rhs as usize] == Some(32));
                     if d < next_reg {
                         cval[d] = None;
                         shl32_src[d] = if rhs_is_32 { Some(inst.lhs) } else { None };
                     }
                 }
                 x if x == MirOp::Shr as u16 || x == MirOp::ShrU as u16 => {
-                    let rhs_is_32 = (inst.rhs as usize) < next_reg && cval[inst.rhs as usize] == Some(32);
+                    let rhs_is_32 = (inst.rhs as usize) < next_reg
+                        && (cval[inst.rhs as usize] == Some(32)
+                            || single_const[inst.rhs as usize] == Some(32));
                     let src_opt = if (inst.lhs as usize) < next_reg { shl32_src[inst.lhs as usize] } else { None };
                     if rhs_is_32 {
                         if let Some(orig_x) = src_opt {
@@ -245,8 +277,12 @@ pub fn strip_64bit_norm_for_mcu_target(module: &mut MirModule, is_thumb: bool) {
                     }
                 }
                 x if x == MirOp::BitAnd as u16 => {
-                    let l_mask = (inst.lhs as usize) < next_reg && cval[inst.lhs as usize] == Some(0xFFFF_FFFF);
-                    let r_mask = (inst.rhs as usize) < next_reg && cval[inst.rhs as usize] == Some(0xFFFF_FFFF);
+                    let l_mask = (inst.lhs as usize) < next_reg
+                        && (cval[inst.lhs as usize] == Some(0xFFFF_FFFF)
+                            || single_const[inst.lhs as usize] == Some(0xFFFF_FFFF));
+                    let r_mask = (inst.rhs as usize) < next_reg
+                        && (cval[inst.rhs as usize] == Some(0xFFFF_FFFF)
+                            || single_const[inst.rhs as usize] == Some(0xFFFF_FFFF));
                     if r_mask {
                         fi[i] = MirInst::new(MirOp::Copy, inst.dst, inst.lhs, 0, 0);
                     } else if l_mask {
@@ -274,13 +310,15 @@ pub fn strip_64bit_norm_for_mcu_target(module: &mut MirModule, is_thumb: bool) {
         coalesce_dead_copies(&mut fi, next_reg);
         normalize_counted_loops(&mut fi, &mut next_reg);
         hoist_diamond_common_prefix(&mut fi);
-        recognize_mcu_rotr32(&mut fi, next_reg);
+        if !is_v6m {
+            recognize_mcu_rotr32(&mut fi, next_reg);
+        }
         fold_signed_range_checks(&mut fi, &mut next_reg, is_thumb);
         fold_leaf_tail_returns(&mut fi, is_thumb);
-        hoist_loop_large_consts(&mut fi, next_reg, is_thumb);
+        hoist_loop_large_consts(&mut fi, next_reg, is_thumb, is_v6m);
         eliminate_dead_code(&mut fi, next_reg);
         coalesce_dead_copies(&mut fi, next_reg);
-        reuse_dead_vregs(&mut fi, &mut next_reg, is_thumb);
+        reuse_dead_vregs(&mut fi, &mut next_reg, is_thumb, is_v6m);
         compact_vregs(&mut fi, &mut next_reg);
 
         let new_off = new_insts.len() as u32;
@@ -1701,7 +1739,7 @@ fn is_cmp_op(op: u16) -> bool {
 }
 
 #[inline]
-fn is_mcu_foldable_const_for_op(next_op: u16, imm: i64, is_thumb: bool) -> bool {
+fn is_mcu_foldable_const_for_op(next_op: u16, imm: i64, is_thumb: bool, is_v6m: bool) -> bool {
     if is_thumb {
         match next_op {
             x if x == MirOp::Add as u16 || x == MirOp::Sub as u16 => (-255..=255).contains(&imm),
@@ -1709,7 +1747,7 @@ fn is_mcu_foldable_const_for_op(next_op: u16, imm: i64, is_thumb: bool) -> bool 
                 || x == MirOp::BitOr as u16
                 || x == MirOp::BitXor as u16 =>
             {
-                (0..=255).contains(&imm)
+                !is_v6m && (0..=255).contains(&imm)
             }
             x if x == MirOp::Shl as u16
                 || x == MirOp::Shr as u16
@@ -2467,7 +2505,7 @@ fn fold_leaf_tail_returns(insts: &mut Vec<MirInst>, is_thumb: bool) {
 /// Hoist large non-foldable `ConstI64` literals (e.g. 8-byte `lui+addi` CRC32
 /// polynomial) out of single-entry loops when loop-carried/live-in register
 /// pressure is low enough to avoid pushing callee-saved registers or spilling.
-fn hoist_loop_large_consts(insts: &mut Vec<MirInst>, next_reg: usize, is_thumb: bool) {
+fn hoist_loop_large_consts(insts: &mut Vec<MirInst>, next_reg: usize, is_thumb: bool, is_v6m: bool) {
     insts.retain(|i| i.op != MirOp::Nop as u16);
     if insts.len() < 4 {
         return;
@@ -2587,7 +2625,7 @@ fn hoist_loop_large_consts(insts: &mut Vec<MirInst>, next_reg: usize, is_thumb: 
             if k + 1 < insts.len()
                 && insts[k + 1].rhs == inst.dst
                 && insts[k + 1].lhs != inst.dst
-                && is_mcu_foldable_const_for_op(insts[k + 1].op, inst.imm, is_thumb)
+                && is_mcu_foldable_const_for_op(insts[k + 1].op, inst.imm, is_thumb, is_v6m)
             {
                 continue;
             }
@@ -2626,7 +2664,7 @@ fn hoist_loop_large_consts(insts: &mut Vec<MirInst>, next_reg: usize, is_thumb: 
 /// register slots while pinning only genuinely foldable `ConstI64` and fusable
 /// `Cmp* + BrIfZero` single-use temps so MCU `leaf_rvc_mode` / `leaf_low_mode`
 /// stay active without pushing callee-saved registers or spilling to stack.
-fn reuse_dead_vregs(func_insts: &mut Vec<MirInst>, next_reg: &mut usize, is_thumb: bool) {
+fn reuse_dead_vregs(func_insts: &mut Vec<MirInst>, next_reg: &mut usize, is_thumb: bool, is_v6m: bool) {
     func_insts.retain(|i| i.op != MirOp::Nop as u16);
     if func_insts.is_empty() {
         *next_reg = 0;
@@ -2757,7 +2795,7 @@ fn reuse_dead_vregs(func_insts: &mut Vec<MirInst>, next_reg: &mut usize, is_thum
         if def_op == MirOp::ConstI64 as u16 {
             if nxt.rhs as usize == r
                 && nxt.lhs as usize != r
-                && is_mcu_foldable_const_for_op(nxt.op, func_insts[k].imm, is_thumb)
+                && is_mcu_foldable_const_for_op(nxt.op, func_insts[k].imm, is_thumb, is_v6m)
             {
                 pinned[r] = true;
             }

@@ -2243,7 +2243,7 @@ impl GpuCompilerContext {
                 self.k_mir_riscv32.ok_or_else(|| "k_mir_to_riscv32 missing from GPU kernel binary".to_string())?,
                 "k_mir_to_riscv32",
             ),
-            TargetAbi::Thumbv7em => (
+            TargetAbi::Thumbv7em | TargetAbi::Thumbv6m => (
                 self.k_mir_thumbv7m.ok_or_else(|| "k_mir_to_thumbv7m missing from GPU kernel binary".to_string())?,
                 "k_mir_to_thumbv7m",
             ),
@@ -2869,7 +2869,7 @@ impl GpuCompilerContext {
                 Some(k) => (k, "k_mir_to_riscv32"),
                 None => return Ok(None),
             },
-            TargetAbi::Thumbv7em => match self.k_mir_thumbv7m {
+            TargetAbi::Thumbv7em | TargetAbi::Thumbv6m => match self.k_mir_thumbv7m {
                 Some(k) => (k, "k_mir_to_thumbv7m"),
                 None => return Ok(None),
             },

@@ -24,7 +24,7 @@ use std::process::{Command, Stdio};
 use std::time::Instant;
 
 use gpurustc_codegen::{
-    optimize_mir_module_with_level, strip_64bit_norm_for_mcu_target, write_object_file,
+    optimize_mir_module_with_level, strip_64bit_norm_for_mcu_abi, write_object_file,
 };
 use gpurustc_cuda::{ActiveGpuBackend, GpuBackend, GpuCompilerContext};
 use gpurustc_ir::{CodegenResult, OptLevel, TargetAbi};
@@ -1075,7 +1075,7 @@ fn try_offload_mir(rustc_path: &str, rustc_args: &[String]) {
         .unwrap_or_else(TargetAbi::host_default);
     optimize_mir_module_with_level(&mut module, opt_level);
     if abi.is_mcu() && opt_level != OptLevel::O0 {
-        strip_64bit_norm_for_mcu_target(&mut module, abi.is_thumb());
+        strip_64bit_norm_for_mcu_abi(&mut module, abi);
     }
     let mir_parse_ms = t_parse.elapsed().as_secs_f64() * 1000.0;
     let gpu_backend_override = std::env::var("GPURUSTC_GPU_BACKEND")

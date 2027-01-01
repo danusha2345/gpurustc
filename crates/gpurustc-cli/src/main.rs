@@ -6,7 +6,7 @@ mod wrapper;
 use std::path::{Path, PathBuf};
 use std::time::Instant;
 use gpurustc_codegen::{
-    codegen_module_cpu, optimize_mir_module_with_level, strip_64bit_norm_for_mcu_target,
+    codegen_module_cpu, optimize_mir_module_with_level, strip_64bit_norm_for_mcu_abi,
     write_object_file,
 };
 use gpurustc_cuda::{ActiveGpuBackend, GpuBackend, GpuCompilerPool};
@@ -1327,8 +1327,9 @@ fn main() {
                     "elf" => TargetAbi::SysV,
                     "riscv32" | "rv32" | "riscv32imac" => TargetAbi::Riscv32Imac,
                     "thumb" | "thumbv7m" | "thumbv7em" | "cortex-m" => TargetAbi::Thumbv7em,
+                    "thumbv6m" | "thumb1" | "cortex-m0" | "armv6m" => TargetAbi::Thumbv6m,
                     other => {
-                        eprintln!("ERROR: unsupported --emit format '{other}' (expected 'coff', 'elf', 'riscv32imac', or 'thumbv7em')");
+                        eprintln!("ERROR: unsupported --emit format '{other}' (expected 'coff', 'elf', 'riscv32imac', 'thumbv7em', or 'thumbv6m')");
                         std::process::exit(1);
                     }
                 }
@@ -1941,8 +1942,9 @@ fn main() {
                     "elf" => TargetAbi::SysV,
                     "riscv32" | "rv32" | "riscv32imac" => TargetAbi::Riscv32Imac,
                     "thumb" | "thumbv7m" | "thumbv7em" | "cortex-m" => TargetAbi::Thumbv7em,
+                    "thumbv6m" | "thumb1" | "cortex-m0" | "armv6m" => TargetAbi::Thumbv6m,
                     other => {
-                        eprintln!("ERROR: unsupported --emit format '{other}' (expected 'coff', 'elf', 'riscv32imac', or 'thumbv7em')");
+                        eprintln!("ERROR: unsupported --emit format '{other}' (expected 'coff', 'elf', 'riscv32imac', 'thumbv7em', or 'thumbv6m')");
                         std::process::exit(1);
                     }
                 }
@@ -1962,7 +1964,7 @@ fn main() {
             });
             optimize_mir_module_with_level(&mut module, opt_level);
             if abi.is_mcu() && opt_level != OptLevel::O0 {
-                strip_64bit_norm_for_mcu_target(&mut module, abi.is_thumb());
+                strip_64bit_norm_for_mcu_abi(&mut module, abi);
             }
             let parse_ms = t_parse.elapsed().as_secs_f64() * 1000.0;
 

@@ -8947,13 +8947,13 @@ pub fn then_some_and_ord(a: u64, b: u64, flag: bool) -> u64 {
         let mir_text = std::fs::read_to_string(&mir_path).expect("read mcu mir");
         let _ = std::fs::remove_file(&mir_path);
 
-        for abi in [TargetAbi::Riscv32Imac, TargetAbi::Thumbv7em] {
+        for abi in [TargetAbi::Riscv32Imac, TargetAbi::Thumbv7em, TargetAbi::Thumbv6m] {
             let mut module = parse_rustc_mir(&mir_text).expect("parse mcu mir");
             gpurustc_codegen::optimize_mir_module_with_level(
                 &mut module,
                 gpurustc_ir::OptLevel::O2,
             );
-            gpurustc_codegen::strip_64bit_norm_for_mcu_target(&mut module, abi.is_thumb());
+            gpurustc_codegen::strip_64bit_norm_for_mcu_abi(&mut module, abi);
             let res = codegen_module_cpu(&module, abi).expect("mcu codegen");
             let mut mmio = gpurustc_codegen::emu_mcu::MmioBank::default();
 
