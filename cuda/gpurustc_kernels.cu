@@ -3722,6 +3722,58 @@ static __device__ __forceinline__ bool mcu_unsupported_64bit(const GpuMirInst &i
     return false;
 }
 
+static __device__ __forceinline__ bool mcu_op_writes_dst(uint16_t op) {
+    switch (op) {
+    case 0u: case 20u: case 21u: case 22u: case 23u:
+    case 25u: case 28u: case 30u: case 32u: case 43u: case 50u:
+        return false;
+    default:
+        return true;
+    }
+}
+
+static __device__ __forceinline__ bool mcu_func_unsupported_64bit(const GpuMirInst *insts, uint32_t off, uint32_t cnt) {
+    uint8_t def_cnt[64];
+    uint8_t single_tag[64]; // 0 = unknown/multi, 1 = shift 0..31, 2 = bad shift (<0 || >=32)
+    uint8_t cval_tag[64];
+    for (int r = 0; r < 64; ++r) { def_cnt[r] = 0u; single_tag[r] = 0u; cval_tag[r] = 0u; }
+    for (uint32_t k = 0u; k < cnt; ++k) {
+        GpuMirInst in = insts[off + k];
+        if (mcu_unsupported_64bit(in)) return true;
+        if (mcu_op_writes_dst(in.op) && in.dst < 64u) {
+            uint8_t d = (uint8_t)in.dst;
+            if (def_cnt[d] < 2u) def_cnt[d]++;
+            if (def_cnt[d] == 1u && in.op == 1u) {
+                single_tag[d] = (in.imm >= 0LL && in.imm < 32LL) ? 1u : 2u;
+            } else {
+                single_tag[d] = 0u;
+            }
+        }
+    }
+    for (uint32_t k = 0u; k < cnt; ++k) {
+        GpuMirInst in = insts[off + k];
+        if (in.op == 0u) continue;
+        if (in.op == 20u || in.op == 21u || in.op == 22u || in.op == 23u || in.op == 26u) {
+            for (int r = 0; r < 64; ++r) cval_tag[r] = 0u;
+            continue;
+        }
+        if (in.op == 1u) {
+            if (in.dst < 64u) cval_tag[in.dst] = (in.imm >= 0LL && in.imm < 32LL) ? 1u : 2u;
+            continue;
+        }
+        if (in.op == 11u || in.op == 12u || in.op == 40u) {
+            if (in.rhs < 64u) {
+                uint8_t tag = (cval_tag[in.rhs] != 0u) ? cval_tag[in.rhs] : single_tag[in.rhs];
+                if (tag == 2u) return true;
+            }
+        }
+        if (mcu_op_writes_dst(in.op) && in.dst < 64u) {
+            cval_tag[in.dst] = 0u;
+        }
+    }
+    return false;
+}
+
 static __device__ __forceinline__ void rv_r(uint8_t *b, uint32_t &p, uint32_t c, uint32_t f7, uint8_t rs2, uint8_t rs1, uint32_t f3, uint8_t rd, uint32_t &e) {
     emit_u32_le(b, p, c, (f7 << 25) | (((uint32_t)rs2 & 31u) << 20) | (((uint32_t)rs1 & 31u) << 15) | (f3 << 12) | (((uint32_t)rd & 31u) << 7) | 0x33u, e);
 }
@@ -3879,7 +3931,8 @@ static __device__ __forceinline__ bool rv_foldable_const(const GpuMirInst *insts
     GpuMirInst nxt = insts[off + k + 1u];
     if (nxt.rhs != cur.dst || nxt.lhs == cur.dst) return false;
     switch (nxt.op) {
-    case 3u: case 8u: case 9u: case 10u: return cur.imm >= -2048LL && cur.imm <= 2047LL;
+    case 3u: case 9u: case 10u: return cur.imm >= -2048LL && cur.imm <= 2047LL;
+    case 8u: return (cur.imm >= -2048LL && cur.imm <= 2047LL) || cur.imm == 0xFFFFLL;
     case 4u: return cur.imm >= -2047LL && cur.imm <= 2048LL;
     case 11u: case 12u: case 40u: return cur.imm >= 0LL && cur.imm <= 31LL;
     case 14u: case 15u: case 16u: case 17u: case 18u: case 19u:
@@ -3916,14 +3969,12 @@ __global__ GPURUSTC_LAUNCH_BOUNDS_64 void k_mir_to_riscv32(
     uint32_t pos = 0u;
     uint32_t err = 0u;
 
-    for (uint32_t k = 0u; k < fn.inst_count; ++k) {
-        if (mcu_unsupported_64bit(insts[fn.inst_offset + k])) {
-            meta_out[fid].code_offset = base_off;
-            meta_out[fid].code_len = 0u;
-            meta_out[fid].status = 10u;
-            meta_out[fid].reserved = 0u;
-            return;
-        }
+    if (mcu_func_unsupported_64bit(insts, fn.inst_offset, fn.inst_count)) {
+        meta_out[fid].code_offset = base_off;
+        meta_out[fid].code_len = 0u;
+        meta_out[fid].status = 10u;
+        meta_out[fid].reserved = 0u;
+        return;
     }
 
     uint16_t reg_uses[64];
@@ -4178,7 +4229,12 @@ __global__ GPURUSTC_LAUNCH_BOUNDS_64 void k_mir_to_riscv32(
             uint8_t l = rread(5u, in.lhs);
             if (use_imm) {
                 int32_t iv = (int32_t)imm_val;
-                if (in.op == 8u && rv_is_rvc(d) && d == l && iv >= -32 && iv <= 31) {
+                if (in.op == 8u && imm_val == 0xFFFFLL) {
+                    if (d == l && d != 0u) emit_u16_le(buf, pos, stride_bytes, (uint16_t)(0x0002u | ((uint16_t)d << 7) | (16u << 2)), err);
+                    else emit_u32_le(buf, pos, stride_bytes, (16u << 20) | (((uint32_t)l & 31u) << 15) | (1u << 12) | (((uint32_t)d & 31u) << 7) | 0x13u, err);
+                    if (rv_is_rvc(d)) emit_u16_le(buf, pos, stride_bytes, (uint16_t)(0x8001u | (((uint16_t)(d - 8u)) << 7) | (16u << 2)), err);
+                    else emit_u32_le(buf, pos, stride_bytes, (16u << 20) | (((uint32_t)d & 31u) << 15) | (5u << 12) | (((uint32_t)d & 31u) << 7) | 0x13u, err);
+                } else if (in.op == 8u && rv_is_rvc(d) && d == l && iv >= -32 && iv <= 31) {
                     uint8_t u = (uint8_t)(int8_t)iv;
                     emit_u16_le(buf, pos, stride_bytes, (uint16_t)(0x8801u | (((uint16_t)(u >> 5) & 1u) << 12) | (((uint16_t)(d - 8u)) << 7) | (((uint16_t)(u & 0x1Fu)) << 2)), err);
                 } else {
@@ -4645,14 +4701,23 @@ __global__ GPURUSTC_LAUNCH_BOUNDS_64 void k_mir_to_thumbv7m(
     uint32_t pos = 0u;
     uint32_t err = 0u;
 
-    for (uint32_t k = 0u; k < fn.inst_count; ++k) {
-        GpuMirInst chk = insts[fn.inst_offset + k];
-        if (mcu_unsupported_64bit(chk) || (is_v6m && (chk.op == 6u || chk.op == 7u || chk.op == 44u || chk.op == 45u))) {
-            meta_out[fid].code_offset = base_off;
-            meta_out[fid].code_len = 0u;
-            meta_out[fid].status = 10u;
-            meta_out[fid].reserved = 0u;
-            return;
+    if (mcu_func_unsupported_64bit(insts, fn.inst_offset, fn.inst_count)) {
+        meta_out[fid].code_offset = base_off;
+        meta_out[fid].code_len = 0u;
+        meta_out[fid].status = 10u;
+        meta_out[fid].reserved = 0u;
+        return;
+    }
+    if (is_v6m) {
+        for (uint32_t k = 0u; k < fn.inst_count; ++k) {
+            GpuMirInst chk = insts[fn.inst_offset + k];
+            if (chk.op == 6u || chk.op == 7u || chk.op == 44u || chk.op == 45u) {
+                meta_out[fid].code_offset = base_off;
+                meta_out[fid].code_len = 0u;
+                meta_out[fid].status = 10u;
+                meta_out[fid].reserved = 0u;
+                return;
+            }
         }
     }
 

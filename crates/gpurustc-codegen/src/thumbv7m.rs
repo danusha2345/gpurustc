@@ -9,7 +9,7 @@ use gpurustc_ir::{
     CODEGEN_STATUS_UNSUPPORTED_64BIT_ON_MCU, CallReloc, MirFuncHeader, MirInst, MirOp,
 };
 
-use crate::riscv32::is_unsupported_64bit_on_mcu;
+use crate::riscv32::{has_unsupported_64bit_on_mcu, is_unsupported_64bit_on_mcu};
 use crate::MAX_LABELS;
 
 // Matches the 64-vreg tracking tables in `k_mir_to_thumbv7m` (`cuda/gpurustc_kernels.cu`).
@@ -870,13 +870,15 @@ pub fn emit_function_thumb_with_relocs(
     insts: &[MirInst],
     is_v6m: bool,
 ) -> Result<(Vec<u8>, Vec<CallReloc>), (u32, String)> {
+    if has_unsupported_64bit_on_mcu(insts) {
+        return Err((
+            CODEGEN_STATUS_UNSUPPORTED_64BIT_ON_MCU,
+            "function requires 64-bit integer/float or shift >= 32 on Cortex-M".into(),
+        ));
+    }
     for inst in insts {
         if is_unsupported_64bit_on_mcu(inst)
-            || (is_v6m
-                && matches!(
-                    inst.op,
-                    6 | 7 | 44 | 45
-                ))
+            || (is_v6m && matches!(inst.op, 6 | 7 | 44 | 45))
         {
             return Err((
                 CODEGEN_STATUS_UNSUPPORTED_64BIT_ON_MCU,

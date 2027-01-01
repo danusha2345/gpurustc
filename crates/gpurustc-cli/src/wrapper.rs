@@ -1038,18 +1038,18 @@ fn try_offload_mir(rustc_path: &str, rustc_args: &[String]) {
     };
     let _ = std::fs::remove_file(&mir_path);
 
+    let abi = extract_target_triple(rustc_args)
+        .and_then(|t| TargetAbi::from_target_triple(&t))
+        .unwrap_or_else(TargetAbi::host_default);
     let backend = std::env::var("GPURUSTC_BACKEND").unwrap_or_else(|_| "auto".to_string());
     let t_parse = Instant::now();
-    let mut module = match mir_import::parse_rustc_mir(&mir_text) {
-        Ok(m) if !m.funcs.is_empty() => m,
+    let mut module = match mir_import::parse_rustc_mir_for_abi(&mir_text, abi.is_mcu()) {
+        Ok((m, _)) if !m.funcs.is_empty() => m,
         _ => {
-            let abi_tag = extract_target_triple(rustc_args)
-                .and_then(|t| TargetAbi::from_target_triple(&t))
-                .unwrap_or_else(TargetAbi::host_default);
             let parse_ms = t_parse.elapsed().as_secs_f64() * 1000.0;
             eprintln!(
                 "[gpurustc-wrapper] crate={crate_name} rustc={rustc_ver} offloaded=0 funcs (0 B {} on {backend})",
-                abi_tag.short_name()
+                abi.short_name()
             );
             record_crate_summary(&CrateSummaryRecord {
                 crate_name: &crate_name,
@@ -1070,9 +1070,6 @@ fn try_offload_mir(rustc_path: &str, rustc_args: &[String]) {
         .ok()
         .and_then(|v| OptLevel::parse(&v).ok())
         .unwrap_or(OptLevel::O2);
-    let abi = extract_target_triple(rustc_args)
-        .and_then(|t| TargetAbi::from_target_triple(&t))
-        .unwrap_or_else(TargetAbi::host_default);
     optimize_mir_module_with_level(&mut module, opt_level);
     if abi.is_mcu() && opt_level != OptLevel::O0 {
         strip_64bit_norm_for_mcu_abi(&mut module, abi);

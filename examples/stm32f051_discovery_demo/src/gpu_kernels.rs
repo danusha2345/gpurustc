@@ -78,3 +78,58 @@ pub extern "C" fn gpu_chacha_mix(mut a: u32, mut b: u32, mut c: u32, mut d: u32)
     b = (b << 7) | (b >> 25);
     a ^ b ^ c ^ d
 }
+
+#[unsafe(no_mangle)]
+pub extern "C" fn gpu_crc8_rs(poly: u8, reflect: bool, mut value: u8) -> u8 {
+    let mut i = 0;
+    if reflect {
+        while i < 8 {
+            value = (value >> 1) ^ ((value & 1) * poly);
+            i += 1;
+        }
+    } else {
+        while i < 8 {
+            value = (value << 1) ^ (((value >> 7) & 1) * poly);
+            i += 1;
+        }
+    }
+    value
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn gpu_crc16_rs(poly: u16, reflect: bool, mut value: u16) -> u16 {
+    if reflect {
+        let mut i = 0;
+        while i < 8 {
+            value = (value >> 1) ^ ((value & 1) * poly);
+            i += 1;
+        }
+    } else {
+        value <<= 8;
+        let mut i = 0;
+        while i < 8 {
+            value = (value << 1) ^ (((value >> 15) & 1) * poly);
+            i += 1;
+        }
+    }
+    value
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn gpu_crc32_rs(poly: u32, reflect: bool, mut value: u32) -> u32 {
+    if reflect {
+        let mut i = 0;
+        while i < 8 {
+            value = (value >> 1) ^ ((value & 1) * poly);
+            i += 1;
+        }
+    } else {
+        value <<= 24;
+        let mut i = 0;
+        while i < 8 {
+            value = (value << 1) ^ (((value >> 31) & 1) * poly);
+            i += 1;
+        }
+    }
+    value
+}

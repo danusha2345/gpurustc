@@ -316,6 +316,83 @@ pub fn is_unsupported_64bit_on_mcu(inst: &MirInst) -> bool {
     false
 }
 
+/// Returns `true` if any instruction in `insts` requires 64-bit integer or `f64`
+/// semantics on a 32-bit MCU, including `Shl`/`Shr`/`ShrU` by a known constant
+/// outside `0..32` (loaded via `ConstI64` in the same block or single-def).
+pub fn has_unsupported_64bit_on_mcu(insts: &[MirInst]) -> bool {
+    let mut max_r = 0usize;
+    for inst in insts {
+        if is_unsupported_64bit_on_mcu(inst) {
+            return true;
+        }
+        max_r = max_r.max(inst.dst as usize + 1).max(inst.lhs as usize + 1).max(inst.rhs as usize + 1);
+    }
+    let mut def_cnt = vec![0u32; max_r];
+    let mut single_c = vec![None::<i64>; max_r];
+    for inst in insts {
+        let writes = !matches!(
+            inst.op,
+            0 | 20 | 21 | 22 | 23 | 25 | 28 | 30 | 32 | 43 | 50
+        );
+        if writes && (inst.dst as usize) < max_r {
+            let d = inst.dst as usize;
+            def_cnt[d] = def_cnt[d].saturating_add(1);
+            if def_cnt[d] == 1 && inst.op == MirOp::ConstI64 as u16 {
+                single_c[d] = Some(inst.imm);
+            } else {
+                single_c[d] = None;
+            }
+        }
+    }
+    let mut cval = vec![None::<i64>; max_r];
+    for inst in insts {
+        match inst.op {
+            x if x == MirOp::Nop as u16 => continue,
+            x if x == MirOp::Label as u16
+                || x == MirOp::Jmp as u16
+                || x == MirOp::BrIfZero as u16
+                || x == MirOp::Call as u16
+                || x == MirOp::Ret as u16 =>
+            {
+                cval.fill(None);
+            }
+            x if x == MirOp::ConstI64 as u16 => {
+                if (inst.dst as usize) < max_r {
+                    cval[inst.dst as usize] = Some(inst.imm);
+                }
+            }
+            x if x == MirOp::Shl as u16
+                || x == MirOp::Shr as u16
+                || x == MirOp::ShrU as u16 =>
+            {
+                let sh_opt = if (inst.rhs as usize) < max_r {
+                    cval[inst.rhs as usize].or(single_c[inst.rhs as usize])
+                } else {
+                    None
+                };
+                if let Some(sh) = sh_opt {
+                    if !(0..32).contains(&sh) {
+                        return true;
+                    }
+                }
+                if (inst.dst as usize) < max_r {
+                    cval[inst.dst as usize] = None;
+                }
+            }
+            _ => {
+                let writes = !matches!(
+                    inst.op,
+                    0 | 20 | 21 | 22 | 23 | 25 | 28 | 30 | 32 | 43 | 50
+                );
+                if writes && (inst.dst as usize) < max_r {
+                    cval[inst.dst as usize] = None;
+                }
+            }
+        }
+    }
+    false
+}
+
 #[inline]
 fn is_foldable_const_rv(insts: &[MirInst], k: usize, reg_uses: &[u16; MCU_MAX_REGS]) -> bool {
     if k + 1 >= insts.len() {
@@ -334,7 +411,8 @@ fn is_foldable_const_rv(insts: &[MirInst], k: usize, reg_uses: &[u16; MCU_MAX_RE
         return false;
     }
     match nxt.op {
-        3 | 8 | 9 | 10 => (-2048..=2047).contains(&cur.imm),
+        3 | 9 | 10 => (-2048..=2047).contains(&cur.imm),
+        8 => (-2048..=2047).contains(&cur.imm) || cur.imm == 0xFFFF,
         4 => (-2047..=2048).contains(&cur.imm),
         11 | 12 | 40 => (0..=31).contains(&cur.imm),
         14..=19 | 46..=49 => cur.imm == 0,
@@ -622,13 +700,11 @@ pub fn emit_function_riscv32_with_relocs(
     func: &MirFuncHeader,
     insts: &[MirInst],
 ) -> Result<(Vec<u8>, Vec<CallReloc>), (u32, String)> {
-    for inst in insts {
-        if is_unsupported_64bit_on_mcu(inst) {
-            return Err((
-                CODEGEN_STATUS_UNSUPPORTED_64BIT_ON_MCU,
-                format!("MirOp {} / imm {} requires 64-bit on RV32IMAC", inst.op, inst.imm),
-            ));
-        }
+    if has_unsupported_64bit_on_mcu(insts) {
+        return Err((
+            CODEGEN_STATUS_UNSUPPORTED_64BIT_ON_MCU,
+            "function requires 64-bit integer/float or shift >= 32 on RV32IMAC".into(),
+        ));
     }
 
     let ra = RvRegAlloc::build(func, insts);
@@ -807,7 +883,32 @@ pub fn emit_function_riscv32_with_relocs(
                 let l = ra.resolve_read(&mut out, X_T0, inst.lhs);
                 if use_imm {
                     let iv = imm_val as i32;
-                    if x == MirOp::BitAnd as u16 && is_rvc_reg(d) && d == l && (-32..=31).contains(&iv) {
+                    if x == MirOp::BitAnd as u16 && imm_val == 0xFFFF {
+                        if d == l && d != 0 {
+                            emit_u16(&mut out, 0x0002 | ((d as u16) << 7) | (16u16 << 2));
+                        } else {
+                            emit_u32(
+                                &mut out,
+                                (16u32 << 20)
+                                    | ((l as u32 & 31) << 15)
+                                    | (1u32 << 12)
+                                    | ((d as u32 & 31) << 7)
+                                    | 0x13,
+                            );
+                        }
+                        if is_rvc_reg(d) {
+                            emit_u16(&mut out, 0x8001 | (((d - 8) as u16) << 7) | (16u16 << 2));
+                        } else {
+                            emit_u32(
+                                &mut out,
+                                (16u32 << 20)
+                                    | ((d as u32 & 31) << 15)
+                                    | (5u32 << 12)
+                                    | ((d as u32 & 31) << 7)
+                                    | 0x13,
+                            );
+                        }
+                    } else if x == MirOp::BitAnd as u16 && is_rvc_reg(d) && d == l && (-32..=31).contains(&iv) {
                         let u = (iv as i8) as u8;
                         emit_u16(
                             &mut out,

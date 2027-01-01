@@ -17,8 +17,92 @@
 //! - Resilient per-function skipping of unsupported / non-scalar functions so
 //!   real-world crate MIR files (e.g. ripgrep) import all compatible functions.
 
+use std::cell::Cell;
 use std::collections::{HashMap, HashSet};
 use gpurustc_ir::{MirFuncHeader, MirInst, MirModule, MirOp};
+
+thread_local! {
+    static MCU_32BIT_MODE: Cell<bool> = const { Cell::new(false) };
+}
+
+struct Mcu32ModeGuard(bool);
+
+impl Mcu32ModeGuard {
+    fn enter(enabled: bool) -> Self {
+        let prev = MCU_32BIT_MODE.with(|c| {
+            let p = c.get();
+            c.set(enabled);
+            p
+        });
+        Self(prev)
+    }
+}
+
+impl Drop for Mcu32ModeGuard {
+    fn drop(&mut self) {
+        MCU_32BIT_MODE.with(|c| c.set(self.0));
+    }
+}
+
+#[inline]
+fn is_mcu_32bit_mode() -> bool {
+    MCU_32BIT_MODE.with(|c| c.get())
+}
+
+fn is_unsupported_mcu_scalar(ty: ScalarTy) -> bool {
+    match ty {
+        ScalarTy::I64 | ScalarTy::U64 | ScalarTy::F32 | ScalarTy::F64 => true,
+        ScalarTy::Ptr(pt) | ScalarTy::Slice(pt) => {
+            matches!(pt, PointeeTy::I64 | PointeeTy::U64 | PointeeTy::F64)
+        }
+        _ => false,
+    }
+}
+
+fn is_unsupported_mcu_param(pty: &ParamTy) -> bool {
+    match pty {
+        ParamTy::Scalar(ty) => is_unsupported_mcu_scalar(*ty),
+        ParamTy::Tuple(fields) => fields.iter().any(|ty| is_unsupported_mcu_scalar(*ty)),
+        ParamTy::Option(inner) | ParamTy::Poll(inner) => is_unsupported_mcu_scalar(*inner),
+        ParamTy::Result(ok_ty, err_ty) => {
+            is_unsupported_mcu_scalar(*ok_ty) || is_unsupported_mcu_scalar(*err_ty)
+        }
+    }
+}
+
+fn raw_type_has_unsupported_mcu_64bit(ty_str: &str) -> bool {
+    ty_str
+        .split(|c: char| !(c.is_ascii_alphanumeric() || c == '_'))
+        .any(|tok| {
+            matches!(
+                tok,
+                "u64" | "i64" | "NonZeroU64" | "NonZeroI64" | "f32" | "f64" | "u128" | "i128"
+            )
+        })
+}
+
+fn fn_uses_unsupported_mcu_64bit(raw: &ParsedFnRaw) -> bool {
+    if is_unsupported_mcu_scalar(raw.ret_ty)
+        || raw.params.iter().any(|(_, pty)| is_unsupported_mcu_param(pty))
+    {
+        return true;
+    }
+    for raw_line in raw.body.lines() {
+        let line = strip_line_comment(raw_line).trim();
+        if let Some(rest) = line
+            .strip_prefix("let mut ")
+            .or_else(|| line.strip_prefix("let "))
+        {
+            if let Some(colon) = rest.find(':') {
+                let ty_str = rest[colon + 1..].trim().trim_end_matches(';').trim();
+                if raw_type_has_unsupported_mcu_64bit(ty_str) {
+                    return true;
+                }
+            }
+        }
+    }
+    false
+}
 
 /// Codegen limits (matching `gpurustc_codegen` / CUDA kernels).
 const MAX_PARAMS: usize = 4;
@@ -58,11 +142,13 @@ impl PointeeTy {
             "i8" => Some(Self::I8),
             "i16" => Some(Self::I16),
             "i32" => Some(Self::I32),
-            "i64" | "isize" => Some(Self::I64),
+            "isize" => Some(if is_mcu_32bit_mode() { Self::I32 } else { Self::I64 }),
+            "i64" => Some(Self::I64),
             "u8" => Some(Self::U8),
             "u16" => Some(Self::U16),
             "u32" | "char" => Some(Self::U32),
-            "u64" | "usize" => Some(Self::U64),
+            "usize" => Some(if is_mcu_32bit_mode() { Self::U32 } else { Self::U64 }),
+            "u64" => Some(Self::U64),
             "f64" => Some(Self::F64),
             "()" => Some(Self::Unit),
             _ => None,
@@ -170,11 +256,13 @@ fn parse_nonzero_type(raw: &str) -> Option<ScalarTy> {
         "NonZeroU8" => return Some(ScalarTy::U8),
         "NonZeroU16" => return Some(ScalarTy::U16),
         "NonZeroU32" => return Some(ScalarTy::U32),
-        "NonZeroU64" | "NonZeroUsize" => return Some(ScalarTy::U64),
+        "NonZeroUsize" => return Some(if is_mcu_32bit_mode() { ScalarTy::U32 } else { ScalarTy::U64 }),
+        "NonZeroU64" => return Some(ScalarTy::U64),
         "NonZeroI8" => return Some(ScalarTy::I8),
         "NonZeroI16" => return Some(ScalarTy::I16),
         "NonZeroI32" => return Some(ScalarTy::I32),
-        "NonZeroI64" | "NonZeroIsize" => return Some(ScalarTy::I64),
+        "NonZeroIsize" => return Some(if is_mcu_32bit_mode() { ScalarTy::I32 } else { ScalarTy::I64 }),
+        "NonZeroI64" => return Some(ScalarTy::I64),
         _ => {}
     }
     if let Some(rest) = stripped.strip_prefix("NonZero<") {
@@ -321,11 +409,13 @@ impl ScalarTy {
             "i8" | "Ordering" | "core::cmp::Ordering" | "std::cmp::Ordering" => Some(Self::I8),
             "i16" => Some(Self::I16),
             "i32" => Some(Self::I32),
-            "i64" | "isize" => Some(Self::I64),
+            "isize" => Some(if is_mcu_32bit_mode() { Self::I32 } else { Self::I64 }),
+            "i64" => Some(Self::I64),
             "u8" => Some(Self::U8),
             "u16" => Some(Self::U16),
             "u32" | "char" => Some(Self::U32),
-            "u64" | "usize" => Some(Self::U64),
+            "usize" => Some(if is_mcu_32bit_mode() { Self::U32 } else { Self::U64 }),
+            "u64" => Some(Self::U64),
             "f32" => Some(Self::F32),
             "f64" => Some(Self::F64),
             "()" => Some(Self::Unit),
@@ -338,8 +428,9 @@ impl ScalarTy {
             Self::Bool | Self::I8 | Self::U8 => Some((1, 1)),
             Self::I16 | Self::U16 => Some((2, 2)),
             Self::I32 | Self::U32 | Self::F32 => Some((4, 4)),
-            Self::I64 | Self::U64 | Self::F64 | Self::Ptr(_) => Some((8, 8)),
-            Self::Slice(_) => Some((16, 8)),
+            Self::Ptr(_) => Some(if is_mcu_32bit_mode() { (4, 4) } else { (8, 8) }),
+            Self::I64 | Self::U64 | Self::F64 => Some((8, 8)),
+            Self::Slice(_) => Some(if is_mcu_32bit_mode() { (8, 4) } else { (16, 8) }),
             Self::Unit => Some((0, 1)),
             Self::EnumTag => None,
         }
@@ -6462,10 +6553,17 @@ fn lower_function(
     lowerer.finish(raw)
 }
 
-/// Parse real `rustc --emit=mir` text into a `gpurustc_ir::MirModule` along with a
-/// `MirImportReport` summarizing total, imported, and skipped functions.
-#[allow(dead_code)]
-pub fn parse_rustc_mir_with_report(text: &str) -> Result<(MirModule, MirImportReport), String> {
+/// Parse real `rustc --emit=mir` text for a specific target width.
+///
+/// When `is_mcu_32bit` is `true`, `usize`/`isize` map to 32-bit `U32`/`I32`
+/// and any function using explicit 64-bit integer or float types (`u64`, `i64`,
+/// `NonZeroU64`, `NonZeroI64`, `f32`, `f64`, `u128`, `i128`, or pointers/slices
+/// to `u64`/`i64`/`f64`) is cleanly skipped for `rustc` fallback.
+pub fn parse_rustc_mir_for_abi(
+    text: &str,
+    is_mcu_32bit: bool,
+) -> Result<(MirModule, MirImportReport), String> {
+    let _mode_guard = Mcu32ModeGuard::enter(is_mcu_32bit);
     let (raw_fns, closures, total_fns) = extract_functions(text);
     if raw_fns.is_empty() {
         return Err("no supported scalar `fn` definitions found in MIR text".into());
@@ -6475,6 +6573,10 @@ pub fn parse_rustc_mir_with_report(text: &str) -> Result<(MirModule, MirImportRe
     let mut last_err: Option<String> = None;
 
     for raw in &raw_fns {
+        if is_mcu_32bit && fn_uses_unsupported_mcu_64bit(raw) {
+            last_err = Some(format!("fn '{}': uses 64-bit/float type unsupported on 32-bit MCU", raw.name));
+            continue;
+        }
         match lower_function(raw, &closures) {
             Ok(lf) => lowered.push(lf),
             Err(e) => last_err = Some(format!("fn '{}': {e}", raw.name)),
@@ -6546,14 +6648,22 @@ pub fn parse_rustc_mir_with_report(text: &str) -> Result<(MirModule, MirImportRe
     Ok((module, report))
 }
 
+/// Parse real `rustc --emit=mir` text into a `gpurustc_ir::MirModule` along with a
+/// `MirImportReport` summarizing total, imported, and skipped functions.
+#[allow(dead_code)]
+pub fn parse_rustc_mir_with_report(text: &str) -> Result<(MirModule, MirImportReport), String> {
+    parse_rustc_mir_for_abi(text, false)
+}
+
 /// Parse real `rustc --emit=mir` text into a `gpurustc_ir::MirModule`.
 ///
 /// Unsupported functions (such as `core::panicking::...`, trait/reference methods,
 /// closures, or functions exceeding codegen limits) are cleanly skipped rather
 /// than failing the entire `.mir` file. Returns `Err` only if zero functions
 /// could be imported.
+#[allow(dead_code)]
 pub fn parse_rustc_mir(text: &str) -> Result<MirModule, String> {
-    parse_rustc_mir_with_report(text).map(|(module, _)| module)
+    parse_rustc_mir_for_abi(text, false).map(|(module, _)| module)
 }
 
 #[cfg(test)]
@@ -9038,5 +9148,241 @@ pub fn then_some_and_ord(a: u64, b: u64, flag: bool) -> u64 {
                 6765
             );
         }
+    }
+
+    #[test]
+    fn wave13_crc_rs_parity_and_64bit_mcu_guard() {
+        let src = r#"
+#![no_std]
+pub fn crc8(poly: u8, reflect: bool, mut value: u8) -> u8 {
+    let mut i = 0;
+    if reflect {
+        while i < 8 {
+            value = (value >> 1) ^ ((value & 1) * poly);
+            i += 1;
+        }
+    } else {
+        while i < 8 {
+            value = (value << 1) ^ (((value >> 7) & 1) * poly);
+            i += 1;
+        }
+    }
+    value
+}
+
+pub fn crc16(poly: u16, reflect: bool, mut value: u16) -> u16 {
+    if reflect {
+        let mut i = 0;
+        while i < 8 {
+            value = (value >> 1) ^ ((value & 1) * poly);
+            i += 1;
+        }
+    } else {
+        value <<= 8;
+        let mut i = 0;
+        while i < 8 {
+            value = (value << 1) ^ (((value >> 15) & 1) * poly);
+            i += 1;
+        }
+    }
+    value
+}
+
+pub fn crc32(poly: u32, reflect: bool, mut value: u32) -> u32 {
+    if reflect {
+        let mut i = 0;
+        while i < 8 {
+            value = (value >> 1) ^ ((value & 1) * poly);
+            i += 1;
+        }
+    } else {
+        value <<= 24;
+        let mut i = 0;
+        while i < 8 {
+            value = (value << 1) ^ (((value >> 31) & 1) * poly);
+            i += 1;
+        }
+    }
+    value
+}
+
+pub fn crc64(poly: u64, reflect: bool, mut value: u64) -> u64 {
+    if reflect {
+        let mut i = 0;
+        while i < 8 {
+            value = (value >> 1) ^ ((value & 1) * poly);
+            i += 1;
+        }
+    } else {
+        value <<= 56;
+        let mut i = 0;
+        while i < 8 {
+            value = (value << 1) ^ (((value >> 63) & 1) * poly);
+            i += 1;
+        }
+    }
+    value
+}
+"#;
+        let tmp = std::env::temp_dir().join(format!("gpurustc_w13_crc_{}", std::process::id()));
+        let src_path = tmp.with_extension("rs");
+        let mir_path = tmp.with_extension("mir");
+        std::fs::write(&src_path, src).expect("write crc src");
+        let status = std::process::Command::new("rustc")
+            .args([
+                "--edition",
+                "2024",
+                "--crate-type",
+                "lib",
+                "--target",
+                "thumbv6m-none-eabi",
+                "--emit=mir",
+                "-C",
+                "opt-level=0",
+                "-o",
+            ])
+            .arg(&mir_path)
+            .arg(&src_path)
+            .status()
+            .expect("invoke rustc on crc test");
+        let _ = std::fs::remove_file(&src_path);
+        assert!(status.success(), "rustc failed on crc test");
+        let mir_text = std::fs::read_to_string(&mir_path).expect("read crc mir");
+        let _ = std::fs::remove_file(&mir_path);
+
+        // Golden Rust implementations
+        let ref_crc8 = |poly: u8, reflect: bool, mut v: u8| -> u8 {
+            if reflect {
+                for _ in 0..8 {
+                    v = (v >> 1) ^ ((v & 1).wrapping_mul(poly));
+                }
+            } else {
+                for _ in 0..8 {
+                    v = (v << 1) ^ (((v >> 7) & 1).wrapping_mul(poly));
+                }
+            }
+            v
+        };
+        let ref_crc16 = |poly: u16, reflect: bool, mut v: u16| -> u16 {
+            if reflect {
+                for _ in 0..8 {
+                    v = (v >> 1) ^ ((v & 1).wrapping_mul(poly));
+                }
+            } else {
+                v <<= 8;
+                for _ in 0..8 {
+                    v = (v << 1) ^ (((v >> 15) & 1).wrapping_mul(poly));
+                }
+            }
+            v
+        };
+        let ref_crc32 = |poly: u32, reflect: bool, mut v: u32| -> u32 {
+            if reflect {
+                for _ in 0..8 {
+                    v = (v >> 1) ^ ((v & 1).wrapping_mul(poly));
+                }
+            } else {
+                v <<= 24;
+                for _ in 0..8 {
+                    v = (v << 1) ^ (((v >> 31) & 1).wrapping_mul(poly));
+                }
+            }
+            v
+        };
+
+        // 1. MCU import must skip crc64 while importing crc8, crc16, crc32.
+        for abi in [TargetAbi::Riscv32Imac, TargetAbi::Thumbv7em, TargetAbi::Thumbv6m] {
+            let (mut module, report) =
+                parse_rustc_mir_for_abi(&mir_text, abi.is_mcu()).expect("parse crc mir for mcu");
+            assert_eq!(report.total_fns, 4);
+            assert_eq!(module.func_names.len(), 3, "crc64 must be skipped on {:?}", abi);
+            assert!(!module.func_names.iter().any(|n| n == "crc64"));
+
+            gpurustc_codegen::optimize_mir_module_with_level(
+                &mut module,
+                gpurustc_ir::OptLevel::Os,
+            );
+            gpurustc_codegen::strip_64bit_norm_for_mcu_abi(&mut module, abi);
+            let res = codegen_module_cpu(&module, abi).expect("crc mcu codegen");
+            let mut mmio = gpurustc_codegen::emu_mcu::MmioBank::default();
+
+            for &reflect in &[false, true] {
+                for &(poly, val) in &[(0x07u8, 0x31u8), (0x31u8, 0xA5u8), (0x9Bu8, 0xFFu8)] {
+                    let got = gpurustc_codegen::emu_mcu::emu_exec_i32(
+                        &res,
+                        "crc8",
+                        &[poly as i32, reflect as i32, val as i32],
+                        &mut mmio,
+                    )
+                    .unwrap() as u32;
+                    assert_eq!(
+                        got,
+                        ref_crc8(poly, reflect, val) as u32,
+                        "crc8 mismatch on {abi:?} reflect={reflect} poly=0x{poly:x} val=0x{val:x}"
+                    );
+                }
+                for &(poly, val) in &[(0x1021u16, 0x3132u16), (0x8005u16, 0xABCDu16), (0xA001u16, 0xFFFFu16)] {
+                    let got = gpurustc_codegen::emu_mcu::emu_exec_i32(
+                        &res,
+                        "crc16",
+                        &[poly as i32, reflect as i32, val as i32],
+                        &mut mmio,
+                    )
+                    .unwrap() as u32;
+                    assert_eq!(
+                        got,
+                        ref_crc16(poly, reflect, val) as u32,
+                        "crc16 mismatch on {abi:?} reflect={reflect} poly=0x{poly:x} val=0x{val:x}"
+                    );
+                }
+                for &(poly, val) in &[
+                    (0x04C1_1DB7u32, 0x0000_0031u32),
+                    (0xEDB8_8320u32, 0xFFFF_FFFFu32),
+                    (0x1EDC_6F41u32, 0x8000_0001u32),
+                ] {
+                    let got = gpurustc_codegen::emu_mcu::emu_exec_i32(
+                        &res,
+                        "crc32",
+                        &[poly as i32, reflect as i32, val as i32],
+                        &mut mmio,
+                    )
+                    .unwrap() as u32;
+                    assert_eq!(
+                        got,
+                        ref_crc32(poly, reflect, val),
+                        "crc32 mismatch on {abi:?} reflect={reflect} poly=0x{poly:x} val=0x{val:x}"
+                    );
+                }
+            }
+        }
+
+        // 2. Even if someone bypasses mir_import and feeds shift >= 32 directly to codegen,
+        // `has_unsupported_64bit_on_mcu` must reject it with status 10.
+        let bad_shift = vec![
+            MirInst::new(MirOp::Param, 0, 0, 0, 0),
+            MirInst::new(MirOp::ConstI64, 1, 0, 0, 56),
+            MirInst::new(MirOp::Shl, 2, 0, 1, 0),
+            MirInst::new(MirOp::Ret, 0, 2, 0, 0),
+        ];
+        assert!(gpurustc_codegen::riscv32::has_unsupported_64bit_on_mcu(&bad_shift));
+        let hdr = MirFuncHeader {
+            inst_offset: 0,
+            inst_count: bad_shift.len() as u32,
+            param_count: 1,
+            reg_count: 3,
+            flags: 0,
+        };
+        assert_eq!(
+            gpurustc_codegen::riscv32::emit_function_riscv32_with_relocs(&hdr, &bad_shift)
+                .unwrap_err()
+                .0,
+            gpurustc_ir::CODEGEN_STATUS_UNSUPPORTED_64BIT_ON_MCU
+        );
+        assert_eq!(
+            gpurustc_codegen::thumbv7m::emit_function_thumb_with_relocs(&hdr, &bad_shift, true)
+                .unwrap_err()
+                .0,
+            gpurustc_ir::CODEGEN_STATUS_UNSUPPORTED_64BIT_ON_MCU
+        );
     }
 }

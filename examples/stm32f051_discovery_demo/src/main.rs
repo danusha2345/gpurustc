@@ -6,7 +6,7 @@
 //! - Measures exact SysTick cycle counts for both GPU-compiled and `rustc -Os`.
 //! - Writes a 64-byte `#[repr(C)]` telemetry block at `0x2000_0000` readable via
 //!   `st-flash read`.
-//! - Lights Green LED (`PC9`) solid on `PASS 6/6` and blinks Blue LED (`PC8`)
+//! - Lights Green LED (`PC9`) solid on `PASS 9/9` and blinks Blue LED (`PC8`)
 //!   directly via the GPU-compiled `gpu_gpio_set_mask` MMIO kernel (pressing
 //!   User Button `PA0` speeds up the blink rate).
 #![no_std]
@@ -27,7 +27,7 @@ const SYST_CVR: *mut u32 = 0xE000_E018 as *mut u32;
 const LED_BLUE_MASK: u32 = 1 << 8;  // PC8 (LD4)
 const LED_GREEN_MASK: u32 = 1 << 9; // PC9 (LD3)
 
-const TELEMETRY_MAGIC: u32 = 0x5731_314F; // "W11O"
+const TELEMETRY_MAGIC: u32 = 0x5731_334F; // "W13O"
 
 #[repr(C)]
 pub struct Telemetry {
@@ -47,6 +47,11 @@ pub struct Telemetry {
     pub out_adc: u32,
     pub out_fib: u32,
     pub out_chacha: u32,
+    pub gpu_crc_rs_cycles: u32,
+    pub ref_crc_rs_cycles: u32,
+    pub out_crc8_rs: u32,
+    pub out_crc16_rs: u32,
+    pub out_crc32_rs: u32,
 }
 
 #[unsafe(link_section = ".telemetry")]
@@ -68,6 +73,11 @@ pub static mut TELEMETRY: Telemetry = Telemetry {
     out_adc: 0,
     out_fib: 0,
     out_chacha: 0,
+    gpu_crc_rs_cycles: 0,
+    ref_crc_rs_cycles: 0,
+    out_crc8_rs: 0,
+    out_crc16_rs: 0,
+    out_crc32_rs: 0,
 };
 
 extern "C" {
@@ -77,6 +87,64 @@ extern "C" {
     fn gpu_adc_clamp_scale(raw: i32, offset: i32, max_val: i32) -> i32;
     fn gpu_fib_mcu(n: i32) -> i32;
     fn gpu_chacha_mix(a: u32, b: u32, c: u32, d: u32) -> u32;
+    fn gpu_crc8_rs(poly: u8, reflect: bool, value: u8) -> u8;
+    fn gpu_crc16_rs(poly: u16, reflect: bool, value: u16) -> u16;
+    fn gpu_crc32_rs(poly: u32, reflect: bool, value: u32) -> u32;
+}
+
+#[inline(never)]
+fn ref_crc8_rs(poly: u8, reflect: bool, mut value: u8) -> u8 {
+    let mut i = 0;
+    if reflect {
+        while i < 8 {
+            value = (value >> 1) ^ ((value & 1).wrapping_mul(poly));
+            i += 1;
+        }
+    } else {
+        while i < 8 {
+            value = (value << 1) ^ (((value >> 7) & 1).wrapping_mul(poly));
+            i += 1;
+        }
+    }
+    value
+}
+
+#[inline(never)]
+fn ref_crc16_rs(poly: u16, reflect: bool, mut value: u16) -> u16 {
+    if reflect {
+        let mut i = 0;
+        while i < 8 {
+            value = (value >> 1) ^ ((value & 1).wrapping_mul(poly));
+            i += 1;
+        }
+    } else {
+        value <<= 8;
+        let mut i = 0;
+        while i < 8 {
+            value = (value << 1) ^ (((value >> 15) & 1).wrapping_mul(poly));
+            i += 1;
+        }
+    }
+    value
+}
+
+#[inline(never)]
+fn ref_crc32_rs(poly: u32, reflect: bool, mut value: u32) -> u32 {
+    if reflect {
+        let mut i = 0;
+        while i < 8 {
+            value = (value >> 1) ^ ((value & 1).wrapping_mul(poly));
+            i += 1;
+        }
+    } else {
+        value <<= 24;
+        let mut i = 0;
+        while i < 8 {
+            value = (value << 1) ^ (((value >> 31) & 1).wrapping_mul(poly));
+            i += 1;
+        }
+    }
+    value
 }
 
 #[inline(never)]
@@ -186,7 +254,7 @@ pub extern "C" fn Reset() -> ! {
     }
     systick_init();
 
-    // 1. Functional bit-exact verification (6/6 GPU kernels vs rustc -Os)
+    // 1. Functional bit-exact verification (9/9 GPU kernels vs rustc -Os)
     let mut pass = 0u32;
 
     let g_pid = unsafe { gpu_pid_step_q8(100, 80, 50, 12) };
@@ -227,6 +295,26 @@ pub extern "C" fn Reset() -> ! {
     let g_cha = unsafe { gpu_chacha_mix(0x1122_3344, 0x5566_7788, 0x99AA_BBCC, 0xDDEE_FF01) };
     let r_cha = ref_chacha_mix(0x1122_3344, 0x5566_7788, 0x99AA_BBCC, 0xDDEE_FF01);
     if g_cha == r_cha {
+        pass += 1;
+    }
+
+    let g_c8_t = unsafe { gpu_crc8_rs(0x07, true, 0xA5) };
+    let g_c8_f = unsafe { gpu_crc8_rs(0x07, false, 0xA5) };
+    if g_c8_t == ref_crc8_rs(0x07, true, 0xA5) && g_c8_f == ref_crc8_rs(0x07, false, 0xA5) {
+        pass += 1;
+    }
+
+    let g_c16_t = unsafe { gpu_crc16_rs(0x1021, true, 0x3132) };
+    let g_c16_f = unsafe { gpu_crc16_rs(0x1021, false, 0x3132) };
+    if g_c16_t == ref_crc16_rs(0x1021, true, 0x3132) && g_c16_f == ref_crc16_rs(0x1021, false, 0x3132) {
+        pass += 1;
+    }
+
+    let g_c32_t = unsafe { gpu_crc32_rs(0xEDB8_8320, true, 0xFFFF_FFFF) };
+    let g_c32_f = unsafe { gpu_crc32_rs(0x04C1_1DB7, false, 0x0000_0031) };
+    if g_c32_t == ref_crc32_rs(0xEDB8_8320, true, 0xFFFF_FFFF)
+        && g_c32_f == ref_crc32_rs(0x04C1_1DB7, false, 0x0000_0031)
+    {
         pass += 1;
     }
 
@@ -279,11 +367,27 @@ pub extern "C" fn Reset() -> ! {
     let ref_fib_cycles = systick_elapsed(t0, systick_now());
     core::hint::black_box(fsum2);
 
+    let t0 = systick_now();
+    let mut rs1 = 0u32;
+    for i in 0..128u32 {
+        rs1 ^= unsafe { gpu_crc32_rs(0x04C1_1DB7, (i & 1) != 0, i ^ rs1) };
+    }
+    let gpu_crc_rs_cycles = systick_elapsed(t0, systick_now());
+    core::hint::black_box(rs1);
+
+    let t0 = systick_now();
+    let mut rs2 = 0u32;
+    for i in 0..128u32 {
+        rs2 ^= ref_crc32_rs(0x04C1_1DB7, (i & 1) != 0, i ^ rs2);
+    }
+    let ref_crc_rs_cycles = systick_elapsed(t0, systick_now());
+    core::hint::black_box(rs2);
+
     // 3. Publish SRAM telemetry at 0x2000_0000
     unsafe {
         let t = &raw mut TELEMETRY;
         write_volatile(&raw mut (*t).pass_count, pass);
-        write_volatile(&raw mut (*t).total_count, 6);
+        write_volatile(&raw mut (*t).total_count, 9);
         write_volatile(&raw mut (*t).heartbeat, 1);
         write_volatile(&raw mut (*t).gpu_crc_cycles, gpu_crc_cycles);
         write_volatile(&raw mut (*t).ref_crc_cycles, ref_crc_cycles);
@@ -297,12 +401,17 @@ pub extern "C" fn Reset() -> ! {
         write_volatile(&raw mut (*t).out_adc, g_adc as u32);
         write_volatile(&raw mut (*t).out_fib, g_fib as u32);
         write_volatile(&raw mut (*t).out_chacha, g_cha);
+        write_volatile(&raw mut (*t).gpu_crc_rs_cycles, gpu_crc_rs_cycles);
+        write_volatile(&raw mut (*t).ref_crc_rs_cycles, ref_crc_rs_cycles);
+        write_volatile(&raw mut (*t).out_crc8_rs, ((g_c8_t as u32) << 8) | g_c8_f as u32);
+        write_volatile(&raw mut (*t).out_crc16_rs, ((g_c16_t as u32) << 16) | g_c16_f as u32);
+        write_volatile(&raw mut (*t).out_crc32_rs, g_c32_t ^ g_c32_f);
         write_volatile(&raw mut (*t).magic, TELEMETRY_MAGIC);
     }
 
     // 4. Visual LED indication via GPU-compiled `gpu_gpio_set_mask`:
-    //    Green PC9 solid ON when PASS 6/6, Blue PC8 blinking live.
-    if pass == 6 {
+    //    Green PC9 solid ON when PASS 9/9, Blue PC8 blinking live.
+    if pass == 9 {
         unsafe { gpu_gpio_set_mask(GPIOC_ODR_ADDR, LED_GREEN_MASK, 0) };
     }
     let mut hb = 1u32;

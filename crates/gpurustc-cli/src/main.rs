@@ -1986,10 +1986,11 @@ fn main() {
             });
 
             let t_parse = Instant::now();
-            let mut module = mir_import::parse_rustc_mir(&mir_text).unwrap_or_else(|e| {
-                eprintln!("MIR PARSE ERROR: {e}");
-                std::process::exit(1);
-            });
+            let (mut module, _report) = mir_import::parse_rustc_mir_for_abi(&mir_text, abi.is_mcu())
+                .unwrap_or_else(|e| {
+                    eprintln!("MIR PARSE ERROR: {e}");
+                    std::process::exit(1);
+                });
             optimize_mir_module_with_level(&mut module, opt_level);
             if abi.is_mcu() && opt_level != OptLevel::O0 {
                 strip_64bit_norm_for_mcu_abi(&mut module, abi);

@@ -120,6 +120,64 @@ unsafe extern "C" {
     fn gpu_spectrum_pixel_rgb565(x: u32, y: u32, bar_h: u32, color565: u32) -> u32;
     fn gpu_tilt_horizon_rgb565(x: u32, y: u32, pitch_px: i32, roll_q8: i32) -> u32;
     fn gpu_telemetry_pipeline(rssi_dbm: i32, prev_smooth: i32, crc_in: u32, max_h: i32) -> u32;
+    fn gpu_crc8_rs(poly: u8, reflect: bool, value: u8) -> u8;
+    fn gpu_crc16_rs(poly: u16, reflect: bool, value: u16) -> u16;
+    fn gpu_crc32_rs(poly: u32, reflect: bool, value: u32) -> u32;
+}
+
+#[inline(never)]
+fn ref_crc8_rs(poly: u8, reflect: bool, mut value: u8) -> u8 {
+    let mut i = 0;
+    if reflect {
+        while i < 8 {
+            value = (value >> 1) ^ ((value & 1).wrapping_mul(poly));
+            i += 1;
+        }
+    } else {
+        while i < 8 {
+            value = (value << 1) ^ (((value >> 7) & 1).wrapping_mul(poly));
+            i += 1;
+        }
+    }
+    value
+}
+
+#[inline(never)]
+fn ref_crc16_rs(poly: u16, reflect: bool, mut value: u16) -> u16 {
+    if reflect {
+        let mut i = 0;
+        while i < 8 {
+            value = (value >> 1) ^ ((value & 1).wrapping_mul(poly));
+            i += 1;
+        }
+    } else {
+        value <<= 8;
+        let mut i = 0;
+        while i < 8 {
+            value = (value << 1) ^ (((value >> 15) & 1).wrapping_mul(poly));
+            i += 1;
+        }
+    }
+    value
+}
+
+#[inline(never)]
+fn ref_crc32_rs(poly: u32, reflect: bool, mut value: u32) -> u32 {
+    if reflect {
+        let mut i = 0;
+        while i < 8 {
+            value = (value >> 1) ^ ((value & 1).wrapping_mul(poly));
+            i += 1;
+        }
+    } else {
+        value <<= 24;
+        let mut i = 0;
+        while i < 8 {
+            value = (value << 1) ^ (((value >> 31) & 1).wrapping_mul(poly));
+            i += 1;
+        }
+    }
+    value
 }
 
 #[inline(never)]
@@ -378,7 +436,7 @@ fn main() -> ! {
     log.nl();
     log.s("==========================================================");
     log.nl();
-    log.s("[ESP32-C6 W10A] Wi-Fi 6 + I2C IMU + RTOS + 9 GPU Kernels");
+    log.s("[ESP32-C6 W13] Wi-Fi 6 + LCD + 12 GPU Kernels (incl. crc-rs)");
     log.nl();
     log.s("==========================================================");
     log.nl();
@@ -390,14 +448,14 @@ fn main() -> ! {
     for r in [-105i32, -95, -80, -60, -35, -10] {
         if unsafe { gpu_rssi_to_bar_px(r, 180) } != ref_rssi_to_bar_px(r, 180) { ok = false; }
     }
-    if ok { pass += 1; log.s("[OK] 1/9 gpu_rssi_to_bar_px"); } else { log.s("[FAIL] 1/9 rssi_bar"); }
+    if ok { pass += 1; log.s("[OK] 1/12 gpu_rssi_to_bar_px"); } else { log.s("[FAIL] 1/12 rssi_bar"); }
     log.nl();
 
     let mut ok = true;
     for r in [-95i32, -85, -84, -72, -71, -55, -54, -30] {
         if unsafe { gpu_rssi_to_rgb565(r) } != ref_rssi_to_rgb565(r) { ok = false; }
     }
-    if ok { pass += 1; log.s("[OK] 2/9 gpu_rssi_to_rgb565"); } else { log.s("[FAIL] 2/9 rssi_rgb"); }
+    if ok { pass += 1; log.s("[OK] 2/12 gpu_rssi_to_rgb565"); } else { log.s("[FAIL] 2/12 rssi_rgb"); }
     log.nl();
 
     let mut ok = true;
@@ -410,17 +468,17 @@ fn main() -> ! {
         ra = ref_imu_fuse_q16(ra, g, a, 16);
         if ga != ra { ok = false; }
     }
-    if ok { pass += 1; log.s("[OK] 3/9 gpu_imu_fuse_q16"); } else { log.s("[FAIL] 3/9 imu_fuse"); }
+    if ok { pass += 1; log.s("[OK] 3/12 gpu_imu_fuse_q16"); } else { log.s("[FAIL] 3/12 imu_fuse"); }
     log.nl();
 
     let ok = unsafe { gpu_biquad_iir_q12(-50, -70, -65, 1024) }
         == ref_biquad_iir_q12(-50, -70, -65, 1024);
-    if ok { pass += 1; log.s("[OK] 4/9 gpu_biquad_iir_q12"); } else { log.s("[FAIL] 4/9 biquad"); }
+    if ok { pass += 1; log.s("[OK] 4/12 gpu_biquad_iir_q12"); } else { log.s("[FAIL] 4/12 biquad"); }
     log.nl();
 
     let gc = unsafe { gpu_chacha_mix(0x1122_3344, 0x5566_7788, 0x99AA_BBCC, 0xDDEE_FF01) };
     let rc = ref_chacha_mix(0x1122_3344, 0x5566_7788, 0x99AA_BBCC, 0xDDEE_FF01);
-    if gc == rc { pass += 1; log.s("[OK] 5/9 gpu_chacha_mix="); log.hex32(gc); } else { log.s("[FAIL] 5/9 chacha"); }
+    if gc == rc { pass += 1; log.s("[OK] 5/12 gpu_chacha_mix="); log.hex32(gc); } else { log.s("[FAIL] 5/12 chacha"); }
     log.nl();
 
     let mut g_crc = 0xFFFF_FFFFu32;
@@ -429,7 +487,7 @@ fn main() -> ! {
         g_crc = unsafe { gpu_crc32_step(g_crc, b) };
         r_crc = ref_crc32_step(r_crc, b);
     }
-    if g_crc == r_crc { pass += 1; log.s("[OK] 6/9 gpu_crc32_step"); } else { log.s("[FAIL] 6/9 crc32"); }
+    if g_crc == r_crc { pass += 1; log.s("[OK] 6/12 gpu_crc32_step"); } else { log.s("[FAIL] 6/12 crc32"); }
     log.nl();
 
     let mut gs = 0u32;
@@ -440,7 +498,7 @@ fn main() -> ! {
             rs = rs.wrapping_add(ref_spectrum_pixel_rgb565(x, y, 110, 0x07E0));
         }
     }
-    if gs == rs { pass += 1; log.s("[OK] 7/9 gpu_spectrum_pixel_rgb565"); } else { log.s("[FAIL] 7/9 spectrum"); }
+    if gs == rs { pass += 1; log.s("[OK] 7/12 gpu_spectrum_pixel_rgb565"); } else { log.s("[FAIL] 7/12 spectrum"); }
     log.nl();
 
     let mut gh = 0u32;
@@ -451,7 +509,7 @@ fn main() -> ! {
             rh = rh.wrapping_add(ref_tilt_horizon_rgb565(x, y, -8, 64));
         }
     }
-    if gh == rh { pass += 1; log.s("[OK] 8/9 gpu_tilt_horizon_rgb565"); } else { log.s("[FAIL] 8/9 horizon"); }
+    if gh == rh { pass += 1; log.s("[OK] 8/12 gpu_tilt_horizon_rgb565"); } else { log.s("[FAIL] 8/12 horizon"); }
     log.nl();
 
     let mut gp = 0x1234_5678u32;
@@ -463,14 +521,41 @@ fn main() -> ! {
     }
     if gp == rp {
         pass += 1;
-        log.s("[OK] 9/9 gpu_telemetry_pipeline (3x R_RISCV_JAL) out=");
+        log.s("[OK] 9/12 gpu_telemetry_pipeline (3x R_RISCV_JAL) out=");
         log.hex32(gp);
     } else {
-        log.s("[FAIL] 9/9 pipeline");
+        log.s("[FAIL] 9/12 pipeline");
     }
     log.nl();
 
-    // Hardware microsecond benchmark: ChaCha ARX + Telemetry pipeline (3x JAL) + Horizon
+    let mut ok = true;
+    for &rf in &[false, true] {
+        for &(p, v) in &[(0x07u8, 0xA5u8), (0x31, 0x31), (0x9B, 0xFF)] {
+            if unsafe { gpu_crc8_rs(p, rf, v) } != ref_crc8_rs(p, rf, v) { ok = false; }
+        }
+    }
+    if ok { pass += 1; log.s("[OK] 10/12 gpu_crc8_rs (reflect T/F)"); } else { log.s("[FAIL] 10/12 crc8_rs"); }
+    log.nl();
+
+    let mut ok = true;
+    for &rf in &[false, true] {
+        for &(p, v) in &[(0x1021u16, 0x3132u16), (0x8005, 0xABCD), (0xA001, 0xFFFF)] {
+            if unsafe { gpu_crc16_rs(p, rf, v) } != ref_crc16_rs(p, rf, v) { ok = false; }
+        }
+    }
+    if ok { pass += 1; log.s("[OK] 11/12 gpu_crc16_rs (reflect T/F)"); } else { log.s("[FAIL] 11/12 crc16_rs"); }
+    log.nl();
+
+    let mut ok = true;
+    for &rf in &[false, true] {
+        for &(p, v) in &[(0x04C1_1DB7u32, 0x0000_0031u32), (0xEDB8_8320, 0xFFFF_FFFF), (0x1EDC_6F41, 0x8000_0001)] {
+            if unsafe { gpu_crc32_rs(p, rf, v) } != ref_crc32_rs(p, rf, v) { ok = false; }
+        }
+    }
+    if ok { pass += 1; log.s("[OK] 12/12 gpu_crc32_rs (reflect T/F)"); } else { log.s("[FAIL] 12/12 crc32_rs"); }
+    log.nl();
+
+    // Hardware microsecond benchmark: ChaCha ARX + Telemetry pipeline + crc32_rs (reflect T/F)
     let t0 = Instant::now();
     let mut cc_g = 1u32;
     for i in 0u32..4_000 {
@@ -501,16 +586,35 @@ fn main() -> ! {
     let pipe_r_us = t3.elapsed().as_micros();
     black_box((tp_g, tp_r));
 
-    log.s("[W10A HIL] PASS ");
+    let t4 = Instant::now();
+    let mut c32_g = 0u32;
+    for i in 0u32..4_000 {
+        c32_g ^= unsafe { gpu_crc32_rs(0x04C1_1DB7, (i & 1) != 0, black_box(i ^ c32_g)) };
+    }
+    let crc_rs_g_us = t4.elapsed().as_micros();
+
+    let t5 = Instant::now();
+    let mut c32_r = 0u32;
+    for i in 0u32..4_000 {
+        c32_r ^= ref_crc32_rs(0x04C1_1DB7, (i & 1) != 0, black_box(i ^ c32_r));
+    }
+    let crc_rs_r_us = t5.elapsed().as_micros();
+    black_box((c32_g, c32_r));
+
+    log.s("[W13 HIL] PASS ");
     log.u64_dec(pass);
-    log.s("/9 | chacha4k: gpu=");
+    log.s("/12 | chacha4k: gpu=");
     log.u64_dec(chacha_g_us);
     log.s("us ref=");
     log.u64_dec(chacha_r_us);
-    log.s("us | pipe2k(3xJAL): gpu=");
+    log.s("us | pipe2k: gpu=");
     log.u64_dec(pipe_g_us);
     log.s("us ref=");
     log.u64_dec(pipe_r_us);
+    log.s("us | crc32rs4k: gpu=");
+    log.u64_dec(crc_rs_g_us);
+    log.s("us ref=");
+    log.u64_dec(crc_rs_r_us);
     log.s("us");
     log.nl();
 
@@ -553,7 +657,7 @@ fn main() -> ! {
     let mut bl = Output::new(peripherals.GPIO22, Level::Low, OutputConfig::default());
     let mut lcd = St7789 { spi, cs, dc, rst };
     lcd.init();
-    lcd.fill_rows(0, 15, if pass == 9 { 0x07E0 } else { 0xF800 });
+    lcd.fill_rows(0, 15, if pass == 12 { 0x07E0 } else { 0xF800 });
     lcd.fill_rows(16, 17, 0xFFFF);
     lcd.fill_rows(210, 213, 0x4208);
     bl.set_high();
