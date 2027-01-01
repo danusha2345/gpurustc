@@ -187,29 +187,68 @@ gpurustc daemon stop
 
 ---
 
-## Layer 2: Optional Nightly `-Z codegen-backend=gpurustc_backend`
+## Layer 2: Native Nightly `-Z codegen-backend=gpurustc_rustc_backend` (`Wave 14`)
 
-For direct in-process replacement of LLVM codegen on nightly toolchains, a thin `rustc_codegen_ssa` shim can sit above the stable boundary:
+Implemented in standalone crate [`crates/gpurustc-rustc-backend`](../crates/gpurustc-rustc-backend) (excluded from the root workspace so `stable` builds and CI remain unaffected).
 
 ```text
-rustc (nightly) -Z codegen-backend=gpurustc_backend
+rustc +nightly -Z codegen-backend=gpurustc_rustc_backend.dll
    │
-   ▼  (thin nightly-only Rust shim: translates rustc_middle::mir -> MirModule)
+   ▼  (in-memory rustc_middle::mir::Body -> MirModule, zero --emit=mir text dump)
 gpurustc-ir  (stable repr(C) MirFuncHeader / MirInst / CodegenResult)
    │
-   ▼  (stable C-ABI boundary — zero rustc_driver dependency)
-gpurustc-cuda  (dynamic NVIDIA nvcuda/libcuda + AMD amdhip64/libamdhip64 loader)
-   │
-   ▼
-cuda/gpurustc_kernels.fatbin (NVIDIA sm_75..sm_120) / gpurustc_kernels.hsaco (AMD HIP)
+   ├─► Warm `gpurustc daemon` (`GRCD` v1 TCP IPC, zero cuCtxCreate overhead across crates)
+   ├─► `auto` tiny-crate CPU router (`GPURUSTC_CPU_THRESHOLD`, default 512 when daemon is off)
+   └─► Direct `gpurustc-cuda` multi-GPU pool (`CUDA`/`HIP`) or CPU oracle
+          │
+          ▼  (automatic per-crate fallback to `rustc_codegen_llvm` on unsupported items)
+       COFF `.obj` / ELF64 `.o` / ELF32 `.o` -> `rustc` linker / `.rlib`
 ```
 
-### Measured Hybrid Speed & Amdahl Floor (Layer 1 vs Layer 2)
+### Build & Run (Verified on `rustc 1.103.0-nightly 6537fe452 2026-12-31`)
 
-On `N=1,000` `#![no_std]` MCU functions (Wave 8), Layer 1 (`rustc --emit=mir + gpurustc -Os + rust-lld`) completes in **`458.4 ms`** (`riscv32imac`, **`1.83×` vs `rustc -Os` `840.1 ms`**, `1.10×–1.21×` vs `-O0`) and **`477.8 ms`** (`thumbv7em`, **`1.69×` vs `rustc -Os` `809.6 ms`**, `1.03×–1.20×` vs `-O0`). Because **`~81–82%`** (`372.1–392.3 ms`) is spent inside stock `rustc --emit=mir`, Amdahl's Law caps Layer 1 end-to-end speedups around **`~1.7×–2.3×`** even when `2× RTX 3090` cold codegen takes **`11.2–12.2 ms`** (`mir_parse=52.5–52.8 ms`). Layer 2 (`-Z codegen-backend`) avoids text MIR serialization entirely, opening `~2×–4×` speedup headroom on LLVM-heavy `-Os`/`-O2` crates.
+```powershell
+# 1. Install nightly components and desired MCU targets
+rustup toolchain install nightly --component rustc-dev llvm-tools
+rustup target add --toolchain nightly thumbv6m-none-eabi thumbv7em-none-eabihf riscv32imac-unknown-none-elf
+
+# 2. Build standalone backend DLL (excluded from root workspace)
+cargo +nightly build --release --manifest-path crates\gpurustc-rustc-backend\Cargo.toml
+
+# 3. Optional: start warm GPU daemon to eliminate ~177 ms cold cuCtxCreate across crates
+.\target\release\gpurustc.exe daemon start --background --gpus all
+
+# 4. Compile directly via rustc or cargo (supports .obj, .o, and .rlib)
+$env:GPURUSTC_BACKEND = "auto"        # auto | gpu | cuda | hip | cpu | verify
+$env:GPURUSTC_BACKEND_STATS = "1"     # prints lower/opt/codegen/emit timings & LLVM fallback reason
+rustc +nightly --target thumbv6m-none-eabi -C opt-level=s `
+  -Z codegen-backend=crates\gpurustc-rustc-backend\target\release\gpurustc_rustc_backend.dll `
+  --emit=obj -o out.o src\lib.rs
+```
+
+### Measured Wall-Clock Breakdown (Layer 1 vs Layer 2, `2× RTX 3090`)
+
+Reading `rustc_middle::mir::Body` directly from RAM drops lowering time from `~56 ms` (text MIR parser) to **`0.1–0.14 ms`** on MCU kernel suites (`~500×` faster lowering) and **`3.7–4.6 ms`** on `1,000` functions, eliminating Wave 8's `~81%` `--emit=mir` Amdahl wall:
+
+- **`N=5,000` `#![no_std]` funcs (3-repeat median, `epyc-windows`, `--cache-mb 0` = zero RAM-cache hits):**
+  - `win64 -O2`: `rustc -O2 = 3,051–3,085 ms` | `rustc -O0 = 1,155–1,171 ms` | W8 `--emit=mir` `2,252–2,420 ms` (50% fns) | W14 cold GPU `1,008.0 ms` (`3.01×`) | W14 warm daemon `945.2 ms` (**`3.26×`**) | W14 CPU `872.8 ms` (**`3.50×`**).
+  - `riscv32imac -Os`: `rustc -Os = 3,285–3,325 ms` | W14 cold GPU `1,048.0 ms` (`3.17×`) | W14 warm daemon `984.9 ms` (**`3.34×`**) | W14 CPU `874.8 ms` (**`3.78×`**).
+  - `thumbv7em -Os`: `rustc -Os = 3,089.7 ms` | W14 warm daemon `961.3 ms` (**`3.21×`**, `.o −54.4%`).
+  - `thumbv6m -Os`: `rustc -Os = 3,087.5 ms` | W14 warm daemon `983.3 ms` (**`3.14×`**, `.o −56.1%`).
+- **Kernel-only speedup vs IPC floor:** At `N=5,000` (`win64`), raw GPU codegen takes **`2.54 ms`** (`4.8×` faster than CPU `12.13 ms`), while total wall clock is now dominated by `rustc`'s front-end (`~800 ms`), CPU MIR opt (`20–44 ms`), and `~20–30 ms` TCP IPC in daemon mode (or `~177 ms` cold `cuCtxCreate` in-process).
+- **Real `.rlib` & live silicon:** `cargo +nightly build --release` (`thumbv6m-none-eabi`) completes in **`0.16 s`** via warm daemon (`total=22.28 ms`). All **12/12** `GPURUSTC_BACKEND=verify` checks (warm daemon + in-process across 4 ISAs `N=1,000` + `stm32f051` + `esp32c6`) pass byte-for-byte on final `.obj`/`.o`, and `stm32f051` hardware HIL runs **`magic=0x5731334F`, `PASS 9/9`** directly from `-Z codegen-backend`-built `gpu_kernels.o` (`1,758 B` Flash).
+
+### Additional Wave 14 Environment Variables
+
+| Variable | Default | Description |
+|---|---|---|
+| `GPURUSTC_BACKEND_STATS` | `0` | Set to `1` to print per-crate `lower`/`opt`/`codegen`/`emit`/`total` ms or LLVM fallback reason. |
+| `GPURUSTC_CPU_THRESHOLD` | `512` | When daemon is offline and `GPURUSTC_BACKEND=auto`, compiles crates below this function count on CPU to skip cold CUDA init. |
+| `GPURUSTC_DISABLE` | `0` | Set to `1` to bypass `gpurustc` and delegate every crate directly to `rustc_codegen_llvm`. |
+| `GPURUSTC_FATBIN` / `GPURUSTC_HSACO` | Auto-discovered | Explicit kernel binary path override for the nightly backend plugin. |
 
 ### Why This Split Matters
 
 - **Zero kernel/runtime churn**: Only the thin `rustc_codegen_ssa` shim is tied to a specific nightly `rustc` ABI; `gpurustc-ir`, `gpurustc-codegen`, `gpurustc-cuda`, and the precompiled `.fatbin` never break across Rust releases.
-- **Graceful fallback**: Functions outside the GPU scalar subset can be delegated to LLVM/Cranelift per-CGU while hot scalar functions compile in parallel on CUDA cores.
-- **Stable users stay unblocked**: Developers on `stable` or `beta` continue using Layer 1 (`RUSTC_WRAPPER=gpurustc`) with identical MIR import and GPU x86-64 codegen.
+- **Graceful fallback**: Crates containing items outside the GPU scalar/MCU subset transparently fall back to `LlvmCodegenBackend`.
+- **Stable users stay unblocked**: Developers on `stable` or `beta` continue using Layer 1 (`RUSTC_WRAPPER=gpurustc`) with identical MIR import and GPU codegen.

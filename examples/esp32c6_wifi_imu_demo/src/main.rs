@@ -269,7 +269,6 @@ fn ref_telemetry_pipeline(rssi_dbm: i32, prev_smooth: i32, crc_in: u32, max_h: i
 }
 
 const LCD_W: u16 = 172;
-const LCD_H: u16 = 320;
 const LCD_COL_OFFSET: u16 = 34;
 
 struct St7789<'a> {

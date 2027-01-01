@@ -1,0 +1,1195 @@
+//! Direct in-memory lowering from `rustc_middle::mir::Body<'tcx>` to
+//! `gpurustc_ir::MirModule` with zero `--emit=mir` text serialization.
+
+use std::collections::{HashMap, HashSet};
+
+use gpurustc_ir::{MirFuncHeader, MirInst, MirModule, MirOp, TargetAbi};
+use rustc_abi::FieldIdx;
+use rustc_middle::mir::{
+    BasicBlock, BinOp, Body, CastKind, Const, ConstValue, Local, Operand, Place, PlaceElem,
+    ProjectionElem, Rvalue, StatementKind, TerminatorKind, UnOp,
+};
+use rustc_middle::mono::MonoItem;
+use rustc_middle::ty::{self, Instance, IntTy, Ty, TyCtxt, TyKind, UintTy};
+use rustc_span::Spanned;
+use rustc_span::def_id::DefId;
+
+const MAX_PARAMS: usize = 4;
+const MAX_LABELS: usize = 64;
+const MAX_FIXUPS: usize = 128;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum PointeeTy {
+    Bool,
+    I8,
+    I16,
+    I32,
+    I64,
+    U8,
+    U16,
+    U32,
+    U64,
+    F64,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ScalarTy {
+    Bool,
+    I8,
+    I16,
+    I32,
+    I64,
+    U8,
+    U16,
+    U32,
+    U64,
+    F64,
+    Ptr(PointeeTy),
+    Unit,
+}
+
+impl ScalarTy {
+    fn from_ty<'tcx>(ty: Ty<'tcx>, is_mcu_32bit: bool) -> Option<Self> {
+        match ty.kind() {
+            TyKind::Bool => Some(Self::Bool),
+            TyKind::Int(IntTy::I8) => Some(Self::I8),
+            TyKind::Int(IntTy::I16) => Some(Self::I16),
+            TyKind::Int(IntTy::I32) => Some(Self::I32),
+            TyKind::Int(IntTy::Isize) => {
+                Some(if is_mcu_32bit { Self::I32 } else { Self::I64 })
+            }
+            TyKind::Int(IntTy::I64) if !is_mcu_32bit => Some(Self::I64),
+            TyKind::Uint(UintTy::U8) => Some(Self::U8),
+            TyKind::Uint(UintTy::U16) => Some(Self::U16),
+            TyKind::Uint(UintTy::U32) | TyKind::Char => Some(Self::U32),
+            TyKind::Uint(UintTy::Usize) => {
+                Some(if is_mcu_32bit { Self::U32 } else { Self::U64 })
+            }
+            TyKind::Uint(UintTy::U64) if !is_mcu_32bit => Some(Self::U64),
+            TyKind::Float(ty::FloatTy::F64) if !is_mcu_32bit => Some(Self::F64),
+            TyKind::Tuple(fields) if fields.is_empty() => Some(Self::Unit),
+            TyKind::RawPtr(inner, _) => {
+                let pt = match inner.kind() {
+                    TyKind::Bool => PointeeTy::Bool,
+                    TyKind::Int(IntTy::I8) => PointeeTy::I8,
+                    TyKind::Int(IntTy::I16) => PointeeTy::I16,
+                    TyKind::Int(IntTy::I32) => PointeeTy::I32,
+                    TyKind::Int(IntTy::Isize) => {
+                        if is_mcu_32bit {
+                            PointeeTy::I32
+                        } else {
+                            PointeeTy::I64
+                        }
+                    }
+                    TyKind::Int(IntTy::I64) if !is_mcu_32bit => PointeeTy::I64,
+                    TyKind::Uint(UintTy::U8) => PointeeTy::U8,
+                    TyKind::Uint(UintTy::U16) => PointeeTy::U16,
+                    TyKind::Uint(UintTy::U32) | TyKind::Char => PointeeTy::U32,
+                    TyKind::Uint(UintTy::Usize) => {
+                        if is_mcu_32bit {
+                            PointeeTy::U32
+                        } else {
+                            PointeeTy::U64
+                        }
+                    }
+                    TyKind::Uint(UintTy::U64) if !is_mcu_32bit => PointeeTy::U64,
+                    TyKind::Float(ty::FloatTy::F64) if !is_mcu_32bit => PointeeTy::F64,
+                    _ => return None,
+                };
+                Some(Self::Ptr(pt))
+            }
+            _ => None,
+        }
+    }
+
+    fn is_unsigned_int(self) -> bool {
+        matches!(self, Self::U8 | Self::U16 | Self::U32 | Self::U64)
+    }
+
+    fn is_int(self) -> bool {
+        matches!(
+            self,
+            Self::I8
+                | Self::I16
+                | Self::I32
+                | Self::I64
+                | Self::U8
+                | Self::U16
+                | Self::U32
+                | Self::U64
+        )
+    }
+
+    fn bit_width(self) -> Option<u32> {
+        match self {
+            Self::I8 | Self::U8 => Some(8),
+            Self::I16 | Self::U16 => Some(16),
+            Self::I32 | Self::U32 => Some(32),
+            Self::I64 | Self::U64 => Some(64),
+            _ => None,
+        }
+    }
+}
+
+/// Tuple `(T, bool)` produced by `AddWithOverflow`/`SubWithOverflow`/`MulWithOverflow`.
+fn is_checked_arith_tuple<'tcx>(ty: Ty<'tcx>, is_mcu_32bit: bool) -> Option<ScalarTy> {
+    if let TyKind::Tuple(fields) = ty.kind() {
+        if fields.len() == 2 && fields[1].is_bool() {
+            let inner = ScalarTy::from_ty(fields[0], is_mcu_32bit)?;
+            if inner.is_int() {
+                return Some(inner);
+            }
+        }
+    }
+    None
+}
+
+struct LoweredFn {
+    symbol: String,
+    param_count: u16,
+    reg_count: u16,
+    insts: Vec<MirInst>,
+    call_sites: Vec<(usize, String)>,
+}
+
+struct FnLowerer<'a, 'tcx> {
+    tcx: TyCtxt<'tcx>,
+    inst_args: ty::GenericArgs<'tcx>,
+    is_mcu_32bit: bool,
+    valid_symbols: &'a HashSet<String>,
+    local_reg: HashMap<u32, u16>,
+    local_ty: HashMap<u32, ScalarTy>,
+    tuple_val_reg: HashMap<u32, (u16, u16, ScalarTy)>, // local -> (val_reg, ovf_reg, inner_ty)
+    next_reg: u16,
+    cur_insts: Vec<MirInst>,
+    cur_calls: Vec<(usize, String)>,
+}
+
+impl<'a, 'tcx> FnLowerer<'a, 'tcx> {
+    fn new(
+        tcx: TyCtxt<'tcx>,
+        inst_args: ty::GenericArgs<'tcx>,
+        is_mcu_32bit: bool,
+        valid_symbols: &'a HashSet<String>,
+    ) -> Self {
+        Self {
+            tcx,
+            inst_args,
+            is_mcu_32bit,
+            valid_symbols,
+            local_reg: HashMap::new(),
+            local_ty: HashMap::new(),
+            tuple_val_reg: HashMap::new(),
+            next_reg: 0,
+            cur_insts: Vec::new(),
+            cur_calls: Vec::new(),
+        }
+    }
+
+    fn subst_ty(&self, t: Ty<'tcx>) -> Ty<'tcx> {
+        if self.inst_args.is_empty() {
+            t
+        } else {
+            self.tcx.instantiate_and_normalize_erasing_regions(
+                self.inst_args,
+                ty::TypingEnv::fully_monomorphized_no_rigid_aliases(),
+                ty::EarlyBinder::bind(self.tcx, t),
+            )
+        }
+    }
+
+    fn alloc_reg(&mut self) -> Result<u16, String> {
+        let r = self.next_reg;
+        if r == u16::MAX {
+            return Err("vreg overflow".into());
+        }
+        self.next_reg += 1;
+        Ok(r)
+    }
+
+    fn reg_for_local(&mut self, loc: Local) -> Result<u16, String> {
+        let idx = loc.as_u32();
+        if let Some(&r) = self.local_reg.get(&idx) {
+            return Ok(r);
+        }
+        let r = self.alloc_reg()?;
+        self.local_reg.insert(idx, r);
+        Ok(r)
+    }
+
+    fn emit_const(&mut self, val: i64) -> Result<u16, String> {
+        let r = self.alloc_reg()?;
+        self.cur_insts
+            .push(MirInst::new(MirOp::ConstI64, r, 0, 0, val));
+        Ok(r)
+    }
+
+    fn emit_normalize(&mut self, dst: u16, src: u16, ty: ScalarTy) -> Result<(), String> {
+        match ty {
+            ScalarTy::Bool => {
+                let z = self.emit_const(0)?;
+                self.cur_insts
+                    .push(MirInst::new(MirOp::CmpNe, dst, src, z, 0));
+            }
+            ScalarTy::U8 => {
+                let m = self.emit_const(0xFF)?;
+                self.cur_insts
+                    .push(MirInst::new(MirOp::BitAnd, dst, src, m, 0));
+            }
+            ScalarTy::U16 => {
+                let m = self.emit_const(0xFFFF)?;
+                self.cur_insts
+                    .push(MirInst::new(MirOp::BitAnd, dst, src, m, 0));
+            }
+            ScalarTy::U32 if !self.is_mcu_32bit => {
+                let m = self.emit_const(0xFFFF_FFFF)?;
+                self.cur_insts
+                    .push(MirInst::new(MirOp::BitAnd, dst, src, m, 0));
+            }
+            ScalarTy::I8 => {
+                let sh_val = if self.is_mcu_32bit { 24 } else { 56 };
+                let sh = self.emit_const(sh_val)?;
+                let tmp = self.alloc_reg()?;
+                self.cur_insts
+                    .push(MirInst::new(MirOp::Shl, tmp, src, sh, 0));
+                self.cur_insts
+                    .push(MirInst::new(MirOp::Shr, dst, tmp, sh, 0));
+            }
+            ScalarTy::I16 => {
+                let sh_val = if self.is_mcu_32bit { 16 } else { 48 };
+                let sh = self.emit_const(sh_val)?;
+                let tmp = self.alloc_reg()?;
+                self.cur_insts
+                    .push(MirInst::new(MirOp::Shl, tmp, src, sh, 0));
+                self.cur_insts
+                    .push(MirInst::new(MirOp::Shr, dst, tmp, sh, 0));
+            }
+            ScalarTy::I32 if !self.is_mcu_32bit => {
+                let sh = self.emit_const(32)?;
+                let tmp = self.alloc_reg()?;
+                self.cur_insts
+                    .push(MirInst::new(MirOp::Shl, tmp, src, sh, 0));
+                self.cur_insts
+                    .push(MirInst::new(MirOp::Shr, dst, tmp, sh, 0));
+            }
+            _ => {
+                if dst != src {
+                    self.cur_insts
+                        .push(MirInst::new(MirOp::Copy, dst, src, 0, 0));
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn load_op(&mut self, pt: PointeeTy) -> MirOp {
+        match pt {
+            PointeeTy::Bool | PointeeTy::I8 | PointeeTy::U8 => MirOp::Load8,
+            PointeeTy::I16 | PointeeTy::U16 => MirOp::Load16,
+            PointeeTy::I32 | PointeeTy::U32 => MirOp::Load32,
+            PointeeTy::I64 | PointeeTy::U64 | PointeeTy::F64 => MirOp::Load64,
+        }
+    }
+
+    fn store_op(&mut self, pt: PointeeTy) -> MirOp {
+        match pt {
+            PointeeTy::Bool | PointeeTy::I8 | PointeeTy::U8 => MirOp::Store8,
+            PointeeTy::I16 | PointeeTy::U16 => MirOp::Store16,
+            PointeeTy::I32 | PointeeTy::U32 => MirOp::Store32,
+            PointeeTy::I64 | PointeeTy::U64 | PointeeTy::F64 => MirOp::Store64,
+        }
+    }
+
+    fn lower_const(&mut self, c: &Const<'tcx>) -> Result<(u16, ScalarTy), String> {
+        let ty = self.subst_ty(c.ty());
+        let sty = ScalarTy::from_ty(ty, self.is_mcu_32bit)
+            .ok_or_else(|| format!("unsupported const ty {ty}"))?;
+        if sty == ScalarTy::Unit {
+            let r = self.emit_const(0)?;
+            return Ok((r, ScalarTy::Unit));
+        }
+        let val = match c {
+            Const::Val(ConstValue::Scalar(s), _) => {
+                let raw_u128 = match s {
+                    rustc_middle::mir::interpret::Scalar::Int(si) => si.to_bits_unchecked(),
+                    _ => return Err("non-int scalar const unsupported".into()),
+                };
+                let u = raw_u128 as u64;
+                if self.is_mcu_32bit {
+                    match sty {
+                        ScalarTy::I8 => (u as i8) as i64,
+                        ScalarTy::I16 => (u as i16) as i64,
+                        ScalarTy::I32 => (u as i32) as i64,
+                        ScalarTy::U8 => (u & 0xFF) as i64,
+                        ScalarTy::U16 => (u & 0xFFFF) as i64,
+                        ScalarTy::U32 => (u & 0xFFFF_FFFF) as i64,
+                        ScalarTy::Bool => if u != 0 { 1 } else { 0 },
+                        _ => return Err(format!("unsupported mcu const {sty:?}")),
+                    }
+                } else {
+                    match sty {
+                        ScalarTy::I8 => (u as i8) as i64,
+                        ScalarTy::I16 => (u as i16) as i64,
+                        ScalarTy::I32 => (u as i32) as i64,
+                        ScalarTy::I64 => u as i64,
+                        ScalarTy::U8 => (u & 0xFF) as i64,
+                        ScalarTy::U16 => (u & 0xFFFF) as i64,
+                        ScalarTy::U32 => (u & 0xFFFF_FFFF) as i64,
+                        ScalarTy::U64 | ScalarTy::F64 => u as i64,
+                        ScalarTy::Bool => if u != 0 { 1 } else { 0 },
+                        ScalarTy::Ptr(_) => u as i64,
+                        ScalarTy::Unit => 0,
+                    }
+                }
+            }
+            _ => return Err(format!("unsupported const variant {c:?}")),
+        };
+        let r = self.emit_const(val)?;
+        Ok((r, sty))
+    }
+
+    fn lower_place_read(&mut self, place: &Place<'tcx>) -> Result<(u16, ScalarTy), String> {
+        let loc_idx = place.local.as_u32();
+        if place.projection.is_empty() {
+            let ty = *self
+                .local_ty
+                .get(&loc_idx)
+                .ok_or_else(|| format!("untyped local _{loc_idx}"))?;
+            let r = self.reg_for_local(place.local)?;
+            return Ok((r, ty));
+        }
+        if place.projection.len() == 1 {
+            match place.projection[0] {
+                PlaceElem::Deref => {
+                    let ptr_ty = *self
+                        .local_ty
+                        .get(&loc_idx)
+                        .ok_or_else(|| format!("untyped deref base _{loc_idx}"))?;
+                    let ScalarTy::Ptr(pt) = ptr_ty else {
+                        return Err(format!("deref of non-ptr {ptr_ty:?}"));
+                    };
+                    let ptr_r = self.reg_for_local(place.local)?;
+                    let dst = self.alloc_reg()?;
+                    let op = self.load_op(pt);
+                    self.cur_insts.push(MirInst::new(op, dst, ptr_r, 0, 0));
+                    let out_ty = match pt {
+                        PointeeTy::Bool => ScalarTy::Bool,
+                        PointeeTy::I8 => ScalarTy::I8,
+                        PointeeTy::I16 => ScalarTy::I16,
+                        PointeeTy::I32 => ScalarTy::I32,
+                        PointeeTy::I64 => ScalarTy::I64,
+                        PointeeTy::U8 => ScalarTy::U8,
+                        PointeeTy::U16 => ScalarTy::U16,
+                        PointeeTy::U32 => ScalarTy::U32,
+                        PointeeTy::U64 => ScalarTy::U64,
+                        PointeeTy::F64 => ScalarTy::F64,
+                    };
+                    return Ok((dst, out_ty));
+                }
+                ProjectionElem::Field(fidx, _) => {
+                    if let Some(&(val_r, ovf_r, inner_ty)) = self.tuple_val_reg.get(&loc_idx) {
+                        return match fidx {
+                            f if f == FieldIdx::from_u32(0) => Ok((val_r, inner_ty)),
+                            f if f == FieldIdx::from_u32(1) => Ok((ovf_r, ScalarTy::Bool)),
+                            _ => Err("unsupported tuple field idx".into()),
+                        };
+                    }
+                    return Err(format!("unsupported field projection on _{loc_idx}"));
+                }
+                _ => {}
+            }
+        }
+        Err(format!("unsupported place read {place:?}"))
+    }
+
+    fn lower_operand(&mut self, op: &Operand<'tcx>) -> Result<(u16, ScalarTy), String> {
+        match op {
+            Operand::Copy(p) | Operand::Move(p) => self.lower_place_read(p),
+            Operand::Constant(c) => self.lower_const(&c.const_),
+            Operand::RuntimeChecks(_) => Err("RuntimeChecks operand unsupported".into()),
+        }
+    }
+
+    fn emit_binop(
+        &mut self,
+        op: BinOp,
+        lhs: u16,
+        rhs: u16,
+        ty: ScalarTy,
+        dst: u16,
+    ) -> Result<ScalarTy, String> {
+        let is_u = ty.is_unsigned_int();
+        let is_f64 = ty == ScalarTy::F64;
+        if is_f64 {
+            let (mir_op, out_ty) = match op {
+                BinOp::Add => (MirOp::FAdd64, ScalarTy::F64),
+                BinOp::Sub => (MirOp::FSub64, ScalarTy::F64),
+                BinOp::Mul => (MirOp::FMul64, ScalarTy::F64),
+                BinOp::Div => (MirOp::FDiv64, ScalarTy::F64),
+                BinOp::Lt => (MirOp::FCmpLt64, ScalarTy::Bool),
+                _ => return Err(format!("unsupported f64 binop {op:?}")),
+            };
+            self.cur_insts.push(MirInst::new(mir_op, dst, lhs, rhs, 0));
+            return Ok(out_ty);
+        }
+        match op {
+            BinOp::Add | BinOp::AddUnchecked => {
+                let tmp = self.alloc_reg()?;
+                self.cur_insts
+                    .push(MirInst::new(MirOp::Add, tmp, lhs, rhs, 0));
+                self.emit_normalize(dst, tmp, ty)?;
+                Ok(ty)
+            }
+            BinOp::Sub | BinOp::SubUnchecked => {
+                let tmp = self.alloc_reg()?;
+                self.cur_insts
+                    .push(MirInst::new(MirOp::Sub, tmp, lhs, rhs, 0));
+                self.emit_normalize(dst, tmp, ty)?;
+                Ok(ty)
+            }
+            BinOp::Mul | BinOp::MulUnchecked => {
+                let tmp = self.alloc_reg()?;
+                self.cur_insts
+                    .push(MirInst::new(MirOp::Mul, tmp, lhs, rhs, 0));
+                self.emit_normalize(dst, tmp, ty)?;
+                Ok(ty)
+            }
+            BinOp::Div => {
+                let tmp = self.alloc_reg()?;
+                let mop = if is_u { MirOp::DivU } else { MirOp::Div };
+                self.cur_insts.push(MirInst::new(mop, tmp, lhs, rhs, 0));
+                self.emit_normalize(dst, tmp, ty)?;
+                Ok(ty)
+            }
+            BinOp::Rem => {
+                let tmp = self.alloc_reg()?;
+                let mop = if is_u { MirOp::RemU } else { MirOp::Rem };
+                self.cur_insts.push(MirInst::new(mop, tmp, lhs, rhs, 0));
+                self.emit_normalize(dst, tmp, ty)?;
+                Ok(ty)
+            }
+            BinOp::BitAnd => {
+                self.cur_insts
+                    .push(MirInst::new(MirOp::BitAnd, dst, lhs, rhs, 0));
+                Ok(ty)
+            }
+            BinOp::BitOr => {
+                self.cur_insts
+                    .push(MirInst::new(MirOp::BitOr, dst, lhs, rhs, 0));
+                Ok(ty)
+            }
+            BinOp::BitXor => {
+                self.cur_insts
+                    .push(MirInst::new(MirOp::BitXor, dst, lhs, rhs, 0));
+                Ok(ty)
+            }
+            BinOp::Shl | BinOp::ShlUnchecked => {
+                let mask_val = match ty.bit_width() {
+                    Some(w) => (w - 1) as i64,
+                    None => 63,
+                };
+                let mr = self.emit_const(mask_val)?;
+                let sh = self.alloc_reg()?;
+                self.cur_insts
+                    .push(MirInst::new(MirOp::BitAnd, sh, rhs, mr, 0));
+                let tmp = self.alloc_reg()?;
+                self.cur_insts
+                    .push(MirInst::new(MirOp::Shl, tmp, lhs, sh, 0));
+                self.emit_normalize(dst, tmp, ty)?;
+                Ok(ty)
+            }
+            BinOp::Shr | BinOp::ShrUnchecked => {
+                let mask_val = match ty.bit_width() {
+                    Some(w) => (w - 1) as i64,
+                    None => 63,
+                };
+                let mr = self.emit_const(mask_val)?;
+                let sh = self.alloc_reg()?;
+                self.cur_insts
+                    .push(MirInst::new(MirOp::BitAnd, sh, rhs, mr, 0));
+                let tmp = self.alloc_reg()?;
+                let mop = if is_u { MirOp::ShrU } else { MirOp::Shr };
+                self.cur_insts.push(MirInst::new(mop, tmp, lhs, sh, 0));
+                self.emit_normalize(dst, tmp, ty)?;
+                Ok(ty)
+            }
+            BinOp::Eq => {
+                self.cur_insts
+                    .push(MirInst::new(MirOp::CmpEq, dst, lhs, rhs, 0));
+                Ok(ScalarTy::Bool)
+            }
+            BinOp::Ne => {
+                self.cur_insts
+                    .push(MirInst::new(MirOp::CmpNe, dst, lhs, rhs, 0));
+                Ok(ScalarTy::Bool)
+            }
+            BinOp::Lt => {
+                let mop = if is_u { MirOp::CmpLtU } else { MirOp::CmpLt };
+                self.cur_insts.push(MirInst::new(mop, dst, lhs, rhs, 0));
+                Ok(ScalarTy::Bool)
+            }
+            BinOp::Le => {
+                let mop = if is_u { MirOp::CmpLeU } else { MirOp::CmpLe };
+                self.cur_insts.push(MirInst::new(mop, dst, lhs, rhs, 0));
+                Ok(ScalarTy::Bool)
+            }
+            BinOp::Gt => {
+                let mop = if is_u { MirOp::CmpGtU } else { MirOp::CmpGt };
+                self.cur_insts.push(MirInst::new(mop, dst, lhs, rhs, 0));
+                Ok(ScalarTy::Bool)
+            }
+            BinOp::Ge => {
+                let mop = if is_u { MirOp::CmpGeU } else { MirOp::CmpGe };
+                self.cur_insts.push(MirInst::new(mop, dst, lhs, rhs, 0));
+                Ok(ScalarTy::Bool)
+            }
+            _ => Err(format!("unsupported binop {op:?}")),
+        }
+    }
+
+    fn lower_assign(&mut self, place: &Place<'tcx>, rvalue: &Rvalue<'tcx>) -> Result<(), String> {
+        // Deref store: `(*_ptr) = op`
+        if place.projection.len() == 1 && place.projection[0] == PlaceElem::Deref {
+            let ptr_ty = *self
+                .local_ty
+                .get(&place.local.as_u32())
+                .ok_or_else(|| "untyped store ptr".to_string())?;
+            let ScalarTy::Ptr(pt) = ptr_ty else {
+                return Err("store through non-ptr".into());
+            };
+            let ptr_r = self.reg_for_local(place.local)?;
+            let val_r = match rvalue {
+                Rvalue::Use(op, _) => self.lower_operand(op)?.0,
+                _ => return Err(format!("unsupported deref store rvalue {rvalue:?}")),
+            };
+            let sop = self.store_op(pt);
+            self.cur_insts.push(MirInst::new(sop, 0, ptr_r, val_r, 0));
+            return Ok(());
+        }
+        if !place.projection.is_empty() {
+            return Err(format!("unsupported assign place {place:?}"));
+        }
+
+        let loc_idx = place.local.as_u32();
+        // Checked arithmetic returning `(T, bool)`: track fields directly without heap/stack tuple.
+        if let Rvalue::BinaryOp(op @ (BinOp::AddWithOverflow | BinOp::SubWithOverflow | BinOp::MulWithOverflow), pair) = rvalue {
+            let (lhs_op, rhs_op) = &**pair;
+            let &(val_r, ovf_r, inner_ty) = self
+                .tuple_val_reg
+                .get(&loc_idx)
+                .ok_or_else(|| format!("missing checked tuple _{loc_idx}"))?;
+            let (l, _) = self.lower_operand(lhs_op)?;
+            let (r, _) = self.lower_operand(rhs_op)?;
+            let base = match op {
+                BinOp::AddWithOverflow => BinOp::Add,
+                BinOp::SubWithOverflow => BinOp::Sub,
+                BinOp::MulWithOverflow => BinOp::Mul,
+                _ => unreachable!(),
+            };
+            self.emit_binop(*op_to_base(&base), l, r, inner_ty, val_r)?;
+            // Overflow flag set to 0 (fast scalar path matching `mir_import.rs`).
+            self.cur_insts
+                .push(MirInst::new(MirOp::ConstI64, ovf_r, 0, 0, 0));
+            return Ok(());
+        }
+
+        let dst_ty = *self
+            .local_ty
+            .get(&loc_idx)
+            .ok_or_else(|| format!("untyped assign dst _{loc_idx}"))?;
+        let dst = self.reg_for_local(place.local)?;
+
+        match rvalue {
+            Rvalue::Use(op, _) | Rvalue::Repeat(op, _) => {
+                let (src, _) = self.lower_operand(op)?;
+                if dst != src {
+                    self.cur_insts
+                        .push(MirInst::new(MirOp::Copy, dst, src, 0, 0));
+                }
+            }
+            Rvalue::CopyForDeref(p) => {
+                let (src, _) = self.lower_place_read(p)?;
+                if dst != src {
+                    self.cur_insts
+                        .push(MirInst::new(MirOp::Copy, dst, src, 0, 0));
+                }
+            }
+            Rvalue::BinaryOp(op, pair) => {
+                let (lhs_op, rhs_op) = &**pair;
+                let (l, lty) = self.lower_operand(lhs_op)?;
+                let (r, _) = self.lower_operand(rhs_op)?;
+                self.emit_binop(*op, l, r, lty, dst)?;
+            }
+            Rvalue::UnaryOp(UnOp::Not, op) => {
+                let (src, sty) = self.lower_operand(op)?;
+                if sty == ScalarTy::Bool {
+                    let z = self.emit_const(0)?;
+                    self.cur_insts
+                        .push(MirInst::new(MirOp::CmpEq, dst, src, z, 0));
+                } else {
+                    let ones = self.emit_const(-1)?;
+                    let tmp = self.alloc_reg()?;
+                    self.cur_insts
+                        .push(MirInst::new(MirOp::BitXor, tmp, src, ones, 0));
+                    self.emit_normalize(dst, tmp, dst_ty)?;
+                }
+            }
+            Rvalue::UnaryOp(UnOp::Neg, op) => {
+                let (src, _) = self.lower_operand(op)?;
+                let tmp = self.alloc_reg()?;
+                self.cur_insts
+                    .push(MirInst::new(MirOp::Neg, tmp, src, 0, 0));
+                self.emit_normalize(dst, tmp, dst_ty)?;
+            }
+            Rvalue::Cast(
+                CastKind::IntToInt | CastKind::PtrToPtr | CastKind::PointerExposeProvenance | CastKind::PointerWithExposedProvenance | CastKind::Transmute,
+                op,
+                _,
+            ) => {
+                let (src, _) = self.lower_operand(op)?;
+                self.emit_normalize(dst, src, dst_ty)?;
+            }
+            Rvalue::Cast(CastKind::IntToFloat, op, _) if !self.is_mcu_32bit && dst_ty == ScalarTy::F64 => {
+                let (src, _) = self.lower_operand(op)?;
+                self.cur_insts
+                    .push(MirInst::new(MirOp::I64ToF64, dst, src, 0, 0));
+            }
+            Rvalue::Cast(CastKind::FloatToInt, op, _) if !self.is_mcu_32bit => {
+                let (src, _) = self.lower_operand(op)?;
+                let tmp = self.alloc_reg()?;
+                self.cur_insts
+                    .push(MirInst::new(MirOp::F64ToI64, tmp, src, 0, 0));
+                self.emit_normalize(dst, tmp, dst_ty)?;
+            }
+            _ => return Err(format!("unsupported rvalue {rvalue:?}")),
+        }
+        Ok(())
+    }
+
+    fn lower_call(
+        &mut self,
+        func: &Operand<'tcx>,
+        args: &[Spanned<Operand<'tcx>>],
+        destination: &Place<'tcx>,
+        target: Option<BasicBlock>,
+        bb_to_lbl: &HashMap<BasicBlock, i64>,
+    ) -> Result<(), String> {
+        let (def_id, substs) = match func {
+            Operand::Constant(c) => match c.const_.ty().kind() {
+                TyKind::FnDef(did, s) => {
+                    let args = if self.inst_args.is_empty() {
+                        s.skip_binder()
+                    } else {
+                        self.tcx.instantiate_and_normalize_erasing_regions(
+                            self.inst_args,
+                            ty::TypingEnv::fully_monomorphized_no_rigid_aliases(),
+                            ty::EarlyBinder::bind(self.tcx, s.skip_binder()),
+                        )
+                    };
+                    (did, args)
+                }
+                _ => return Err("indirect call unsupported".into()),
+            },
+            _ => return Err("non-const call callee unsupported".into()),
+        };
+        let path = self.tcx.def_path(def_id).to_string_no_crate_verbose();
+        let dst_loc = destination.local.as_u32();
+
+        // Recognize core scalar intrinsics & volatile MMIO operations.
+        if path.ends_with("::black_box") && args.len() == 1 {
+            let (a0, _) = self.lower_operand(&args[0].node)?;
+            if self.local_ty.get(&dst_loc) != Some(&ScalarTy::Unit) {
+                let dst = self.reg_for_local(destination.local)?;
+                self.cur_insts
+                    .push(MirInst::new(MirOp::Copy, dst, a0, 0, 0));
+            }
+        } else if path.ends_with("::read_volatile") && args.len() == 1 {
+            let (ptr_r, ptr_ty) = self.lower_operand(&args[0].node)?;
+            let ScalarTy::Ptr(pt) = ptr_ty else {
+                return Err("read_volatile non-ptr".into());
+            };
+            let dst = self.reg_for_local(destination.local)?;
+            let lop = self.load_op(pt);
+            self.cur_insts.push(MirInst::new(MirOp::Fence, 0, 0, 0, 0));
+            self.cur_insts.push(MirInst::new(lop, dst, ptr_r, 0, 0));
+            self.cur_insts.push(MirInst::new(MirOp::Fence, 0, 0, 0, 0));
+        } else if path.ends_with("::write_volatile") && args.len() == 2 {
+            let (ptr_r, ptr_ty) = self.lower_operand(&args[0].node)?;
+            let (val_r, _) = self.lower_operand(&args[1].node)?;
+            let ScalarTy::Ptr(pt) = ptr_ty else {
+                return Err("write_volatile non-ptr".into());
+            };
+            let sop = self.store_op(pt);
+            self.cur_insts.push(MirInst::new(MirOp::Fence, 0, 0, 0, 0));
+            self.cur_insts.push(MirInst::new(sop, 0, ptr_r, val_r, 0));
+            self.cur_insts.push(MirInst::new(MirOp::Fence, 0, 0, 0, 0));
+        } else if args.len() == 2
+            && (path.ends_with("::wrapping_add")
+                || path.ends_with("::wrapping_sub")
+                || path.ends_with("::wrapping_mul"))
+        {
+            let (a0, t0) = self.lower_operand(&args[0].node)?;
+            let (a1, _) = self.lower_operand(&args[1].node)?;
+            let dst = self.reg_for_local(destination.local)?;
+            let bop = if path.ends_with("::wrapping_add") {
+                BinOp::Add
+            } else if path.ends_with("::wrapping_sub") {
+                BinOp::Sub
+            } else {
+                BinOp::Mul
+            };
+            self.emit_binop(bop, a0, a1, t0, dst)?;
+        } else if args.len() == 2
+            && (path.ends_with("::wrapping_shl") || path.ends_with("::wrapping_shr"))
+        {
+            let (a0, t0) = self.lower_operand(&args[0].node)?;
+            let (a1, _) = self.lower_operand(&args[1].node)?;
+            let dst = self.reg_for_local(destination.local)?;
+            let bop = if path.ends_with("::wrapping_shl") {
+                BinOp::Shl
+            } else {
+                BinOp::Shr
+            };
+            self.emit_binop(bop, a0, a1, t0, dst)?;
+        } else if args.len() == 1 && path.ends_with("::wrapping_neg") {
+            let (a0, t0) = self.lower_operand(&args[0].node)?;
+            let dst = self.reg_for_local(destination.local)?;
+            let tmp = self.alloc_reg()?;
+            self.cur_insts.push(MirInst::new(MirOp::Neg, tmp, a0, 0, 0));
+            self.emit_normalize(dst, tmp, t0)?;
+        } else if args.len() == 2
+            && (path.ends_with("::rotate_left") || path.ends_with("::rotate_right"))
+        {
+            let (a0, t0) = self.lower_operand(&args[0].node)?;
+            let (a1, _) = self.lower_operand(&args[1].node)?;
+            let dst = self.reg_for_local(destination.local)?;
+            let w = t0.bit_width().unwrap_or(32) as i64;
+            let mr = self.emit_const(w - 1)?;
+            let sh = self.alloc_reg()?;
+            self.cur_insts
+                .push(MirInst::new(MirOp::BitAnd, sh, a1, mr, 0));
+            let wr = self.emit_const(w)?;
+            let rev = self.alloc_reg()?;
+            self.cur_insts
+                .push(MirInst::new(MirOp::Sub, rev, wr, sh, 0));
+            let revm = self.alloc_reg()?;
+            self.cur_insts
+                .push(MirInst::new(MirOp::BitAnd, revm, rev, mr, 0));
+            let p1 = self.alloc_reg()?;
+            let p2 = self.alloc_reg()?;
+            let comb = self.alloc_reg()?;
+            if path.ends_with("::rotate_right") {
+                self.cur_insts
+                    .push(MirInst::new(MirOp::ShrU, p1, a0, sh, 0));
+                self.cur_insts
+                    .push(MirInst::new(MirOp::Shl, p2, a0, revm, 0));
+            } else {
+                self.cur_insts
+                    .push(MirInst::new(MirOp::Shl, p1, a0, sh, 0));
+                self.cur_insts
+                    .push(MirInst::new(MirOp::ShrU, p2, a0, revm, 0));
+            }
+            self.cur_insts
+                .push(MirInst::new(MirOp::BitOr, comb, p1, p2, 0));
+            self.emit_normalize(dst, comb, t0)?;
+        } else {
+            // Intra-module monomorphized call.
+            let instance = Instance::try_resolve(
+                self.tcx,
+                ty::TypingEnv::fully_monomorphized_no_rigid_aliases(),
+                def_id,
+                substs,
+            )
+            .map_err(|_| format!("unresolvable call {path}"))?
+            .ok_or_else(|| format!("abstract call {path}"))?;
+            let sym = self.tcx.symbol_name(instance).name.to_string();
+            if !self.valid_symbols.contains(&sym) {
+                return Err(format!("external/unsupported callee {sym} ({path})"));
+            }
+            if args.len() > MAX_PARAMS {
+                return Err(format!("callee {sym} has > {MAX_PARAMS} args"));
+            }
+            for (idx, sp) in args.iter().enumerate() {
+                let (ar, _) = self.lower_operand(&sp.node)?;
+                self.cur_insts
+                    .push(MirInst::new(MirOp::Arg, 0, ar, 0, idx as i64));
+            }
+            let dst = if self.local_ty.get(&dst_loc) == Some(&ScalarTy::Unit) {
+                self.alloc_reg()?
+            } else {
+                self.reg_for_local(destination.local)?
+            };
+            let call_idx = self.cur_insts.len();
+            self.cur_insts
+                .push(MirInst::new(MirOp::Call, dst, 0, 0, 0));
+            self.cur_calls.push((call_idx, sym));
+        }
+
+        if let Some(tbb) = target {
+            let lbl = *bb_to_lbl
+                .get(&tbb)
+                .ok_or_else(|| format!("missing target bb {tbb:?}"))?;
+            self.cur_insts
+                .push(MirInst::new(MirOp::Jmp, 0, 0, 0, lbl));
+        }
+        Ok(())
+    }
+}
+
+#[inline]
+fn op_to_base(b: &BinOp) -> &BinOp {
+    b
+}
+
+fn lower_instance<'tcx>(
+    tcx: TyCtxt<'tcx>,
+    instance: Instance<'tcx>,
+    symbol: String,
+    is_mcu_32bit: bool,
+    valid_symbols: &HashSet<String>,
+) -> Result<LoweredFn, String> {
+    let body: &Body<'tcx> = tcx.instance_mir(instance.def);
+    let arg_count = body.arg_count;
+    if arg_count > MAX_PARAMS {
+        return Err(format!("{symbol}: {arg_count} params > {MAX_PARAMS}"));
+    }
+
+    let mut lowerer = FnLowerer::new(tcx, instance.args, is_mcu_32bit, valid_symbols);
+
+    // Type-check all locals upfront (rejects 64-bit / float on 32-bit MCU immediately).
+    for (loc, decl) in body.local_decls.iter_enumerated() {
+        let idx = loc.as_u32();
+        let l_ty = lowerer.subst_ty(decl.ty);
+        if let Some(sty) = ScalarTy::from_ty(l_ty, is_mcu_32bit) {
+            lowerer.local_ty.insert(idx, sty);
+            let _ = lowerer.reg_for_local(loc)?;
+        } else if let Some(inner) = is_checked_arith_tuple(l_ty, is_mcu_32bit) {
+            let vr = lowerer.alloc_reg()?;
+            let or = lowerer.alloc_reg()?;
+            lowerer.tuple_val_reg.insert(idx, (vr, or, inner));
+        } else {
+            return Err(format!("{symbol}: unsupported local _{idx}: {l_ty}"));
+        }
+    }
+
+    // Collect reachable non-cleanup basic blocks in reverse-postorder/declaration order.
+    let mut bbs: Vec<BasicBlock> = Vec::new();
+    let mut visited: HashSet<BasicBlock> = HashSet::new();
+    let mut stack: Vec<BasicBlock> = vec![BasicBlock::from_u32(0)];
+    while let Some(bb) = stack.pop() {
+        if !visited.insert(bb) {
+            continue;
+        }
+        let data = &body.basic_blocks[bb];
+        if data.is_cleanup {
+            continue;
+        }
+        bbs.push(bb);
+        let term = &data.terminator;
+        match &term.kind {
+            TerminatorKind::Goto { target, .. }
+            | TerminatorKind::Assert { target, .. }
+            | TerminatorKind::Drop { target, .. } => stack.push(*target),
+            TerminatorKind::Call { target: Some(t), .. } => stack.push(*t),
+            TerminatorKind::SwitchInt { targets, .. } => {
+                stack.push(targets.otherwise());
+                for (_, t) in targets.iter() {
+                    stack.push(t);
+                }
+            }
+            TerminatorKind::FalseEdge { real_target, .. } => stack.push(*real_target),
+            TerminatorKind::FalseUnwind { real_target, .. } => stack.push(*real_target),
+            _ => {}
+        }
+    }
+    bbs.sort_by_key(|b| b.as_u32());
+    if bbs.len() > MAX_LABELS {
+        return Err(format!("{symbol}: {} basic blocks > {MAX_LABELS}", bbs.len()));
+    }
+    let mut bb_to_lbl: HashMap<BasicBlock, i64> = HashMap::new();
+    for (i, &bb) in bbs.iter().enumerate() {
+        bb_to_lbl.insert(bb, i as i64);
+    }
+
+    // Emit incoming parameter captures in entry block (matching ABI arg 0..3).
+    for arg_i in 0..arg_count {
+        let loc = Local::from_usize(arg_i + 1);
+        let r = lowerer.reg_for_local(loc)?;
+        lowerer
+            .cur_insts
+            .push(MirInst::new(MirOp::Param, r, 0, 0, arg_i as i64));
+        if let Some(&pty) = lowerer.local_ty.get(&loc.as_u32()) {
+            lowerer.emit_normalize(r, r, pty)?;
+        }
+    }
+
+    for &bb in &bbs {
+        let lbl = bb_to_lbl[&bb];
+        lowerer
+            .cur_insts
+            .push(MirInst::new(MirOp::Label, 0, 0, 0, lbl));
+        let data = &body.basic_blocks[bb];
+        for stmt in &data.statements {
+            match &stmt.kind {
+                StatementKind::Assign(assign) => {
+                    let (place, rvalue) = &**assign;
+                    lowerer.lower_assign(place, rvalue)?;
+                }
+                StatementKind::StorageLive(_)
+                | StatementKind::StorageDead(_)
+                | StatementKind::StorageAlloc(_)
+                | StatementKind::FakeRead(_)
+                | StatementKind::Nop
+                | StatementKind::PlaceMention(_)
+                | StatementKind::ConstEvalCounter
+                | StatementKind::AscribeUserType(..) => {}
+                other => return Err(format!("{symbol}: unsupported statement {other:?}")),
+            }
+        }
+        let term = &data.terminator;
+        match &term.kind {
+            TerminatorKind::Goto { target, .. }
+            | TerminatorKind::Assert { target, .. }
+            | TerminatorKind::Drop { target, .. } => {
+                if let Some(&tl) = bb_to_lbl.get(target) {
+                    lowerer
+                        .cur_insts
+                        .push(MirInst::new(MirOp::Jmp, 0, 0, 0, tl));
+                }
+            }
+            TerminatorKind::FalseEdge { real_target, .. }
+            | TerminatorKind::FalseUnwind { real_target, .. } => {
+                if let Some(&tl) = bb_to_lbl.get(real_target) {
+                    lowerer
+                        .cur_insts
+                        .push(MirInst::new(MirOp::Jmp, 0, 0, 0, tl));
+                }
+            }
+            TerminatorKind::Return => {
+                let r0 = lowerer.reg_for_local(Local::from_u32(0))?;
+                lowerer
+                    .cur_insts
+                    .push(MirInst::new(MirOp::Ret, 0, r0, 0, 0));
+            }
+            TerminatorKind::SwitchInt { discr, targets } => {
+                let (dr, dty) = lowerer.lower_operand(discr)?;
+                let mut pairs: Vec<(u128, BasicBlock)> = targets.iter().collect();
+                let otherwise = targets.otherwise();
+                if dty == ScalarTy::Bool && pairs.len() == 1 && pairs[0].0 == 0 {
+                    let false_lbl = bb_to_lbl[&pairs[0].1];
+                    let true_lbl = bb_to_lbl[&otherwise];
+                    lowerer
+                        .cur_insts
+                        .push(MirInst::new(MirOp::BrIfZero, 0, dr, 0, false_lbl));
+                    lowerer
+                        .cur_insts
+                        .push(MirInst::new(MirOp::Jmp, 0, 0, 0, true_lbl));
+                } else {
+                    for (val, tbb) in pairs.drain(..) {
+                        let tl = bb_to_lbl[&tbb];
+                        let iv = if is_mcu_32bit {
+                            (val as u32) as i32 as i64
+                        } else {
+                            val as i64
+                        };
+                        let cv = lowerer.emit_const(iv)?;
+                        let ne = lowerer.alloc_reg()?;
+                        lowerer
+                            .cur_insts
+                            .push(MirInst::new(MirOp::CmpNe, ne, dr, cv, 0));
+                        lowerer
+                            .cur_insts
+                            .push(MirInst::new(MirOp::BrIfZero, 0, ne, 0, tl));
+                    }
+                    let ol = bb_to_lbl[&otherwise];
+                    lowerer
+                        .cur_insts
+                        .push(MirInst::new(MirOp::Jmp, 0, 0, 0, ol));
+                }
+            }
+            TerminatorKind::Call {
+                func,
+                args,
+                destination,
+                target,
+                ..
+            } => {
+                lowerer.lower_call(func, args, destination, *target, &bb_to_lbl)?;
+            }
+            TerminatorKind::Unreachable => {
+                let z = lowerer.emit_const(0)?;
+                lowerer.cur_insts.push(MirInst::new(MirOp::Ret, 0, z, 0, 0));
+            }
+            other => return Err(format!("{symbol}: unsupported terminator {other:?}")),
+        }
+    }
+
+    // Fallthrough elision + dead-label pruning (mirrors `mir_import.rs`).
+    compact_labels(&mut lowerer.cur_insts, &mut lowerer.cur_calls)?;
+
+    Ok(LoweredFn {
+        symbol,
+        param_count: arg_count as u16,
+        reg_count: lowerer.next_reg,
+        insts: lowerer.cur_insts,
+        call_sites: lowerer.cur_calls,
+    })
+}
+
+fn compact_labels(
+    insts: &mut Vec<MirInst>,
+    call_sites: &mut [(usize, String)],
+) -> Result<(), String> {
+    let n = insts.len();
+    let mut keep = vec![true; n];
+    for i in 0..n {
+        if insts[i].op == MirOp::Jmp as u16 {
+            let mut j = i + 1;
+            while j < n && !keep[j] {
+                j += 1;
+            }
+            if j < n && insts[j].op == MirOp::Label as u16 && insts[j].imm == insts[i].imm {
+                keep[i] = false;
+            }
+        }
+    }
+    let mut used = HashSet::<i64>::new();
+    for (i, inst) in insts.iter().enumerate() {
+        if keep[i] && (inst.op == MirOp::Jmp as u16 || inst.op == MirOp::BrIfZero as u16) {
+            used.insert(inst.imm);
+        }
+    }
+    for (i, inst) in insts.iter().enumerate() {
+        if inst.op == MirOp::Label as u16 && !used.contains(&inst.imm) {
+            keep[i] = false;
+        }
+    }
+    let mut remap_idx = vec![usize::MAX; n];
+    let mut lbl_map: HashMap<i64, i64> = HashMap::new();
+    let mut next_lbl = 0i64;
+    let mut out = Vec::with_capacity(n);
+    let mut fixups = 0usize;
+    for (i, &inst) in insts.iter().enumerate() {
+        if !keep[i] {
+            continue;
+        }
+        let mut ni = inst;
+        if ni.op == MirOp::Label as u16 {
+            let id = *lbl_map.entry(ni.imm).or_insert_with(|| {
+                let v = next_lbl;
+                next_lbl += 1;
+                v
+            });
+            ni.imm = id;
+        } else if ni.op == MirOp::Jmp as u16 || ni.op == MirOp::BrIfZero as u16 {
+            fixups += 1;
+        }
+        remap_idx[i] = out.len();
+        out.push(ni);
+    }
+    if next_lbl as usize > MAX_LABELS {
+        return Err(format!("label count {next_lbl} > {MAX_LABELS}"));
+    }
+    if fixups > MAX_FIXUPS {
+        return Err(format!("fixup count {fixups} > {MAX_FIXUPS}"));
+    }
+    for inst in &mut out {
+        if inst.op == MirOp::Jmp as u16 || inst.op == MirOp::BrIfZero as u16 {
+            if let Some(&nl) = lbl_map.get(&inst.imm) {
+                inst.imm = nl;
+            }
+        }
+    }
+    for (ci, _) in call_sites.iter_mut() {
+        *ci = remap_idx[*ci];
+    }
+    *insts = out;
+    Ok(())
+}
+
+/// Lower every monomorphized `MonoItem` of the current crate straight from
+/// `tcx` in memory into a `gpurustc_ir::MirModule`. Fails cleanly with `Err`
+/// if any mono item is non-`Fn` or uses unsupported MIR/types.
+pub fn lower_crate_mono_items<'tcx>(
+    tcx: TyCtxt<'tcx>,
+    abi: TargetAbi,
+) -> Result<(MirModule, usize), String> {
+    let is_mcu_32bit = abi.is_mcu();
+    let partitions = tcx.collect_and_partition_mono_items(());
+    let cgus = partitions.codegen_units;
+    let mut fn_items: Vec<(Instance<'tcx>, String)> = Vec::new();
+    let mut valid_symbols: HashSet<String> = HashSet::new();
+
+    for cgu in cgus {
+        for (mono_item, _) in cgu.items() {
+            match mono_item {
+                MonoItem::Fn(inst) => {
+                    if !inst.def_id().is_local() {
+                        let p = tcx.def_path(inst.def_id()).to_string_no_crate_verbose();
+                        if p.ends_with("::read_volatile")
+                            || p.ends_with("::write_volatile")
+                            || p.ends_with("::black_box")
+                            || p.ends_with("::wrapping_add")
+                            || p.ends_with("::wrapping_sub")
+                            || p.ends_with("::wrapping_mul")
+                            || p.ends_with("::wrapping_neg")
+                            || p.ends_with("::wrapping_shl")
+                            || p.ends_with("::wrapping_shr")
+                            || p.ends_with("::rotate_left")
+                            || p.ends_with("::rotate_right")
+                        {
+                            continue;
+                        }
+                    }
+                    let sym = tcx.symbol_name(*inst).name.to_string();
+                    valid_symbols.insert(sym.clone());
+                    fn_items.push((*inst, sym));
+                }
+                MonoItem::Static(did) => {
+                    return Err(format!("static item {:?} requires LLVM fallback", did));
+                }
+                MonoItem::GlobalAsm(_) => {
+                    return Err("global_asm! requires LLVM fallback".into());
+                }
+            }
+        }
+    }
+    // Deterministic symbol order.
+    fn_items.sort_by(|a, b| a.1.cmp(&b.1));
+
+    let mut lowered = Vec::with_capacity(fn_items.len());
+    for (inst, sym) in fn_items {
+        lowered.push(lower_instance(tcx, inst, sym, is_mcu_32bit, &valid_symbols)?);
+    }
+
+    let mut fn_index: HashMap<String, usize> = HashMap::new();
+    for (idx, lf) in lowered.iter().enumerate() {
+        fn_index.insert(lf.symbol.clone(), idx);
+    }
+
+    let mut module = MirModule::default();
+    for mut lf in lowered {
+        for (ci, callee) in &lf.call_sites {
+            let tid = *fn_index
+                .get(callee)
+                .ok_or_else(|| format!("missing callee {callee}"))?;
+            lf.insts[*ci].imm = tid as i64;
+        }
+        let inst_offset = module.insts.len() as u32;
+        let inst_count = lf.insts.len() as u32;
+        module.insts.extend(lf.insts);
+        module.func_names.push(lf.symbol);
+        module.funcs.push(MirFuncHeader {
+            inst_offset,
+            inst_count,
+            param_count: lf.param_count,
+            reg_count: lf.reg_count,
+            flags: 0,
+        });
+    }
+    let count = module.funcs.len();
+    Ok((module, count))
+}
+
+#[allow(dead_code)]
+fn _keep_def_id_used(_: DefId) {}

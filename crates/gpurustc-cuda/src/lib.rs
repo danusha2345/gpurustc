@@ -2303,7 +2303,27 @@ impl GpuCompilerContext {
                 self.api.memcpy_dtoh(code.as_mut_ptr() as *mut c_void, d_code, code_bytes).map_err(|e| format!("cuMemcpyDtoH(code): {e}"))?;
                 self.api.memcpy_dtoh(metas.as_mut_ptr() as *mut c_void, d_meta, metas_bytes).map_err(|e| format!("cuMemcpyDtoH(metas): {e}"))?;
 
-                Ok(CodegenResult { abi, func_names: module.func_names.clone(), metas, code })
+                let has_call = module.insts.iter().any(|ins| ins.op == 26);
+                let final_code = if !abi.is_mcu() && !has_call && metas.iter().all(|m| m.status == 0) {
+                    let est: usize = metas.iter().map(|m| ((m.code_len as usize) + 15) & !15).sum();
+                    let mut packed = Vec::with_capacity(est);
+                    for m in &mut metas {
+                        while (packed.len() & 15) != 0 {
+                            packed.push(0xCC);
+                        }
+                        let start = packed.len();
+                        let old_off = m.code_offset as usize;
+                        let len = m.code_len as usize;
+                        let end = old_off.saturating_add(len).min(code.len());
+                        packed.extend_from_slice(&code[old_off..end]);
+                        m.code_offset = start as u32;
+                    }
+                    packed
+                } else {
+                    code
+                };
+
+                Ok(CodegenResult { abi, func_names: module.func_names.clone(), metas, code: final_code })
             })();
 
             self.api.mem_free(d_buf);
@@ -3612,7 +3632,8 @@ fn merge_codegen_results(abi: TargetAbi, shard_results: Vec<CodegenResult>) -> C
         if i < last_idx {
             let pad = (16 - (code.len() % 16)) % 16;
             if pad > 0 {
-                code.resize(code.len() + pad, 0u8);
+                let pad_byte = if abi.is_mcu() { 0u8 } else { 0xCCu8 };
+                code.resize(code.len() + pad, pad_byte);
             }
         }
         func_names.extend(shard_res.func_names);
@@ -4524,5 +4545,44 @@ pub fn f_loop_carried(a: i64, b: i64) -> i64 {
             };
             assert_eq!(jit_eval_i64(&res, idx, 10, 7), expected, "mismatch at fn {idx}");
         }
+    }
+
+    #[test]
+    fn merge_codegen_results_pads_x86_with_int3_and_mcu_with_zero() {
+        let mk_shard = |abi: TargetAbi, name: &str, bytes: &[u8]| CodegenResult {
+            abi,
+            func_names: vec![name.to_string()],
+            metas: vec![CodegenFuncMeta {
+                code_offset: 0,
+                code_len: bytes.len() as u32,
+                status: 0,
+                reserved: 0,
+            }],
+            code: bytes.to_vec(),
+        };
+
+        let x86 = merge_codegen_results(
+            TargetAbi::Win64,
+            vec![
+                mk_shard(TargetAbi::Win64, "a", &[0xC3]),
+                mk_shard(TargetAbi::Win64, "b", &[0x90, 0xC3]),
+            ],
+        );
+        assert_eq!(x86.metas[0].code_offset, 0);
+        assert_eq!(x86.metas[1].code_offset, 16);
+        assert!(x86.code[1..16].iter().all(|&b| b == 0xCC));
+        assert_eq!(&x86.code[16..18], &[0x90, 0xC3]);
+
+        let mcu = merge_codegen_results(
+            TargetAbi::Riscv32Imac,
+            vec![
+                mk_shard(TargetAbi::Riscv32Imac, "a", &[0x82, 0x80]),
+                mk_shard(TargetAbi::Riscv32Imac, "b", &[0x01, 0x00]),
+            ],
+        );
+        assert_eq!(mcu.metas[0].code_offset, 0);
+        assert_eq!(mcu.metas[1].code_offset, 16);
+        assert!(mcu.code[2..16].iter().all(|&b| b == 0x00));
+        assert_eq!(&mcu.code[16..18], &[0x01, 0x00]);
     }
 }

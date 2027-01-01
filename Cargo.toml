@@ -1,5 +1,6 @@
 [workspace]
 resolver = "2"
+exclude = ["crates/gpurustc-rustc-backend"]
 members = [
     "crates/gpurustc-ir",
     "crates/gpurustc-lexer",

@@ -1,0 +1,17 @@
+[package]
+name = "gpurustc-rustc-backend"
+version = "1.3.0"
+edition = "2024"
+
+[workspace]
+
+[lib]
+crate-type = ["dylib"]
+
+[dependencies]
+gpurustc-ir = { path = "../gpurustc-ir" }
+gpurustc-codegen = { path = "../gpurustc-codegen" }
+gpurustc-cuda = { path = "../gpurustc-cuda" }
+
+[package.metadata.rust-analyzer]
+rustc_private = true

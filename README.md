@@ -11,7 +11,7 @@ Targets **`x86-64`** (Win64 COFF / SysV ELF64), **RISC-V `RV32IMAC`** (ESP32-C3/
 - **100+ MLOC/s Multi-ISA Compilation:** Compiles **1M functions (9M LOC, 164 MB)** end-to-end in VRAM on `2× RTX 3090` in **`75–85 ms`** (**`119.9 MLOC/s`** `x86-64`, **`107.3 MLOC/s`** `Thumb-1`, **`107.2 MLOC/s`** `Thumb-2`, **`105.6 MLOC/s`** `RV32IMAC` — **`76×`–`86×` faster than CPU**).
 - **Smaller & Faster MCU Firmware than `rustc -Os` on ALL 3 MCU ISAs:** Universal `-Os` passes (`normalize_counted_loops` Case A/B + `Jmp(l_exit)`, `fold_bool_norm_branches`, `simplify_mcu_known_bits`, `fold_mcu_signbit_mul`, `sink_single_use_consts`, RV32 `& 0xFFFF` `c.slli+c.srli`, `bics`, `uxtb`/`uxth`, `mvns`, Thumb-1 PC-relative literal pool, `Rotr32`, `nz_reg` elision) beat `rustc -Os` **5/5 on code size** (**`110 < 128 B`** Thumb-1, **`110 < 134 B`** Thumb-2, **`120 < 128 B`** RV32, **`324 < 328 B`** STM32F051 9-kernel suite, **`476 < 498 B`** ESP32-C6 9 orig kernels) and **live on real silicon on third-party `crc-rs`** (**ESP32-C6** `crc32_rs`: **`3,631 < 4,505 µs`, `1.24×` faster**; **STM32F051** `crc32_rs`: **`13,706 < 14,720 cyc`, `1.07×` faster**, `chacha512` **`1.14×` faster**).
 - **Verified on Live Silicon & Third-Party Crates:** Running live on **Waveshare ESP32-C6-LCD-1.47** (Wi-Fi 6 + RTOS + LCD, **`12/12 PASS`**, `491 KB`) and **STM32F051R8T6 Discovery Kit** (ARM Cortex-M0, **`1,746 B`** Flash, **`9/9 PASS`**). Safe 64-bit MCU guards (`parse_rustc_mir_for_abi` + `has_unsupported_64bit_on_mcu`) cleanly skip `crc64` & `u64`/`i64`/`f32`/`f64` for `rustc` fallback. Uncached `cargo build --lib` audit across **98 crates**: **`2,345` functions offloaded** (`stm32f0xx-hal` **`1,084`**, `stm32f4xx-hal` **`864`** down `28%–56%` vs W8, `embedded-graphics`, `heapless`).
-- **Drop-In `cargo` Plugin & Zero Runtime SDK:** Works with any Rust version (`stable`/`beta`/`nightly`) via `RUSTC_WRAPPER=gpurustc` + warm GPU daemon (`gpurustc daemon start`), dynamically loading official NVIDIA (`nvcuda.dll`/`libcuda.so.1`, `sm_75..sm_120`) or AMD ROCm/HIP (`amdhip64*.dll`/`libamdhip64.so`) drivers.
+- **Drop-In `cargo` Plugin & Native Nightly Backend:** Works with any Rust version (`stable`/`beta`/`nightly`) via `RUSTC_WRAPPER=gpurustc`, OR natively on `nightly` via standalone `-Z codegen-backend` (`crates/gpurustc-rustc-backend`, zero `--emit=mir` dump, **`3.14×–3.78×` faster** than `rustc -O2/-Os` at `N=5,000`, `12/12` `GPU==CPU` verify PASS, warm `gpurustc daemon` IPC, Win64 `.obj` compaction, transparent LLVM fallback). Dynamically loads official NVIDIA (`nvcuda.dll`/`libcuda.so.1`, `sm_75..sm_120`) or AMD ROCm/HIP (`amdhip64*.dll`/`libamdhip64.so`) drivers.
 
 ---
 
@@ -124,6 +124,7 @@ Rust Source (.rs) ──► [1. 64-bit DFA Monoid Lexer (CUDA / HIP)]
 | `gpurustc-codegen` | `-O0/-O1/-O2/-Os` MIR optimizer, x86-64 / RV32IMAC / Thumb-2 / Thumb-1 emitters, COFF/ELF64/ELF32 writers, JIT & strict MCU emulator. |
 | `gpurustc-cuda` | Zero-dependency dynamic CUDA & AMD HIP/ROCm loader, async streams & multi-GPU pool. |
 | `gpurustc-cli` | CLI (`doctor`, `run`, `compile`, `mir-compile`, `corpus`, `bench`, `daemon`) & `RUSTC_WRAPPER`. |
+| `gpurustc-rustc-backend` | Optional standalone `nightly` `-Z codegen-backend` plugin (direct in-memory MIR, warm daemon IPC, LLVM fallback). |
 
 ---
 

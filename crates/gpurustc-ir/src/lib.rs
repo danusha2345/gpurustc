@@ -163,6 +163,15 @@ impl OptLevel {
         }
     }
 
+    pub const fn as_flag_str(self) -> &'static str {
+        match self {
+            Self::O0 => "O0",
+            Self::O1 => "O1",
+            Self::O2 => "O2",
+            Self::Os => "Os",
+        }
+    }
+
     pub fn parse(raw: &str) -> Result<Self, String> {
         match raw.trim().to_ascii_lowercase().as_str() {
             "0" | "o0" | "-o0" | "none" => Ok(Self::O0),

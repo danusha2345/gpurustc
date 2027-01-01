@@ -1346,9 +1346,9 @@ fn main() {
             });
             std::fs::write(&out_path, &obj).expect("write obj");
             println!(
-                "[gpurustc] {label} | target={} | opt=O{} | {} funcs -> {} ({} B .text, {} B obj) | lex={lex_ms:.2}ms parse={parse_ms:.2}ms codegen={cg_ms:.2}ms",
+                "[gpurustc] {label} | target={} | opt={} | {} funcs -> {} ({} B .text, {} B obj) | lex={lex_ms:.2}ms parse={parse_ms:.2}ms codegen={cg_ms:.2}ms",
                 abi.short_name(),
-                opt_level as u8,
+                opt_level.as_flag_str(),
                 res.func_names.len(),
                 out_path.display(),
                 res.code.len(),
@@ -2011,9 +2011,9 @@ fn main() {
                 });
                 std::fs::write(out_p, &obj).expect("write obj");
                 println!(
-                    "[gpurustc MIR] {label} | target={} | opt=O{} | {} funcs -> {} ({} B .text, {} B obj) | mir_parse={parse_ms:.2}ms codegen={cg_ms:.2}ms",
+                    "[gpurustc MIR] {label} | target={} | opt={} | {} funcs -> {} ({} B .text, {} B obj) | mir_parse={parse_ms:.2}ms codegen={cg_ms:.2}ms",
                     abi.short_name(),
-                    opt_level as u8,
+                    opt_level.as_flag_str(),
                     res.func_names.len(),
                     out_p.display(),
                     res.code.len(),
