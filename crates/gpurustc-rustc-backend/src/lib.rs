@@ -30,8 +30,7 @@ use std::path::PathBuf;
 use std::time::Instant;
 
 use gpurustc_codegen::{
-    codegen_module_cpu, optimize_mir_module_with_level, strip_64bit_norm_for_mcu_abi,
-    write_object_file,
+    codegen_module_cpu, optimize_mir_module_for_abi, write_object_file,
 };
 use gpurustc_cuda::{ActiveGpuBackend, GpuBackend, GpuCompilerPool};
 use gpurustc_ir::{CodegenResult, MirModule, OptLevel, TargetAbi};
@@ -249,10 +248,7 @@ fn try_compile_crate<'tcx>(tcx: TyCtxt<'tcx>) -> Result<CompiledModules, String>
     }
 
     let t_opt = Instant::now();
-    optimize_mir_module_with_level(&mut module, opt_level);
-    if abi.is_mcu() && opt_level != OptLevel::O0 {
-        strip_64bit_norm_for_mcu_abi(&mut module, abi);
-    }
+    optimize_mir_module_for_abi(&mut module, opt_level, abi);
     let opt_ms = t_opt.elapsed().as_secs_f64() * 1000.0;
 
     let crate_name = tcx.crate_name(rustc_hir::def_id::LOCAL_CRATE).to_string();

@@ -24,7 +24,7 @@ use std::process::{Command, Stdio};
 use std::time::Instant;
 
 use gpurustc_codegen::{
-    optimize_mir_module_with_level, strip_64bit_norm_for_mcu_abi, write_object_file,
+    optimize_mir_module_for_abi, write_object_file,
 };
 use gpurustc_cuda::{ActiveGpuBackend, GpuBackend, GpuCompilerContext};
 use gpurustc_ir::{CodegenResult, OptLevel, TargetAbi};
@@ -1070,10 +1070,7 @@ fn try_offload_mir(rustc_path: &str, rustc_args: &[String]) {
         .ok()
         .and_then(|v| OptLevel::parse(&v).ok())
         .unwrap_or(OptLevel::O2);
-    optimize_mir_module_with_level(&mut module, opt_level);
-    if abi.is_mcu() && opt_level != OptLevel::O0 {
-        strip_64bit_norm_for_mcu_abi(&mut module, abi);
-    }
+    optimize_mir_module_for_abi(&mut module, opt_level, abi);
     let mir_parse_ms = t_parse.elapsed().as_secs_f64() * 1000.0;
     let gpu_backend_override = std::env::var("GPURUSTC_GPU_BACKEND")
         .ok()
@@ -1842,8 +1839,8 @@ pub extern "C" fn gpu_dot_step(a: i64, b: i64) -> i64 {
             module.func_names
         );
 
-        optimize_mir_module_with_level(&mut module, OptLevel::O2);
         let abi = TargetAbi::host_default();
+        optimize_mir_module_for_abi(&mut module, OptLevel::O2, abi);
         let res = codegen_module_cpu(&module, abi).expect("codegen_module_cpu");
         let obj_bytes = write_object_file(&res).expect("write_object_file");
         let obj_ext = format!("gpurustc{}", abi.object_extension());

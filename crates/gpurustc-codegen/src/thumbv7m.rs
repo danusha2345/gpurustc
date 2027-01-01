@@ -570,7 +570,6 @@ struct ThumbRegAlloc {
     saved_mask: u16,
     n_saved: usize,
     has_call: bool,
-    leaf_low_mode: bool,
     is_v6m: bool,
     v6m_rotr_scratch: i8,
     n_spills_tracked: i32,
@@ -718,13 +717,47 @@ impl ThumbRegAlloc {
                 }
             }
         } else {
-            // Non-leaf / large leaf: callee-saved r4..r7 (ARMv6-M) or r4..r11 (Thumb-2).
-            let pool: &[u8] = if is_v6m {
+            // Non-leaf / large leaf:
+            // Large leaf functions (!has_call) can also use caller-saved r2, r3 safely
+            // (only r0, r1 are spill scratch!), pinning entry-block Param 2/3 in place
+            // so ARMv6-M gets 6 low regs (r2..r7) instead of 4 and Thumb-2 gets 10 (r2..r11).
+            let mut param_r23_blocked = [false; 4];
+            if !has_call {
+                for inst in insts {
+                    if inst.op == MirOp::Label as u16
+                        || inst.op == MirOp::Jmp as u16
+                        || inst.op == MirOp::BrIfZero as u16
+                        || inst.op == MirOp::Call as u16
+                    {
+                        break;
+                    }
+                    if inst.op == MirOp::Param as u16 && (inst.imm == 2 || inst.imm == 3) {
+                        let d = inst.dst as usize;
+                        let p = inst.imm as usize;
+                        if d < MCU_MAX_REGS && !skip_reg[d] && vreg_phys[d] == -1 && !phys_taken[p] {
+                            vreg_phys[d] = p as i8;
+                            phys_taken[p] = true;
+                        } else {
+                            param_r23_blocked[p] = true;
+                        }
+                    }
+                }
+            }
+            let pool: &[u8] = if !has_call {
+                if is_v6m {
+                    &[2, 3, 4, 5, 6, 7]
+                } else {
+                    &[2, 3, 4, 5, 6, 7, 8, 9, 10, 11]
+                }
+            } else if is_v6m {
                 &[4, 5, 6, 7]
             } else {
                 &[4, 5, 6, 7, 8, 9, 10, 11]
             };
             for &phys in pool {
+                if phys_taken[phys as usize] || (phys < 4 && param_r23_blocked[phys as usize]) {
+                    continue;
+                }
                 let mut best_r = MCU_MAX_REGS;
                 let mut best_s = 0u32;
                 for r in 0..MCU_MAX_REGS {
@@ -737,8 +770,11 @@ impl ThumbRegAlloc {
                     break;
                 }
                 vreg_phys[best_r] = phys as i8;
-                saved_mask |= 1u16 << phys;
-                n_saved += 1;
+                phys_taken[phys as usize] = true;
+                if phys >= 4 {
+                    saved_mask |= 1u16 << phys;
+                    n_saved += 1;
+                }
             }
         }
 
@@ -798,7 +834,6 @@ impl ThumbRegAlloc {
             saved_mask,
             n_saved,
             has_call,
-            leaf_low_mode,
             is_v6m,
             v6m_rotr_scratch,
             n_spills_tracked,
@@ -936,7 +971,7 @@ pub fn emit_function_thumb_with_relocs(
                 break;
             }
             if pass == 0 && inst.op == MirOp::Param as u16 && (0..=3).contains(&inst.imm) {
-                if !ra.leaf_low_mode || ra.phys(inst.dst) != inst.imm as i8 {
+                if ra.phys(inst.dst) != inst.imm as i8 {
                     ra.store_from(&mut out, inst.dst, inst.imm as u8);
                 }
             } else if pass == 1 && inst.op == MirOp::Param as u16 {

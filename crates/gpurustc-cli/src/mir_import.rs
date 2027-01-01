@@ -11090,4 +11090,123 @@ pub fn crc8(poly: u8, reflect: bool, mut value: u8) -> u8 {
             }
         }
     }
+
+    #[test]
+    fn wave16_x86_64_hot_loop_rotr32_and_regalloc() {
+        let abi = if cfg!(target_os = "windows") {
+            TargetAbi::Win64
+        } else {
+            TargetAbi::SysV
+        };
+        let root = repo_root();
+        let src = std::fs::read_to_string(root.join("benchmarks").join("sha256_mix.rs"))
+            .expect("read benchmarks/sha256_mix.rs");
+        let states = gpurustc_lexer::dfa_monoid_scan_states(src.as_bytes());
+        let toks = gpurustc_lexer::tokens_from_states(src.as_bytes(), &states);
+        let mut m = gpurustc_frontend::Parser::new(src.as_bytes(), &toks)
+            .parse_module()
+            .expect("parse sha256_mix");
+        gpurustc_codegen::optimize_mir_module_for_abi(&mut m, gpurustc_ir::OptLevel::O2, abi);
+        let res = gpurustc_codegen::codegen_module_cpu(&m, abi).expect("codegen sha256_mix");
+        assert!(
+            res.code.len() <= 1500,
+            "sha256_mix .text should compact to <= 1500 B (got {} B)",
+            res.code.len()
+        );
+        let got_blk = gpurustc_codegen::jit_exec_i64(&res, "sha256_compress_block", &[1, 2, 3, 4]).unwrap();
+        assert_eq!(got_blk, -8512015362002230641);
+        let got_bh = gpurustc_codegen::jit_exec_i64(&res, "bench_hash", &[16, 12345]).unwrap();
+        assert_eq!(got_bh, -8230444863341631679);
+
+        let dct_src = std::fs::read_to_string(root.join("benchmarks").join("dct_sad_4x4.rs"))
+            .expect("read benchmarks/dct_sad_4x4.rs");
+        let states2 = gpurustc_lexer::dfa_monoid_scan_states(dct_src.as_bytes());
+        let toks2 = gpurustc_lexer::tokens_from_states(dct_src.as_bytes(), &states2);
+        let mut m2 = gpurustc_frontend::Parser::new(dct_src.as_bytes(), &toks2)
+            .parse_module()
+            .expect("parse dct_sad_4x4");
+        gpurustc_codegen::optimize_mir_module_for_abi(&mut m2, gpurustc_ir::OptLevel::O2, abi);
+        let res2 = gpurustc_codegen::codegen_module_cpu(&m2, abi).expect("codegen dct_sad_4x4");
+        assert!(
+            res2.code.len() <= 2400,
+            "dct_sad_4x4 .text should compact to <= 2400 B (got {} B)",
+            res2.code.len()
+        );
+        assert_eq!(gpurustc_codegen::jit_exec_i64(&res2, "sad_4x4", &[10, 3, 5, 7]).unwrap(), 1480);
+        assert_eq!(
+            gpurustc_codegen::jit_exec_i64(&res2, "dct_energy_4x4", &[10, 3, 5, 7]).unwrap(),
+            277
+        );
+    }
+
+    #[test]
+    fn wave16_thumb_large_leaf_r23_pool() {
+        let src = r#"
+            pub fn wide_leaf(a: i64, b: i64, c: i64, d: i64) -> i64 {
+                let mut x0: i64 = a + 1;
+                let mut x1: i64 = b + 2;
+                let mut x2: i64 = c + 3;
+                let mut x3: i64 = d + 4;
+                let mut x4: i64 = a ^ b;
+                let mut x5: i64 = c ^ d;
+                let mut i: i64 = 0;
+                while i < 8 {
+                    let t0: i64 = (x0 + x1) ^ x4;
+                    let t1: i64 = (x2 + x3) ^ x5;
+                    x0 = x1 + t1;
+                    x1 = x2 ^ t0;
+                    x2 = x3 + t0;
+                    x3 = x4 ^ t1;
+                    x4 = x5 + c;
+                    x5 = t0 + d;
+                    i += 1;
+                }
+                return x0 + x1 + x2 + x3 + x4 + x5;
+            }
+        "#;
+        let expected = |a: u32, b: u32, c: u32, d: u32| -> u32 {
+            let mut x0 = a.wrapping_add(1);
+            let mut x1 = b.wrapping_add(2);
+            let mut x2 = c.wrapping_add(3);
+            let mut x3 = d.wrapping_add(4);
+            let mut x4 = a ^ b;
+            let mut x5 = c ^ d;
+            for _ in 0..8 {
+                let t0 = x0.wrapping_add(x1) ^ x4;
+                let t1 = x2.wrapping_add(x3) ^ x5;
+                x0 = x1.wrapping_add(t1);
+                x1 = x2 ^ t0;
+                x2 = x3.wrapping_add(t0);
+                x3 = x4 ^ t1;
+                x4 = x5.wrapping_add(c);
+                x5 = t0.wrapping_add(d);
+            }
+            x0.wrapping_add(x1)
+                .wrapping_add(x2)
+                .wrapping_add(x3)
+                .wrapping_add(x4)
+                .wrapping_add(x5)
+        };
+        let states = gpurustc_lexer::dfa_monoid_scan_states(src.as_bytes());
+        let toks = gpurustc_lexer::tokens_from_states(src.as_bytes(), &states);
+        let base_m = gpurustc_frontend::Parser::new(src.as_bytes(), &toks)
+            .parse_module()
+            .expect("parse wide_leaf");
+        for abi in [TargetAbi::Thumbv6m, TargetAbi::Thumbv7em] {
+            let mut m = base_m.clone();
+            gpurustc_codegen::optimize_mir_module_for_abi(&mut m, gpurustc_ir::OptLevel::Os, abi);
+            let res = gpurustc_codegen::codegen_module_cpu(&m, abi).expect("codegen wide_leaf");
+            let mut mmio = gpurustc_codegen::emu_mcu::MmioBank::default();
+            for &(a, b, c, d) in &[(1u32, 2, 3, 4), (0x1234_5678, 0x9ABC_DEF0, 77, 99)] {
+                let got = gpurustc_codegen::emu_mcu::emu_exec_i32(
+                    &res,
+                    "wide_leaf",
+                    &[a as i32, b as i32, c as i32, d as i32],
+                    &mut mmio,
+                )
+                .unwrap() as u32;
+                assert_eq!(got, expected(a, b, c, d), "{abi:?} wide_leaf({a},{b},{c},{d})");
+            }
+        }
+    }
 }

@@ -6,8 +6,7 @@ mod wrapper;
 use std::path::{Path, PathBuf};
 use std::time::Instant;
 use gpurustc_codegen::{
-    codegen_module_cpu, optimize_mir_module_with_level, strip_64bit_norm_for_mcu_abi,
-    write_object_file,
+    codegen_module_cpu, optimize_mir_module_for_abi, write_object_file,
 };
 use gpurustc_cuda::{ActiveGpuBackend, GpuBackend, GpuCompilerPool};
 use gpurustc_frontend::Parser;
@@ -317,7 +316,7 @@ fn compile_bytes_with_pool(
                     let lex_ms = t0.elapsed().as_secs_f64() * 1000.0;
                     let t1 = Instant::now();
                     let mut module = gpurustc_frontend::parse_source_from_fn_spans(src, &spans)?;
-                    optimize_mir_module_with_level(&mut module, opt_level);
+                    optimize_mir_module_for_abi(&mut module, opt_level, abi);
                     let parse_ms = t1.elapsed().as_secs_f64() * 1000.0;
                     (module, lex_ms, parse_ms)
                 } else {
@@ -326,7 +325,7 @@ fn compile_bytes_with_pool(
                     let lex_ms = t0.elapsed().as_secs_f64() * 1000.0;
                     let t1 = Instant::now();
                     let mut module = Parser::new(src, &toks).parse_module()?;
-                    optimize_mir_module_with_level(&mut module, opt_level);
+                    optimize_mir_module_for_abi(&mut module, opt_level, abi);
                     let parse_ms = t1.elapsed().as_secs_f64() * 1000.0;
                     (module, lex_ms, parse_ms)
                 }
@@ -336,7 +335,7 @@ fn compile_bytes_with_pool(
                 let lex_ms = t0.elapsed().as_secs_f64() * 1000.0;
                 let t1 = Instant::now();
                 let mut module = Parser::new(src, &toks).parse_module()?;
-                optimize_mir_module_with_level(&mut module, opt_level);
+                optimize_mir_module_for_abi(&mut module, opt_level, abi);
                 let parse_ms = t1.elapsed().as_secs_f64() * 1000.0;
                 (module, lex_ms, parse_ms)
             }
@@ -351,7 +350,7 @@ fn compile_bytes_with_pool(
             let lex_ms = t0.elapsed().as_secs_f64() * 1000.0;
             let t1 = Instant::now();
             let mut module = Parser::new(src, &toks).parse_module()?;
-            optimize_mir_module_with_level(&mut module, opt_level);
+            optimize_mir_module_for_abi(&mut module, opt_level, abi);
             let parse_ms = t1.elapsed().as_secs_f64() * 1000.0;
             (module, lex_ms, parse_ms)
         }
@@ -362,7 +361,7 @@ fn compile_bytes_with_pool(
         let lex_ms = t0.elapsed().as_secs_f64() * 1000.0;
         let t1 = Instant::now();
         let mut module = Parser::new(src, &toks).parse_module()?;
-        optimize_mir_module_with_level(&mut module, opt_level);
+        optimize_mir_module_for_abi(&mut module, opt_level, abi);
         let parse_ms = t1.elapsed().as_secs_f64() * 1000.0;
         (module, lex_ms, parse_ms)
     };
@@ -1991,10 +1990,7 @@ fn main() {
                     eprintln!("MIR PARSE ERROR: {e}");
                     std::process::exit(1);
                 });
-            optimize_mir_module_with_level(&mut module, opt_level);
-            if abi.is_mcu() && opt_level != OptLevel::O0 {
-                strip_64bit_norm_for_mcu_abi(&mut module, abi);
-            }
+            optimize_mir_module_for_abi(&mut module, opt_level, abi);
             let parse_ms = t_parse.elapsed().as_secs_f64() * 1000.0;
 
             let (res, label, cg_ms) =

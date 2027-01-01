@@ -211,6 +211,64 @@ pub fn optimize_mir_module(module: &mut MirModule) {
     optimize_mir_module_with_level(module, OptLevel::O2);
 }
 
+/// Full ABI-aware optimization pipeline (`O0`/`O1`/`O2`/`Os` + MCU or x86-64
+/// register/immediate finalization). Must run identically before CPU and GPU
+/// codegen to preserve byte-exact GPU<->CPU parity.
+pub fn optimize_mir_module_for_abi(module: &mut MirModule, level: OptLevel, abi: TargetAbi) {
+    if level == OptLevel::O0 {
+        return;
+    }
+    optimize_mir_module_with_level(module, level);
+    if abi.is_mcu() {
+        strip_64bit_norm_for_mcu_abi(module, abi);
+    } else {
+        finalize_x86_64_vreg_opt(module, level);
+    }
+}
+
+/// Universal x86-64 vreg & immediate finalization pass: countdown loops,
+/// multi-use foldable constant splitting (`i32` + `0xFFFF_FFFF`), single-use
+/// constant sinking, dead-copy coalescing, pure-def sinking, and loop-safe
+/// live-range vreg reuse (collapses 100+ loop temps to ~12-16 live vregs).
+pub fn finalize_x86_64_vreg_opt(module: &mut MirModule, level: OptLevel) {
+    if level == OptLevel::O0 {
+        return;
+    }
+    let mut new_insts = Vec::with_capacity(module.insts.len());
+    for func in &mut module.funcs {
+        let s = func.inst_offset as usize;
+        let e = s
+            .saturating_add(func.inst_count as usize)
+            .min(module.insts.len());
+        let mut fi = module.insts[s..e].to_vec();
+        let mut next_reg = max_reg_in(&fi, func.reg_count);
+
+        if level == OptLevel::O2 || level == OptLevel::Os {
+            normalize_counted_loops(&mut fi, &mut next_reg);
+            simplify_cfg(&mut fi);
+        }
+        split_multi_use_foldable_consts_for_target(&mut fi, &mut next_reg, FoldTarget::X86_64);
+        sink_single_use_consts_for_target(&mut fi, next_reg, FoldTarget::X86_64);
+        coalesce_dead_copies(&mut fi, next_reg);
+        sink_pure_def_past_last_read(&mut fi, next_reg);
+        reuse_dead_vregs_for_target(&mut fi, &mut next_reg, FoldTarget::X86_64);
+        coalesce_dead_copies(&mut fi, next_reg);
+        eliminate_dead_code(&mut fi, next_reg);
+        compact_vregs(&mut fi, &mut next_reg);
+
+        let new_off = new_insts.len() as u32;
+        for inst in fi {
+            if inst.op != MirOp::Nop as u16 {
+                new_insts.push(inst);
+            }
+        }
+        func.inst_offset = new_off;
+        func.inst_count = (new_insts.len() as u32) - new_off;
+        func.reg_count = next_reg.min(u16::MAX as usize) as u16;
+    }
+    module.insts = new_insts;
+}
+
 /// Eliminate 64-bit-ABI sign/zero-extension idioms (`(x << 32) >> 32`, `x & 0xFFFF_FFFF`)
 /// that are pure no-ops on native 32-bit MCU registers (`RV32IMAC`, `Thumb-2`),
 /// and run universal MCU size/register passes (`normalize_counted_loops`,
@@ -417,6 +475,7 @@ pub fn optimize_mir_module_with_level(module: &mut MirModule, level: OptLevel) {
             fold_bool_norm_branches(&mut func_insts, next_reg);
             simplify_cfg(&mut func_insts);
             recognize_rotr32(&mut func_insts);
+            elide_redundant_u32_masks(&mut func_insts, &mut next_reg);
             func_insts = opt_local_pass(&func_insts, &mut next_reg, true);
             if level == OptLevel::O2 {
                 // Pass B: LICM only at -O2 (skip at -Os to avoid extra live regs / stack spills)
@@ -1381,9 +1440,27 @@ fn compute_u32_clean_regs(insts: &[MirInst]) -> Vec<bool> {
 
 /// Recognize `((x >> k) | ((x << (32 - k)) & 0xFFFFFFFF))` (for provably 32-bit
 /// clean `x`) inside basic blocks and fuse into `MirOp::Rotr32(dst, x, 0, k)`.
+/// Also recognizes loop-invariant single-definition `ConstI64` masks/shift counts
+/// defined in an enclosing block (e.g. `let m32 = 0xFFFFFFFF;` before a loop).
 fn recognize_rotr32(insts: &mut [MirInst]) {
     let clean = compute_u32_clean_regs(insts);
     let nregs = clean.len();
+    let mut def_count = vec![0u32; nregs];
+    let mut sole_const = vec![None::<i64>; nregs];
+    for inst in insts.iter() {
+        if inst.op == MirOp::Nop as u16 || !writes_dst(inst.op) {
+            continue;
+        }
+        let d = inst.dst as usize;
+        if d < nregs {
+            def_count[d] += 1;
+            if def_count[d] == 1 && inst.op == MirOp::ConstI64 as u16 {
+                sole_const[d] = Some(inst.imm);
+            } else {
+                sole_const[d] = None;
+            }
+        }
+    }
     #[derive(Clone, Copy)]
     enum Track {
         None,
@@ -1393,6 +1470,19 @@ fn recognize_rotr32(insts: &mut [MirInst]) {
         ShlMask32 { x: u16, k: u8 },
     }
     let mut track = vec![Track::None; nregs];
+    let resolve = |track: &[Track], r: u16| -> Track {
+        let idx = r as usize;
+        if idx >= nregs {
+            return Track::None;
+        }
+        match track[idx] {
+            Track::None => match sole_const[idx] {
+                Some(v) => Track::Const(v),
+                None => Track::None,
+            },
+            other => other,
+        }
+    };
 
     for inst in insts.iter_mut() {
         let op = inst.op;
@@ -1422,13 +1512,9 @@ fn recognize_rotr32(insts: &mut [MirInst]) {
         let new_t = match op {
             x if x == MirOp::ConstI64 as u16 => Track::Const(inst.imm),
             x if x == MirOp::Shr as u16 || x == MirOp::ShrU as u16 => {
-                if (inst.rhs as usize) < nregs {
-                    if let Track::Const(k) = track[inst.rhs as usize] {
-                        if (1..32).contains(&k) {
-                            Track::Shr { x: inst.lhs, k: k as u8 }
-                        } else {
-                            Track::None
-                        }
+                if let Track::Const(k) = resolve(&track, inst.rhs) {
+                    if (1..32).contains(&k) {
+                        Track::Shr { x: inst.lhs, k: k as u8 }
                     } else {
                         Track::None
                     }
@@ -1437,13 +1523,9 @@ fn recognize_rotr32(insts: &mut [MirInst]) {
                 }
             }
             x if x == MirOp::Shl as u16 => {
-                if (inst.rhs as usize) < nregs {
-                    if let Track::Const(k) = track[inst.rhs as usize] {
-                        if (1..32).contains(&k) {
-                            Track::Shl { x: inst.lhs, k: k as u8 }
-                        } else {
-                            Track::None
-                        }
+                if let Track::Const(k) = resolve(&track, inst.rhs) {
+                    if (1..32).contains(&k) {
+                        Track::Shl { x: inst.lhs, k: k as u8 }
                     } else {
                         Track::None
                     }
@@ -1452,8 +1534,8 @@ fn recognize_rotr32(insts: &mut [MirInst]) {
                 }
             }
             x if x == MirOp::BitAnd as u16 => {
-                let l = if (inst.lhs as usize) < nregs { track[inst.lhs as usize] } else { Track::None };
-                let r = if (inst.rhs as usize) < nregs { track[inst.rhs as usize] } else { Track::None };
+                let l = resolve(&track, inst.lhs);
+                let r = resolve(&track, inst.rhs);
                 match (l, r) {
                     (Track::Shl { x, k }, Track::Const(0xFFFF_FFFF))
                     | (Track::Const(0xFFFF_FFFF), Track::Shl { x, k }) => Track::ShlMask32 { x, k },
@@ -1461,8 +1543,8 @@ fn recognize_rotr32(insts: &mut [MirInst]) {
                 }
             }
             x if x == MirOp::BitOr as u16 => {
-                let l = if (inst.lhs as usize) < nregs { track[inst.lhs as usize] } else { Track::None };
-                let r = if (inst.rhs as usize) < nregs { track[inst.rhs as usize] } else { Track::None };
+                let l = resolve(&track, inst.lhs);
+                let r = resolve(&track, inst.rhs);
                 let matched = match (l, r) {
                     (Track::Shr { x: x1, k: k1 }, Track::ShlMask32 { x: x2, k: k2 })
                     | (Track::ShlMask32 { x: x2, k: k2 }, Track::Shr { x: x1, k: k1 })
@@ -1492,6 +1574,108 @@ fn recognize_rotr32(insts: &mut [MirInst]) {
             }
         }
         track[dst] = new_t;
+    }
+}
+
+/// Elide redundant `x & 0xFFFF_FFFF` masks when `x` is already provably 32-bit
+/// clean (`0..=0xFFFF_FFFF`, e.g. from `Rotr32`, `Load8/16/32`, or bitwise ops
+/// over 32-bit clean operands). Also rewrites `((x ^ 0xFFFF_FFFF) & g)` to
+/// `((x ^ -1) & g)` when `g` is 32-bit clean so `0xFFFF_FFFF` folds away cleanly.
+fn elide_redundant_u32_masks(insts: &mut Vec<MirInst>, next_reg: &mut usize) {
+    let clean = compute_u32_clean_regs(insts);
+    let nregs = clean.len();
+    let mut def_count = vec![0u32; nregs];
+    let mut read_count = vec![0u32; nregs];
+    let mut sole_const = vec![None::<i64>; nregs];
+    let mut def_idx = vec![usize::MAX; nregs];
+    for (k, inst) in insts.iter().enumerate() {
+        if inst.op == MirOp::Nop as u16 {
+            continue;
+        }
+        for_each_read_reg(inst, |r| {
+            let ri = r as usize;
+            if ri < nregs {
+                read_count[ri] = read_count[ri].saturating_add(1);
+            }
+        });
+        if writes_dst(inst.op) {
+            let d = inst.dst as usize;
+            if d < nregs {
+                def_count[d] += 1;
+                def_idx[d] = k;
+                if def_count[d] == 1 && inst.op == MirOp::ConstI64 as u16 {
+                    sole_const[d] = Some(inst.imm);
+                } else {
+                    sole_const[d] = None;
+                }
+            }
+        }
+    }
+    let mut xor_to_neg1: Vec<(usize, u16)> = Vec::new();
+    for inst in insts.iter_mut() {
+        if inst.op != MirOp::BitAnd as u16 {
+            continue;
+        }
+        let l = inst.lhs as usize;
+        let r = inst.rhs as usize;
+        if r < nregs && sole_const[r] == Some(0xFFFF_FFFF) && l < nregs && clean[l] {
+            *inst = MirInst::new(MirOp::Copy, inst.dst, inst.lhs, 0, 0);
+        } else if l < nregs && sole_const[l] == Some(0xFFFF_FFFF) && r < nregs && clean[r] {
+            *inst = MirInst::new(MirOp::Copy, inst.dst, inst.rhs, 0, 0);
+        } else {
+            // Check `(xor_tmp & g)` where `g` is u32-clean and `xor_tmp = x ^ 0xFFFF_FFFF` (single-use).
+            for (cand, other) in [(l, r), (r, l)] {
+                if other < nregs
+                    && clean[other]
+                    && cand < nregs
+                    && def_count[cand] == 1
+                    && read_count[cand] == 1
+                {
+                    let di = def_idx[cand];
+                    if di != usize::MAX {
+                        xor_to_neg1.push((di, cand as u16));
+                    }
+                }
+            }
+        }
+    }
+    if xor_to_neg1.is_empty() {
+        return;
+    }
+    let mut insert_before: Vec<(usize, MirInst)> = Vec::new();
+    for (di, _) in xor_to_neg1 {
+        let xi = insts[di];
+        if xi.op != MirOp::BitXor as u16 || *next_reg >= u16::MAX as usize {
+            continue;
+        }
+        let xl = xi.lhs as usize;
+        let xr = xi.rhs as usize;
+        let other_op = if xr < nregs && sole_const[xr] == Some(0xFFFF_FFFF) {
+            Some(xi.lhs)
+        } else if xl < nregs && sole_const[xl] == Some(0xFFFF_FFFF) {
+            Some(xi.rhs)
+        } else {
+            None
+        };
+        if let Some(x) = other_op {
+            let neg1 = *next_reg as u16;
+            *next_reg += 1;
+            insts[di] = MirInst::new(MirOp::BitXor, xi.dst, x, neg1, 0);
+            insert_before.push((di, MirInst::new(MirOp::ConstI64, neg1, 0, 0, -1)));
+        }
+    }
+    if !insert_before.is_empty() {
+        insert_before.sort_by_key(|&(pos, _)| pos);
+        let mut rebuilt = Vec::with_capacity(insts.len() + insert_before.len());
+        let mut bi = 0usize;
+        for (k, &inst) in insts.iter().enumerate() {
+            while bi < insert_before.len() && insert_before[bi].0 == k {
+                rebuilt.push(insert_before[bi].1);
+                bi += 1;
+            }
+            rebuilt.push(inst);
+        }
+        *insts = rebuilt;
     }
 }
 
@@ -1621,6 +1805,15 @@ fn hoist_loop_invariants(insts: &mut Vec<MirInst>, next_reg: usize) {
                 }
                 let inst = insts[k];
                 if !is_pure_op(inst.op) {
+                    continue;
+                }
+                // Never hoist small/foldable ConstI64 immediates out of loops:
+                // doing so breaks immediate folding (`add/cmp/imul/shl/mov r32`)
+                // and causes unnecessary live-register pressure / stack spills.
+                if inst.op == MirOp::ConstI64 as u16
+                    && ((-0x8000_0000..=0x7FFF_FFFF).contains(&inst.imm)
+                        || inst.imm == 0xFFFF_FFFF)
+                {
                     continue;
                 }
                 let d = inst.dst as usize;
@@ -1802,6 +1995,27 @@ fn coalesce_dead_copies(func_insts: &mut Vec<MirInst>, next_reg: usize) {
 fn is_cmp_op(op: u16) -> bool {
     (op >= MirOp::CmpEq as u16 && op <= MirOp::CmpGe as u16)
         || (op >= MirOp::CmpLtU as u16 && op <= MirOp::CmpGeU as u16)
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum FoldTarget {
+    X86_64,
+    Mcu { is_thumb: bool, is_v6m: bool },
+}
+
+#[inline]
+fn is_foldable_const_for_target(next_op: u16, imm: i64, target: FoldTarget) -> bool {
+    match target {
+        FoldTarget::X86_64 => match next_op {
+            3 | 4 | 5 | 9 | 10 | 14..=19 | 46..=49 => (-0x8000_0000..=0x7FFF_FFFF).contains(&imm),
+            8 => (-0x8000_0000..=0x7FFF_FFFF).contains(&imm) || imm == 0xFFFF_FFFF,
+            11 | 12 | 40 => (0..=63).contains(&imm),
+            _ => false,
+        },
+        FoldTarget::Mcu { is_thumb, is_v6m } => {
+            is_mcu_foldable_const_for_op(next_op, imm, is_thumb, is_v6m)
+        }
+    }
 }
 
 #[inline]
@@ -3730,6 +3944,18 @@ fn split_multi_use_foldable_consts(
     is_thumb: bool,
     is_v6m: bool,
 ) {
+    split_multi_use_foldable_consts_for_target(
+        insts,
+        next_reg,
+        FoldTarget::Mcu { is_thumb, is_v6m },
+    );
+}
+
+fn split_multi_use_foldable_consts_for_target(
+    insts: &mut Vec<MirInst>,
+    next_reg: &mut usize,
+    target: FoldTarget,
+) {
     insts.retain(|i| i.op != MirOp::Nop as u16);
     let max_r = max_reg_in(insts, 0).max(*next_reg);
     if max_r == 0 || insts.len() < 3 || *next_reg + 32 >= u16::MAX as usize {
@@ -3759,10 +3985,15 @@ fn split_multi_use_foldable_consts(
         }
     }
 
+    let max_reads = if target == FoldTarget::X86_64 { 64 } else { 16 };
     // Check which multi-use constants have EVERY read at a foldable immediate operand slot.
     let mut all_foldable = vec![false; max_r];
     for r in 0..max_r {
-        if def_count[r] == 1 && read_count[r] >= 2 && read_count[r] <= 16 && const_val[r].is_some() {
+        if def_count[r] == 1
+            && read_count[r] >= 2
+            && read_count[r] <= max_reads
+            && const_val[r].is_some()
+        {
             all_foldable[r] = true;
         }
     }
@@ -3786,7 +4017,7 @@ fn split_multi_use_foldable_consts(
             }
             let val = const_val[ri].unwrap();
             let foldable_here = inst.lhs != inst.rhs
-                && is_mcu_foldable_const_for_op(inst.op, val, is_thumb, is_v6m)
+                && is_foldable_const_for_target(inst.op, val, target)
                 && (inst.rhs == r || (inst.lhs == r && is_commutative(inst.op)));
             if !foldable_here {
                 all_foldable[ri] = false;
@@ -3955,6 +4186,14 @@ fn sink_single_use_consts(
     is_thumb: bool,
     is_v6m: bool,
 ) {
+    sink_single_use_consts_for_target(insts, next_reg, FoldTarget::Mcu { is_thumb, is_v6m });
+}
+
+fn sink_single_use_consts_for_target(
+    insts: &mut Vec<MirInst>,
+    next_reg: usize,
+    target: FoldTarget,
+) {
     insts.retain(|i| i.op != MirOp::Nop as u16);
     let max_r = max_reg_in(insts, 0).max(next_reg);
     if max_r == 0 || insts.len() < 3 {
@@ -4024,7 +4263,7 @@ fn sink_single_use_consts(
             continue;
         }
         let consumer = insts[j];
-        if !is_mcu_foldable_const_for_op(consumer.op, inst.imm, is_thumb, is_v6m) {
+        if !is_foldable_const_for_target(consumer.op, inst.imm, target) {
             continue;
         }
         if consumer.lhs == inst.dst && consumer.rhs != inst.dst && is_commutative(consumer.op) {
@@ -4056,6 +4295,14 @@ fn sink_single_use_consts(
 /// `Cmp* + BrIfZero` single-use temps so MCU `leaf_rvc_mode` / `leaf_low_mode`
 /// stay active without pushing callee-saved registers or spilling to stack.
 fn reuse_dead_vregs(func_insts: &mut Vec<MirInst>, next_reg: &mut usize, is_thumb: bool, is_v6m: bool) {
+    reuse_dead_vregs_for_target(func_insts, next_reg, FoldTarget::Mcu { is_thumb, is_v6m });
+}
+
+fn reuse_dead_vregs_for_target(
+    func_insts: &mut Vec<MirInst>,
+    next_reg: &mut usize,
+    target: FoldTarget,
+) {
     func_insts.retain(|i| i.op != MirOp::Nop as u16);
     if func_insts.is_empty() {
         *next_reg = 0;
@@ -4186,7 +4433,7 @@ fn reuse_dead_vregs(func_insts: &mut Vec<MirInst>, next_reg: &mut usize, is_thum
         if def_op == MirOp::ConstI64 as u16 {
             if nxt.rhs as usize == r
                 && nxt.lhs as usize != r
-                && is_mcu_foldable_const_for_op(nxt.op, func_insts[k].imm, is_thumb, is_v6m)
+                && is_foldable_const_for_target(nxt.op, func_insts[k].imm, target)
             {
                 pinned[r] = true;
             }
