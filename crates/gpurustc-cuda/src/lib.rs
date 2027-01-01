@@ -1125,6 +1125,8 @@ pub struct GpuCompilerContext {
     k_compact_code_copy: Option<CuFunction>,
     k_mir_x86: CuFunction,
     k_mir_x86_small: CuFunction,
+    k_mir_riscv32: Option<CuFunction>,
+    k_mir_thumbv7m: Option<CuFunction>,
     pub backend: ActiveGpuBackend,
     pub device_index: i32,
     pub device_name: String,
@@ -1398,6 +1400,8 @@ impl GpuCompilerContext {
                 get_fn("k_compact_code_copy").ok(),
                 k_mir_x86,
                 k_mir_x86_small,
+                get_fn("k_mir_to_riscv32").ok(),
+                get_fn("k_mir_to_thumbv7m").ok(),
             ))
         })();
 
@@ -1422,6 +1426,8 @@ impl GpuCompilerContext {
                 k_compact_code_copy,
                 k_mir_x86,
                 k_mir_x86_small,
+                k_mir_riscv32,
+                k_mir_thumbv7m,
             )) => {
                 let backend = api.active_backend();
                 let stream0 = unsafe { api.stream_create() };
@@ -1448,6 +1454,8 @@ impl GpuCompilerContext {
                     k_compact_code_copy,
                     k_mir_x86,
                     k_mir_x86_small,
+                    k_mir_riscv32,
+                    k_mir_thumbv7m,
                     backend,
                     api,
                     ctx,
@@ -2224,8 +2232,24 @@ impl GpuCompilerContext {
         }
         let max_insts = module.funcs.iter().map(|f| f.inst_count).max().unwrap_or(1) as usize;
         let max_reg_count = module.funcs.iter().map(|f| f.reg_count).max().unwrap_or(0);
-        let stride = ((max_insts * 36 + 128 + 15) & !15) as u32;
+        let stride = if abi.is_mcu() {
+            ((max_insts * 20 + 64 + 15) & !15) as u32
+        } else {
+            ((max_insts * 36 + 128 + 15) & !15) as u32
+        };
         let use_small_kernel = max_reg_count <= 64 && stride <= u16::MAX as u32;
+        let (kernel, kname) = match abi {
+            TargetAbi::Riscv32Imac => (
+                self.k_mir_riscv32.ok_or_else(|| "k_mir_to_riscv32 missing from GPU kernel binary".to_string())?,
+                "k_mir_to_riscv32",
+            ),
+            TargetAbi::Thumbv7em => (
+                self.k_mir_thumbv7m.ok_or_else(|| "k_mir_to_thumbv7m missing from GPU kernel binary".to_string())?,
+                "k_mir_to_thumbv7m",
+            ),
+            _ if use_small_kernel => (self.k_mir_x86_small, "k_mir_to_x86_64_small"),
+            _ => (self.k_mir_x86, "k_mir_to_x86_64"),
+        };
         let code_bytes = nf * stride as usize;
         let funcs_bytes = nf * core::mem::size_of::<MirFuncHeader>();
         let insts_bytes = module.insts.len().max(1) * core::mem::size_of::<MirInst>();
@@ -2256,7 +2280,6 @@ impl GpuCompilerContext {
                 let mut stride_u32 = stride;
                 let block_dim = 64u32;
                 let blocks = (nf_u32 + block_dim - 1) / block_dim;
-                let kernel = if use_small_kernel { self.k_mir_x86_small } else { self.k_mir_x86 };
                 let mut params: [*mut c_void; 7] = [
                     &mut d_funcs as *mut _ as *mut c_void,
                     &mut d_insts as *mut _ as *mut c_void,
@@ -2271,7 +2294,6 @@ impl GpuCompilerContext {
                     0, core::ptr::null_mut(), params.as_mut_ptr(), core::ptr::null_mut(),
                 );
                 if rc != 0 {
-                    let kname = if use_small_kernel { "k_mir_to_x86_64_small" } else { "k_mir_to_x86_64" };
                     return Err(format!("{kname} failed {}", self.api.fmt_rc(rc)));
                 }
                 self.api.synchronize().map_err(|e| format!("cuCtxSynchronize: {e}"))?;
@@ -2841,7 +2863,18 @@ impl GpuCompilerContext {
             }
         }
 
-        // 3. Back-to-back VRAM x86-64 codegen
+        // 3. Back-to-back VRAM codegen (x86-64 / RV32IMAC / Thumb-2)
+        let (cg_kernel, cg_kname) = match abi {
+            TargetAbi::Riscv32Imac => match self.k_mir_riscv32 {
+                Some(k) => (k, "k_mir_to_riscv32"),
+                None => return Ok(None),
+            },
+            TargetAbi::Thumbv7em => match self.k_mir_thumbv7m {
+                Some(k) => (k, "k_mir_to_thumbv7m"),
+                None => return Ok(None),
+            },
+            _ => (self.k_mir_x86_small, "k_mir_to_x86_64_small"),
+        };
         let mut abi_u32 = abi as u32;
         let mut stride_u32 = code_stride;
         let mut p_cg: [*mut c_void; 7] = [
@@ -2855,12 +2888,12 @@ impl GpuCompilerContext {
         ];
         let rc = unsafe {
             self.api.launch_kernel(
-                self.k_mir_x86_small, blocks, 1, 1, block_dim, 1, 1,
+                cg_kernel, blocks, 1, 1, block_dim, 1, 1,
                 0, stream, p_cg.as_mut_ptr(), core::ptr::null_mut(),
             )
         };
         if rc != 0 {
-            return Err(format!("k_mir_to_x86_64_small failed {}", self.api.fmt_rc(rc)));
+            return Err(format!("{cg_kname} failed {}", self.api.fmt_rc(rc)));
         }
 
         // 4. Back-to-back 2-pass VRAM code compaction

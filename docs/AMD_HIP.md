@@ -1,6 +1,6 @@
 # AMD HIP / ROCm Backend (`v1.2.0`)
 
-![AMD HIP & Multi-GPU Wave 4 Benchmarks](benchmarks_amd_hip.png)
+![AMD HIP & Multi-GPU Wave 6+7 Benchmarks](benchmarks_amd_hip.png)
 
 `gpurustc` supports **both NVIDIA CUDA and AMD HIP/ROCm** from the exact same codebase and the exact same GPU kernel source ([`cuda/gpurustc_kernels.cu`](../cuda/gpurustc_kernels.cu)):
 
@@ -20,6 +20,8 @@
 > - **2× NVIDIA GeForce RTX 3090 (`sm_86`, bare-metal Windows EPYC)** — new all-time records with Wave 4 PTX: `100K` **`13.76 ms`** (**`65.39M LOC/s`**), `500K` **`59.14 ms`** (**`76.09M LOC/s`**, `1,384.45 MB/s`!) and rebuilt universal 7-arch Wave 4 `fatbin` (`sm_75..sm_120`, `14.58 MB`): `100K` **`14.61 ms`** (`61.58M LOC/s`), `500K` **`60.91 ms`** (`73.88M LOC/s`).
 
 ---
+
+> **Wave 6 & 7 single-source kernel compatibility:** All new Wave 6 optimizer upgrades (`k_optimize_mir_gpu` with `ShrU`/`Rotr32`/`Load16`/`Store16`, constant `BrIfZero` fold, and `is_u32_max_mask` — **zero LDS increase**) and Wave 7 embedded MCU emitters (`k_mir_to_riscv32` and `k_mir_to_thumbv7m`) live inside the exact same single-source [`cuda/gpurustc_kernels.cu`](../cuda/gpurustc_kernels.cu) with zero inline PTX or warp-32 intrinsics, ready for `.hsaco` rebuild via `./scripts/build_hip_kernels.sh --native|--all`. All live AMD GPU tables below reflect the verified Wave 4 (`1f0c7d0`) SaladCloud runs.
 
 ## Live Verification Results — Wave 4 (`1f0c7d0`, 5 GPUs Across RDNA 3/4, Ampere & Blackwell)
 

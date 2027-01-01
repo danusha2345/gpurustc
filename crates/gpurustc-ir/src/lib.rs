@@ -128,7 +128,44 @@ pub enum MirOp {
     I64ToF64 = 37,  // dst = (lhs as i64) as f64 (bits)
     F64ToI64 = 38,  // dst = f64(lhs) as i64 (truncating toward zero)
     FCmpLt64 = 39,  // dst = (f64(lhs) < f64(rhs)) ? 1 : 0 (false on NaN)
+    ShrU = 40,      // dst = (lhs as u64) >> (rhs & 63) (logical unsigned right shift)
+    Rotr32 = 41,    // dst = (lhs as u32).rotate_right((imm as u32) & 31) as u64
+    Load16 = 42,    // dst = *(u16*)lhs (zero-extended)
+    Store16 = 43,   // *(u16*)lhs = rhs as u16
 }
+
+/// Optimization level shared by CPU/GPU optimizer and daemon cache keys.
+#[repr(u8)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Hash)]
+pub enum OptLevel {
+    O0 = 0,
+    O1 = 1,
+    #[default]
+    O2 = 2,
+}
+
+impl OptLevel {
+    pub const fn from_u8(v: u8) -> Self {
+        match v {
+            0 => Self::O0,
+            1 => Self::O1,
+            _ => Self::O2,
+        }
+    }
+
+    pub fn parse(raw: &str) -> Result<Self, String> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "0" | "o0" | "-o0" | "none" => Ok(Self::O0),
+            "1" | "o1" | "-o1" => Ok(Self::O1),
+            "2" | "o2" | "-o2" | "3" | "o3" | "-o3" => Ok(Self::O2),
+            other => Err(format!("unsupported opt-level '{other}' (expected 0, 1, or 2)")),
+        }
+    }
+}
+
+/// Error status returned by MCU codegen when a function requires 64-bit integer
+/// or IEEE-754 f64 operations unsupported on native 32-bit RV32/Cortex-M targets.
+pub const CODEGEN_STATUS_UNSUPPORTED_64BIT_ON_MCU: u32 = 10;
 
 /// 16-byte coalesced GPU-friendly MIR instruction matching CUDA `struct GpuMirInst`.
 #[repr(C)]
@@ -166,12 +203,14 @@ pub struct MirModule {
     pub insts: Vec<MirInst>,
 }
 
-/// Target calling convention for x86-64 codegen.
+/// Target ABI / ISA for multi-architecture codegen.
 #[repr(u32)]
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum TargetAbi {
     Win64 = 0,
     SysV = 1,
+    Riscv32Imac = 2,
+    Thumbv7em = 3,
 }
 
 impl TargetAbi {
@@ -180,6 +219,76 @@ impl TargetAbi {
         { Self::Win64 }
         #[cfg(not(windows))]
         { Self::SysV }
+    }
+
+    pub const fn from_u32(v: u32) -> Option<Self> {
+        match v {
+            0 => Some(Self::Win64),
+            1 => Some(Self::SysV),
+            2 => Some(Self::Riscv32Imac),
+            3 => Some(Self::Thumbv7em),
+            _ => None,
+        }
+    }
+
+    pub const fn is_x86_64(self) -> bool {
+        matches!(self, Self::Win64 | Self::SysV)
+    }
+
+    pub const fn is_mcu(self) -> bool {
+        matches!(self, Self::Riscv32Imac | Self::Thumbv7em)
+    }
+
+    pub const fn is_riscv32(self) -> bool {
+        matches!(self, Self::Riscv32Imac)
+    }
+
+    pub const fn is_thumb(self) -> bool {
+        matches!(self, Self::Thumbv7em)
+    }
+
+    pub const fn object_extension(self) -> &'static str {
+        match self {
+            Self::Win64 => ".obj",
+            Self::SysV | Self::Riscv32Imac | Self::Thumbv7em => ".o",
+        }
+    }
+
+    pub const fn code_alignment(self) -> usize {
+        match self {
+            Self::Win64 | Self::SysV => 16,
+            Self::Riscv32Imac | Self::Thumbv7em => 4,
+        }
+    }
+
+    pub const fn short_name(self) -> &'static str {
+        match self {
+            Self::Win64 => "win64",
+            Self::SysV => "sysv",
+            Self::Riscv32Imac => "riscv32imac",
+            Self::Thumbv7em => "thumbv7em",
+        }
+    }
+
+    pub fn from_target_triple(triple: &str) -> Option<Self> {
+        let t = triple.trim().to_ascii_lowercase();
+        if t.starts_with("riscv32") || t == "rv32imac" || t == "rv32im" || t == "rv32" {
+            Some(Self::Riscv32Imac)
+        } else if t.starts_with("thumbv7m")
+            || t.starts_with("thumbv7em")
+            || t.starts_with("thumbv8m")
+            || t == "thumb2"
+            || t == "cortex-m"
+            || t == "arm-cm"
+        {
+            Some(Self::Thumbv7em)
+        } else if t == "win64" || t == "coff" || t.contains("windows") {
+            Some(Self::Win64)
+        } else if t == "sysv" || t == "elf" || t == "elf64" || t.contains("linux") || t.contains("darwin") || t.contains("freebsd") {
+            Some(Self::SysV)
+        } else {
+            None
+        }
     }
 }
 

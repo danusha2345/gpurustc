@@ -5,6 +5,15 @@
 //! `cuda/gpurustc_kernels.cu` byte-for-byte so GPU-compiled functions can be
 //! cross-checked directly against this CPU oracle.
 
+pub mod elf32;
+pub mod emu_mcu;
+pub mod opt;
+pub mod riscv32;
+pub mod thumbv7m;
+
+pub use elf32::{write_elf32_object, write_object_file};
+pub use opt::{optimize_mir_module, optimize_mir_module_with_level, strip_64bit_norm_for_mcu};
+
 use gpurustc_ir::{
     CallReloc, CodegenFuncMeta, CodegenResult, MirFuncHeader, MirInst, MirModule, MirOp, TargetAbi,
 };
@@ -79,6 +88,95 @@ fn emit_imul_imm(buf: &mut Vec<u8>, dst: u8, src: u8, imm: i32) {
 #[inline]
 fn emit_mov_rr(buf: &mut Vec<u8>, dst: u8, src: u8) {
     emit_alu_rr(buf, 0x89, dst, src);
+}
+
+#[inline]
+fn emit_mov32_rr(buf: &mut Vec<u8>, dst: u8, src: u8) {
+    if dst == src {
+        return;
+    }
+    let rex = (((src >> 3) & 1) << 2) | ((dst >> 3) & 1);
+    if rex != 0 {
+        buf.push(0x40 | rex);
+    }
+    buf.extend_from_slice(&[0x89, 0xC0 | ((src & 7) << 3) | (dst & 7)]);
+}
+
+#[inline]
+fn emit_ror32_imm(buf: &mut Vec<u8>, reg: u8, imm: u8) {
+    let sh = imm & 31;
+    if sh == 0 {
+        // Zero-extend upper 32 bits even for a 0-bit rotate.
+        if reg >= 8 {
+            buf.push(0x45);
+        }
+        let r = reg & 7;
+        buf.extend_from_slice(&[0x89, 0xC0 | (r << 3) | r]);
+        return;
+    }
+    if reg >= 8 {
+        buf.push(0x41);
+    }
+    let modrm = 0xC8 | (reg & 7);
+    if sh == 1 {
+        buf.extend_from_slice(&[0xD1, modrm]);
+    } else {
+        buf.extend_from_slice(&[0xC1, modrm, sh]);
+    }
+}
+
+/// Emit `lea dst, [base + index]` (64-bit), handling `r13` (`base&7==5`) and `rsp` (`index==4`).
+#[inline]
+fn emit_lea_rr(buf: &mut Vec<u8>, dst: u8, mut base: u8, mut index: u8) {
+    if index == 4 || ((base & 7) == 5 && (index & 7) != 5) {
+        core::mem::swap(&mut base, &mut index);
+    }
+    let rex = 0x48 | (((dst >> 3) & 1) << 2) | (((index >> 3) & 1) << 1) | ((base >> 3) & 1);
+    let sib = ((index & 7) << 3) | (base & 7);
+    if (base & 7) == 5 {
+        let modrm = 0x44 | ((dst & 7) << 3);
+        buf.extend_from_slice(&[rex, 0x8D, modrm, sib, 0x00]);
+    } else {
+        let modrm = 0x04 | ((dst & 7) << 3);
+        buf.extend_from_slice(&[rex, 0x8D, modrm, sib]);
+    }
+}
+
+/// Emit `lea dst, [base + disp]` (64-bit), handling `r12` (`base&7==4`) SIB `0x24`.
+#[inline]
+fn emit_lea_ri(buf: &mut Vec<u8>, dst: u8, base: u8, disp: i32) {
+    let rex = 0x48 | (((dst >> 3) & 1) << 2) | ((base >> 3) & 1);
+    let need_sib = (base & 7) == 4;
+    if (-128..=127).contains(&disp) {
+        let modrm = 0x40 | ((dst & 7) << 3) | (base & 7);
+        if need_sib {
+            buf.extend_from_slice(&[rex, 0x8D, modrm, 0x24, (disp as i8) as u8]);
+        } else {
+            buf.extend_from_slice(&[rex, 0x8D, modrm, (disp as i8) as u8]);
+        }
+    } else {
+        let modrm = 0x80 | ((dst & 7) << 3) | (base & 7);
+        if need_sib {
+            buf.extend_from_slice(&[rex, 0x8D, modrm, 0x24]);
+        } else {
+            buf.extend_from_slice(&[rex, 0x8D, modrm]);
+        }
+        buf.extend_from_slice(&disp.to_le_bytes());
+    }
+}
+
+/// Emit `lea dst, [src + src * (1 << scale_bits)]` for `*3` (1), `*5` (2), `*9` (3).
+#[inline]
+fn emit_lea_scale_self(buf: &mut Vec<u8>, dst: u8, src: u8, scale_bits: u8) {
+    let rex = 0x48 | (((dst >> 3) & 1) << 2) | (((src >> 3) & 1) << 1) | ((src >> 3) & 1);
+    let sib = (scale_bits << 6) | ((src & 7) << 3) | (src & 7);
+    if (src & 7) == 5 {
+        let modrm = 0x44 | ((dst & 7) << 3);
+        buf.extend_from_slice(&[rex, 0x8D, modrm, sib, 0x00]);
+    } else {
+        let modrm = 0x04 | ((dst & 7) << 3);
+        buf.extend_from_slice(&[rex, 0x8D, modrm, sib]);
+    }
 }
 
 #[inline]
@@ -160,7 +258,7 @@ fn is_foldable_const(insts: &[MirInst], k: usize, reg_uses: &[u16; MAX_TRACKED_R
     }
     match nxt.op {
         3 | 4 | 5 | 8 | 9 | 10 | 14..=19 => (-0x8000_0000..=0x7FFF_FFFF).contains(&cur.imm),
-        11 | 12 => (0..=63).contains(&cur.imm),
+        11 | 12 | 40 => (0..=63).contains(&cur.imm),
         _ => false,
     }
 }
@@ -184,7 +282,7 @@ fn can_elide_spill_store(
     }
     let nxt = insts[nk];
     if nxt.lhs == dst {
-        matches!(nxt.op, 2..=19 | 22 | 23 | 27..=39)
+        matches!(nxt.op, 2..=19 | 22 | 23 | 27..=43)
     } else if nxt.rhs == dst && nk == k + 1 {
         matches!(nxt.op, 3 | 5 | 8 | 9 | 10)
     } else {
@@ -200,6 +298,7 @@ struct RegAlloc {
     n_saved: usize,
     n_spills_tracked: i32,
     sub_rsp: i32,
+    omit_fp: bool,
 }
 
 impl RegAlloc {
@@ -246,15 +345,15 @@ impl RegAlloc {
             match inst.op {
                 0 | 20 | 21 => {}
                 1 => bump(&mut reg_uses, &mut reg_score, inst.dst, w),
-                2 | 13 | 29 | 31 | 37 | 38 => {
+                2 | 13 | 29 | 31 | 37 | 38 | 41 | 42 => {
                     bump(&mut reg_uses, &mut reg_score, inst.dst, w);
                     bump(&mut reg_uses, &mut reg_score, inst.lhs, w);
                 }
-                30 | 32 => {
+                30 | 32 | 43 => {
                     bump(&mut reg_uses, &mut reg_score, inst.lhs, w);
                     bump(&mut reg_uses, &mut reg_score, inst.rhs, w);
                 }
-                3..=12 | 14..=19 | 27 | 28 | 33..=36 | 39 => {
+                3..=12 | 14..=19 | 27 | 28 | 33..=36 | 39 | 40 => {
                     bump(&mut reg_uses, &mut reg_score, inst.dst, w);
                     bump(&mut reg_uses, &mut reg_score, inst.lhs, w);
                     bump(&mut reg_uses, &mut reg_score, inst.rhs, w);
@@ -340,9 +439,14 @@ impl RegAlloc {
             0
         };
         let n_spills = n_spills_tracked + extra_spills;
-        let total_needed = ((n_saved as i32) + n_spills) * 8;
-        let total_aligned = (total_needed + 15) & !15;
-        let sub_rsp = total_aligned - (n_saved as i32) * 8;
+        let omit_fp = !has_call && n_spills == 0;
+        let sub_rsp = if omit_fp {
+            0
+        } else {
+            let total_needed = ((n_saved as i32) + n_spills) * 8;
+            let total_aligned = (total_needed + 15) & !15;
+            total_aligned - (n_saved as i32) * 8
+        };
 
         Self {
             reg_uses,
@@ -352,6 +456,7 @@ impl RegAlloc {
             n_saved,
             n_spills_tracked,
             sub_rsp,
+            omit_fp,
         }
     }
 
@@ -425,412 +530,6 @@ impl RegAlloc {
     }
 }
 
-/// Fast, deterministic MIR optimization pass run before dispatching `MirModule`
-/// to either GPU or CPU x86-64 codegen (preserving 100% byte-for-byte parity).
-///
-/// Performs intra-basic-block constant propagation & folding, algebraic strength
-/// reduction, copy propagation, multi-pass dead-instruction elimination (DCE),
-/// and instruction compaction.
-pub fn optimize_mir_module(module: &mut MirModule) {
-    let mut new_insts = Vec::with_capacity(module.insts.len());
-    let mut func_insts: Vec<MirInst> = Vec::new();
-    let mut const_val: Vec<Option<i64>> = Vec::new();
-    let mut copy_of: Vec<Option<u16>> = Vec::new();
-    let mut use_count: Vec<u32> = Vec::new();
-
-    for func in &mut module.funcs {
-        let start = func.inst_offset as usize;
-        let end = start
-            .saturating_add(func.inst_count as usize)
-            .min(module.insts.len());
-        let src_slice = &module.insts[start..end];
-
-        let mut max_reg = func.reg_count as usize;
-        for inst in src_slice {
-            max_reg = max_reg
-                .max(inst.dst as usize + 1)
-                .max(inst.lhs as usize + 1)
-                .max(inst.rhs as usize + 1);
-        }
-        let mut next_reg = max_reg;
-
-        const_val.clear();
-        const_val.resize(max_reg, None);
-        copy_of.clear();
-        copy_of.resize(max_reg, None);
-
-        func_insts.clear();
-        func_insts.reserve(src_slice.len());
-
-        let reset_block = |cv: &mut [Option<i64>], co: &mut [Option<u16>]| {
-            cv.fill(None);
-            co.fill(None);
-        };
-
-        let invalidate_reg = |r: u16, cv: &mut [Option<i64>], co: &mut [Option<u16>]| {
-            let idx = r as usize;
-            if idx < cv.len() {
-                cv[idx] = None;
-                co[idx] = None;
-            }
-            for slot in co.iter_mut() {
-                if *slot == Some(r) {
-                    *slot = None;
-                }
-            }
-        };
-
-        let resolve_copy = |r: u16, co: &[Option<u16>]| -> u16 {
-            let idx = r as usize;
-            if idx < co.len() {
-                co[idx].unwrap_or(r)
-            } else {
-                r
-            }
-        };
-
-        let get_const = |r: u16, cv: &[Option<i64>]| -> Option<i64> {
-            let idx = r as usize;
-            if idx < cv.len() { cv[idx] } else { None }
-        };
-
-        for &orig in src_slice {
-            let mut inst = orig;
-            let op = inst.op;
-
-            if op == MirOp::Nop as u16 {
-                continue;
-            }
-            if op == MirOp::Label as u16 || op == MirOp::Jmp as u16 {
-                reset_block(&mut const_val, &mut copy_of);
-                func_insts.push(inst);
-                continue;
-            }
-
-            // Copy-propagate read operands
-            match op {
-                x if x == MirOp::Copy as u16
-                    || x == MirOp::Neg as u16
-                    || x == MirOp::BrIfZero as u16
-                    || x == MirOp::Ret as u16
-                    || x == MirOp::Arg as u16
-                    || x == MirOp::Load8 as u16
-                    || x == MirOp::Load32 as u16
-                    || x == MirOp::I64ToF64 as u16
-                    || x == MirOp::F64ToI64 as u16 =>
-                {
-                    inst.lhs = resolve_copy(inst.lhs, &copy_of);
-                }
-                x if (x >= MirOp::Add as u16 && x <= MirOp::Shr as u16)
-                    || (x >= MirOp::CmpEq as u16 && x <= MirOp::CmpGe as u16)
-                    || x == MirOp::Load64 as u16
-                    || x == MirOp::Store8 as u16
-                    || x == MirOp::Store32 as u16
-                    || (x >= MirOp::FAdd64 as u16 && x <= MirOp::FDiv64 as u16)
-                    || x == MirOp::FCmpLt64 as u16 =>
-                {
-                    inst.lhs = resolve_copy(inst.lhs, &copy_of);
-                    inst.rhs = resolve_copy(inst.rhs, &copy_of);
-                }
-                x if x == MirOp::Store64 as u16 => {
-                    inst.lhs = resolve_copy(inst.lhs, &copy_of);
-                    inst.rhs = resolve_copy(inst.rhs, &copy_of);
-                    inst.dst = resolve_copy(inst.dst, &copy_of);
-                }
-                _ => {}
-            }
-
-            // Block barriers that read operands before resetting state
-            if op == MirOp::BrIfZero as u16
-                || op == MirOp::Ret as u16
-                || op == MirOp::Call as u16
-                || op == MirOp::Store64 as u16
-                || op == MirOp::Store8 as u16
-                || op == MirOp::Store32 as u16
-            {
-                reset_block(&mut const_val, &mut copy_of);
-                func_insts.push(inst);
-                continue;
-            }
-
-            if op == MirOp::Arg as u16 {
-                func_insts.push(inst);
-                continue;
-            }
-            if op == MirOp::Param as u16
-                || op == MirOp::Load64 as u16
-                || op == MirOp::Load8 as u16
-                || op == MirOp::Load32 as u16
-            {
-                invalidate_reg(inst.dst, &mut const_val, &mut copy_of);
-                func_insts.push(inst);
-                continue;
-            }
-
-            let cl = get_const(inst.lhs, &const_val);
-            let cr = get_const(inst.rhs, &const_val);
-
-            let mut folded_const: Option<i64> = None;
-            let mut simplified_copy: Option<u16> = None;
-            let mut emit_mul_shift: Option<(u16, i64)> = None;
-
-            match op {
-                x if x == MirOp::ConstI64 as u16 => {
-                    folded_const = Some(inst.imm);
-                }
-                x if x == MirOp::Copy as u16 => {
-                    if inst.dst == inst.lhs {
-                        continue;
-                    }
-                    if let Some(v) = cl {
-                        folded_const = Some(v);
-                    } else {
-                        simplified_copy = Some(inst.lhs);
-                    }
-                }
-                x if x == MirOp::Neg as u16 => {
-                    if let Some(a) = cl {
-                        folded_const = Some(a.wrapping_neg());
-                    }
-                }
-                x if x == MirOp::Add as u16 => match (cl, cr) {
-                    (Some(a), Some(b)) => folded_const = Some(a.wrapping_add(b)),
-                    (_, Some(0)) => simplified_copy = Some(inst.lhs),
-                    (Some(0), _) => simplified_copy = Some(inst.rhs),
-                    _ => {}
-                },
-                x if x == MirOp::Sub as u16 => match (cl, cr) {
-                    (Some(a), Some(b)) => folded_const = Some(a.wrapping_sub(b)),
-                    (_, Some(0)) => simplified_copy = Some(inst.lhs),
-                    _ if inst.lhs == inst.rhs => folded_const = Some(0),
-                    _ => {}
-                },
-                x if x == MirOp::Mul as u16 => match (cl, cr) {
-                    (Some(a), Some(b)) => folded_const = Some(a.wrapping_mul(b)),
-                    (_, Some(0)) | (Some(0), _) => folded_const = Some(0),
-                    (_, Some(1)) => simplified_copy = Some(inst.lhs),
-                    (Some(1), _) => simplified_copy = Some(inst.rhs),
-                    (_, Some(-1)) => {
-                        inst = MirInst::new(MirOp::Neg, inst.dst, inst.lhs, 0, 0);
-                    }
-                    (Some(-1), _) => {
-                        inst = MirInst::new(MirOp::Neg, inst.dst, inst.rhs, 0, 0);
-                    }
-                    (_, Some(c))
-                        if c > 1
-                            && (c as u64).is_power_of_two()
-                            && next_reg < MAX_TRACKED_REGS =>
-                    {
-                        emit_mul_shift = Some((inst.lhs, (c as u64).trailing_zeros() as i64));
-                    }
-                    (Some(c), _)
-                        if c > 1
-                            && (c as u64).is_power_of_two()
-                            && next_reg < MAX_TRACKED_REGS =>
-                    {
-                        emit_mul_shift = Some((inst.rhs, (c as u64).trailing_zeros() as i64));
-                    }
-                    _ => {}
-                },
-                x if x == MirOp::Div as u16 => match (cl, cr) {
-                    (Some(a), Some(b)) if b != 0 && !(a == i64::MIN && b == -1) => {
-                        folded_const = Some(a / b);
-                    }
-                    (_, Some(1)) => simplified_copy = Some(inst.lhs),
-                    _ => {}
-                },
-                x if x == MirOp::Rem as u16 => match (cl, cr) {
-                    (Some(a), Some(b)) if b != 0 && !(a == i64::MIN && b == -1) => {
-                        folded_const = Some(a % b);
-                    }
-                    (_, Some(1)) => folded_const = Some(0),
-                    _ => {}
-                },
-                x if x == MirOp::BitAnd as u16 => match (cl, cr) {
-                    (Some(a), Some(b)) => folded_const = Some(a & b),
-                    (_, Some(0)) | (Some(0), _) => folded_const = Some(0),
-                    (_, Some(-1)) => simplified_copy = Some(inst.lhs),
-                    (Some(-1), _) => simplified_copy = Some(inst.rhs),
-                    _ if inst.lhs == inst.rhs => simplified_copy = Some(inst.lhs),
-                    _ => {}
-                },
-                x if x == MirOp::BitOr as u16 => match (cl, cr) {
-                    (Some(a), Some(b)) => folded_const = Some(a | b),
-                    (_, Some(0)) => simplified_copy = Some(inst.lhs),
-                    (Some(0), _) => simplified_copy = Some(inst.rhs),
-                    (_, Some(-1)) | (Some(-1), _) => folded_const = Some(-1),
-                    _ if inst.lhs == inst.rhs => simplified_copy = Some(inst.lhs),
-                    _ => {}
-                },
-                x if x == MirOp::BitXor as u16 => match (cl, cr) {
-                    (Some(a), Some(b)) => folded_const = Some(a ^ b),
-                    (_, Some(0)) => simplified_copy = Some(inst.lhs),
-                    (Some(0), _) => simplified_copy = Some(inst.rhs),
-                    _ if inst.lhs == inst.rhs => folded_const = Some(0),
-                    _ => {}
-                },
-                x if x == MirOp::Shl as u16 => match (cl, cr) {
-                    (Some(a), Some(b)) => folded_const = Some(a.wrapping_shl((b as u32) & 63)),
-                    (_, Some(b)) if (b & 63) == 0 => simplified_copy = Some(inst.lhs),
-                    (Some(0), _) => folded_const = Some(0),
-                    _ => {}
-                },
-                x if x == MirOp::Shr as u16 => match (cl, cr) {
-                    (Some(a), Some(b)) => folded_const = Some(a.wrapping_shr((b as u32) & 63)),
-                    (_, Some(b)) if (b & 63) == 0 => simplified_copy = Some(inst.lhs),
-                    (Some(0), _) => folded_const = Some(0),
-                    _ => {}
-                },
-                x if x >= MirOp::CmpEq as u16 && x <= MirOp::CmpGe as u16 => {
-                    if let (Some(a), Some(b)) = (cl, cr) {
-                        let cond = match x {
-                            o if o == MirOp::CmpEq as u16 => a == b,
-                            o if o == MirOp::CmpNe as u16 => a != b,
-                            o if o == MirOp::CmpLt as u16 => a < b,
-                            o if o == MirOp::CmpLe as u16 => a <= b,
-                            o if o == MirOp::CmpGt as u16 => a > b,
-                            _ => a >= b,
-                        };
-                        folded_const = Some(cond as i64);
-                    }
-                }
-                _ => {}
-            }
-
-            if let Some(val) = folded_const {
-                let dst = inst.dst;
-                invalidate_reg(dst, &mut const_val, &mut copy_of);
-                if (dst as usize) < const_val.len() {
-                    const_val[dst as usize] = Some(val);
-                }
-                func_insts.push(MirInst::new(MirOp::ConstI64, dst, 0, 0, val));
-            } else if let Some(src_reg) = simplified_copy {
-                let dst = inst.dst;
-                if dst == src_reg {
-                    continue;
-                }
-                invalidate_reg(dst, &mut const_val, &mut copy_of);
-                if (dst as usize) < copy_of.len() {
-                    copy_of[dst as usize] = Some(src_reg);
-                }
-                func_insts.push(MirInst::new(MirOp::Copy, dst, src_reg, 0, 0));
-            } else if let Some((var_reg, shift_amt)) = emit_mul_shift {
-                let dst = inst.dst;
-                let shift_reg = next_reg as u16;
-                next_reg += 1;
-                const_val.push(Some(shift_amt));
-                copy_of.push(None);
-                invalidate_reg(dst, &mut const_val, &mut copy_of);
-                func_insts.push(MirInst::new(MirOp::ConstI64, shift_reg, 0, 0, shift_amt));
-                func_insts.push(MirInst::new(MirOp::Shl, dst, var_reg, shift_reg, 0));
-            } else {
-                invalidate_reg(inst.dst, &mut const_val, &mut copy_of);
-                func_insts.push(inst);
-            }
-        }
-
-        // Dead-instruction elimination (DCE): iterate to fixed point so chained dead defs vanish.
-        loop {
-            use_count.clear();
-            use_count.resize(next_reg, 0);
-            for inst in &func_insts {
-                match inst.op {
-                    x if x == MirOp::Nop as u16
-                        || x == MirOp::ConstI64 as u16
-                        || x == MirOp::Label as u16
-                        || x == MirOp::Jmp as u16
-                        || x == MirOp::Param as u16
-                        || x == MirOp::Call as u16 => {}
-                    x if x == MirOp::Copy as u16
-                        || x == MirOp::Neg as u16
-                        || x == MirOp::BrIfZero as u16
-                        || x == MirOp::Ret as u16
-                        || x == MirOp::Arg as u16
-                        || x == MirOp::Load8 as u16
-                        || x == MirOp::Load32 as u16
-                        || x == MirOp::I64ToF64 as u16
-                        || x == MirOp::F64ToI64 as u16 =>
-                    {
-                        if (inst.lhs as usize) < use_count.len() {
-                            use_count[inst.lhs as usize] =
-                                use_count[inst.lhs as usize].saturating_add(1);
-                        }
-                    }
-                    x if (x >= MirOp::Add as u16 && x <= MirOp::Shr as u16)
-                        || (x >= MirOp::CmpEq as u16 && x <= MirOp::CmpGe as u16)
-                        || x == MirOp::Load64 as u16
-                        || x == MirOp::Store8 as u16
-                        || x == MirOp::Store32 as u16
-                        || (x >= MirOp::FAdd64 as u16 && x <= MirOp::FDiv64 as u16)
-                        || x == MirOp::FCmpLt64 as u16 =>
-                    {
-                        if (inst.lhs as usize) < use_count.len() {
-                            use_count[inst.lhs as usize] =
-                                use_count[inst.lhs as usize].saturating_add(1);
-                        }
-                        if (inst.rhs as usize) < use_count.len() {
-                            use_count[inst.rhs as usize] =
-                                use_count[inst.rhs as usize].saturating_add(1);
-                        }
-                    }
-                    x if x == MirOp::Store64 as u16 => {
-                        if (inst.lhs as usize) < use_count.len() {
-                            use_count[inst.lhs as usize] =
-                                use_count[inst.lhs as usize].saturating_add(1);
-                        }
-                        if (inst.rhs as usize) < use_count.len() {
-                            use_count[inst.rhs as usize] =
-                                use_count[inst.rhs as usize].saturating_add(1);
-                        }
-                        if (inst.dst as usize) < use_count.len() {
-                            use_count[inst.dst as usize] =
-                                use_count[inst.dst as usize].saturating_add(1);
-                        }
-                    }
-                    _ => {}
-                }
-            }
-
-            let mut changed = false;
-            for inst in &mut func_insts {
-                let is_pure = matches!(
-                    inst.op,
-                    x if x == MirOp::ConstI64 as u16
-                        || x == MirOp::Copy as u16
-                        || x == MirOp::Add as u16
-                        || x == MirOp::Sub as u16
-                        || x == MirOp::Mul as u16
-                        || (x >= MirOp::BitAnd as u16 && x <= MirOp::CmpGe as u16)
-                        || (x >= MirOp::FAdd64 as u16 && x <= MirOp::FCmpLt64 as u16)
-                );
-                if is_pure
-                    && (inst.dst as usize) < use_count.len()
-                    && use_count[inst.dst as usize] == 0
-                {
-                    *inst = MirInst::new(MirOp::Nop, 0, 0, 0, 0);
-                    changed = true;
-                }
-            }
-            if !changed {
-                break;
-            }
-        }
-
-        // Compact instructions (skip Nops) and update MirFuncHeader
-        let new_offset = new_insts.len() as u32;
-        for inst in &func_insts {
-            if inst.op != MirOp::Nop as u16 {
-                new_insts.push(*inst);
-            }
-        }
-        func.inst_offset = new_offset;
-        func.inst_count = (new_insts.len() as u32) - new_offset;
-        func.reg_count = next_reg.min(u16::MAX as usize) as u16;
-    }
-
-    module.insts = new_insts;
-}
-
 /// Emit real x86-64 machine code for a single flat MIR function, returning both
 /// the emitted bytes and any intra-module `CallReloc` sites (relative to offset 0).
 pub fn emit_function_x86_64_with_relocs(
@@ -841,8 +540,10 @@ pub fn emit_function_x86_64_with_relocs(
     let ra = RegAlloc::build(func, insts, abi);
     let mut out = Vec::with_capacity(insts.len() * 14 + 64);
 
-    // Prologue: push rbp; mov rbp, rsp; push saved_regs...; sub rsp, sub_rsp
-    out.extend_from_slice(&[0x55, 0x48, 0x89, 0xE5]);
+    // Prologue: optional frame pointer; push saved_regs...; sub rsp, sub_rsp
+    if !ra.omit_fp {
+        out.extend_from_slice(&[0x55, 0x48, 0x89, 0xE5]);
+    }
     for i in 0..ra.n_saved {
         emit_push(&mut out, ra.saved_regs[i]);
     }
@@ -958,6 +659,32 @@ pub fn emit_function_x86_64_with_relocs(
                 ra.emit_load(&mut out, 1, inst.rhs, &mut rax_vreg);
                 out.extend_from_slice(&[0x89, 0x08]); // mov dword ptr [rax], ecx
             }
+            x if x == MirOp::Load16 as u16 => {
+                ra.emit_load(&mut out, 0, inst.lhs, &mut rax_vreg);
+                out.extend_from_slice(&[0x0F, 0xB7, 0x00]); // movzx eax, word ptr [rax]
+                ra.emit_store_rax_or_elide(&mut out, insts, k, inst.dst, &mut rax_vreg);
+            }
+            x if x == MirOp::Store16 as u16 => {
+                ra.emit_load(&mut out, 0, inst.lhs, &mut rax_vreg);
+                ra.emit_load(&mut out, 1, inst.rhs, &mut rax_vreg);
+                out.extend_from_slice(&[0x66, 0x89, 0x08]); // mov word ptr [rax], cx
+            }
+            x if x == MirOp::Rotr32 as u16 => {
+                let sh = (inst.imm as u8) & 31;
+                let pd = ra.phys(inst.dst);
+                let pl = ra.phys(inst.lhs);
+                if pd >= 0 && pl >= 0 {
+                    emit_mov32_rr(&mut out, pd as u8, pl as u8);
+                    emit_ror32_imm(&mut out, pd as u8, sh);
+                    if rax_vreg == inst.dst as i32 {
+                        rax_vreg = -1;
+                    }
+                } else {
+                    ra.emit_load(&mut out, 0, inst.lhs, &mut rax_vreg);
+                    emit_ror32_imm(&mut out, 0, sh);
+                    ra.emit_store_rax_or_elide(&mut out, insts, k, inst.dst, &mut rax_vreg);
+                }
+            }
             x if x == MirOp::FAdd64 as u16
                 || x == MirOp::FSub64 as u16
                 || x == MirOp::FMul64 as u16
@@ -1067,8 +794,24 @@ pub fn emit_function_x86_64_with_relocs(
                 };
                 let pd = ra.phys(inst.dst);
                 if use_imm {
+                    let pl = ra.phys(inst.lhs);
                     if inst.dst == inst.lhs && pd >= 0 {
                         emit_alu_imm(&mut out, pd as u8, imm_ext, imm_val as i32);
+                        if rax_vreg == inst.dst as i32 {
+                            rax_vreg = -1;
+                        }
+                    } else if x == MirOp::Add as u16 && pd >= 0 && pl >= 0 && imm_val != 0 {
+                        emit_lea_ri(&mut out, pd as u8, pl as u8, imm_val as i32);
+                        if rax_vreg == inst.dst as i32 {
+                            rax_vreg = -1;
+                        }
+                    } else if x == MirOp::Sub as u16
+                        && pd >= 0
+                        && pl >= 0
+                        && imm_val > i32::MIN as i64
+                        && imm_val != 0
+                    {
+                        emit_lea_ri(&mut out, pd as u8, pl as u8, -(imm_val as i32));
                         if rax_vreg == inst.dst as i32 {
                             rax_vreg = -1;
                         }
@@ -1080,8 +823,9 @@ pub fn emit_function_x86_64_with_relocs(
                 } else {
                     let mut lhs = inst.lhs;
                     let mut rhs = inst.rhs;
+                    let pl = ra.phys(lhs);
+                    let pr = ra.phys(rhs);
                     if inst.dst == lhs && pd >= 0 {
-                        let pr = ra.phys(rhs);
                         if pr >= 0 {
                             emit_alu_rr(&mut out, op_mr, pd as u8, pr as u8);
                         } else if rax_vreg == rhs as i32 {
@@ -1092,14 +836,19 @@ pub fn emit_function_x86_64_with_relocs(
                         if rax_vreg == inst.dst as i32 {
                             rax_vreg = -1;
                         }
+                    } else if x == MirOp::Add as u16 && pd >= 0 && pl >= 0 && pr >= 0 {
+                        emit_lea_rr(&mut out, pd as u8, pl as u8, pr as u8);
+                        if rax_vreg == inst.dst as i32 {
+                            rax_vreg = -1;
+                        }
                     } else {
                         if is_comm && rax_vreg == rhs as i32 && rax_vreg != lhs as i32 {
                             core::mem::swap(&mut lhs, &mut rhs);
                         }
                         ra.emit_load(&mut out, 0, lhs, &mut rax_vreg);
-                        let pr = ra.phys(rhs);
-                        if pr >= 0 {
-                            emit_alu_rr(&mut out, op_mr, 0, pr as u8);
+                        let pr2 = ra.phys(rhs);
+                        if pr2 >= 0 {
+                            emit_alu_rr(&mut out, op_mr, 0, pr2 as u8);
                         } else {
                             emit_rbp_mem(&mut out, op_rm, 0, ra.spill_disp(rhs));
                         }
@@ -1110,23 +859,27 @@ pub fn emit_function_x86_64_with_relocs(
             x if x == MirOp::Mul as u16 => {
                 let pd = ra.phys(inst.dst);
                 if use_imm {
-                    if inst.dst == inst.lhs && pd >= 0 {
+                    let pl = ra.phys(inst.lhs);
+                    if pd >= 0 && pl >= 0 && (imm_val == 3 || imm_val == 5 || imm_val == 9) {
+                        let scale = if imm_val == 3 { 1 } else if imm_val == 5 { 2 } else { 3 };
+                        emit_lea_scale_self(&mut out, pd as u8, pl as u8, scale);
+                        if rax_vreg == inst.dst as i32 {
+                            rax_vreg = -1;
+                        }
+                    } else if inst.dst == inst.lhs && pd >= 0 {
                         emit_imul_imm(&mut out, pd as u8, pd as u8, imm_val as i32);
                         if rax_vreg == inst.dst as i32 {
                             rax_vreg = -1;
                         }
-                    } else {
-                        let pl = ra.phys(inst.lhs);
-                        if pd >= 0 && pl >= 0 {
-                            emit_imul_imm(&mut out, pd as u8, pl as u8, imm_val as i32);
-                            if rax_vreg == inst.dst as i32 {
-                                rax_vreg = -1;
-                            }
-                        } else {
-                            ra.emit_load(&mut out, 0, inst.lhs, &mut rax_vreg);
-                            emit_imul_imm(&mut out, 0, 0, imm_val as i32);
-                            ra.emit_store_rax_or_elide(&mut out, insts, k, inst.dst, &mut rax_vreg);
+                    } else if pd >= 0 && pl >= 0 {
+                        emit_imul_imm(&mut out, pd as u8, pl as u8, imm_val as i32);
+                        if rax_vreg == inst.dst as i32 {
+                            rax_vreg = -1;
                         }
+                    } else {
+                        ra.emit_load(&mut out, 0, inst.lhs, &mut rax_vreg);
+                        emit_imul_imm(&mut out, 0, 0, imm_val as i32);
+                        ra.emit_store_rax_or_elide(&mut out, insts, k, inst.dst, &mut rax_vreg);
                     }
                 } else {
                     let mut lhs = inst.lhs;
@@ -1171,8 +924,17 @@ pub fn emit_function_x86_64_with_relocs(
                 rax_vreg = -1;
                 ra.emit_store(&mut out, inst.dst, 2); // rdx
             }
-            x if x == MirOp::Shl as u16 || x == MirOp::Shr as u16 => {
-                let ext: u8 = if x == MirOp::Shl as u16 { 0xE0 } else { 0xF8 };
+            x if x == MirOp::Shl as u16
+                || x == MirOp::Shr as u16
+                || x == MirOp::ShrU as u16 =>
+            {
+                let ext: u8 = if x == MirOp::Shl as u16 {
+                    0xE0
+                } else if x == MirOp::ShrU as u16 {
+                    0xE8
+                } else {
+                    0xF8
+                };
                 let pd = ra.phys(inst.dst);
                 if use_imm {
                     if inst.dst == inst.lhs && pd >= 0 {
@@ -1313,7 +1075,10 @@ pub fn emit_function_x86_64_with_relocs(
                 for i in (0..ra.n_saved).rev() {
                     emit_pop(&mut out, ra.saved_regs[i]);
                 }
-                out.extend_from_slice(&[0x5D, 0xC3]); // pop rbp; ret
+                if !ra.omit_fp {
+                    out.push(0x5D); // pop rbp
+                }
+                out.push(0xC3); // ret
                 rax_vreg = -1;
             }
             other => return Err(format!("unsupported MirOp {other}")),
@@ -1341,8 +1106,11 @@ pub fn emit_function_x86_64(
 }
 
 /// Compile every function in a `MirModule` on the CPU oracle and resolve all
-/// intra-module `call rel32` fixups.
+/// intra-module call fixups (`call rel32` on x86-64, `jal` on RV32, `bl` on Thumb-2).
 pub fn codegen_module_cpu(module: &MirModule, abi: TargetAbi) -> Result<CodegenResult, String> {
+    if abi.is_mcu() {
+        return codegen_module_mcu_cpu(module, abi);
+    }
     let mut code = Vec::with_capacity(module.insts.len() * 24 + module.funcs.len() * 64);
     let mut metas = Vec::with_capacity(module.funcs.len());
     let mut all_relocs: Vec<CallReloc> = Vec::new();
@@ -1380,6 +1148,87 @@ pub fn codegen_module_cpu(module: &MirModule, abi: TargetAbi) -> Result<CodegenR
         let patch_pos = r.patch_offset as usize;
         let rel = (target_off - (patch_pos as i64 + 4)) as i32;
         code[patch_pos..patch_pos + 4].copy_from_slice(&rel.to_le_bytes());
+    }
+
+    Ok(CodegenResult {
+        abi,
+        func_names: module.func_names.clone(),
+        metas,
+        code,
+    })
+}
+
+fn codegen_module_mcu_cpu(module: &MirModule, abi: TargetAbi) -> Result<CodegenResult, String> {
+    let mut code = Vec::with_capacity(module.insts.len() * 8 + module.funcs.len() * 32);
+    let mut metas = Vec::with_capacity(module.funcs.len());
+    let mut all_relocs: Vec<CallReloc> = Vec::new();
+
+    for f in &module.funcs {
+        // Align each function to 4 bytes with architectural 16-bit NOP.
+        while (code.len() & 3) != 0 {
+            if abi.is_riscv32() {
+                code.extend_from_slice(&0x0001u16.to_le_bytes()); // c.nop
+            } else {
+                code.extend_from_slice(&0xBF00u16.to_le_bytes()); // thumb nop
+            }
+        }
+        let start = code.len() as u32;
+        let slice = &module.insts[f.inst_offset as usize..(f.inst_offset + f.inst_count) as usize];
+        let emitted = if abi.is_riscv32() {
+            riscv32::emit_function_riscv32_with_relocs(f, slice)
+        } else {
+            thumbv7m::emit_function_thumbv7m_with_relocs(f, slice)
+        };
+        match emitted {
+            Ok((bytes, relocs)) => {
+                let len = bytes.len() as u32;
+                code.extend_from_slice(&bytes);
+                metas.push(CodegenFuncMeta {
+                    code_offset: start,
+                    code_len: len,
+                    status: 0,
+                    reserved: 0,
+                });
+                for r in relocs {
+                    all_relocs.push(CallReloc {
+                        patch_offset: start + r.patch_offset,
+                        target_func: r.target_func,
+                    });
+                }
+            }
+            Err((status, msg)) => {
+                if status == gpurustc_ir::CODEGEN_STATUS_UNSUPPORTED_64BIT_ON_MCU {
+                    metas.push(CodegenFuncMeta {
+                        code_offset: start,
+                        code_len: 0,
+                        status,
+                        reserved: 0,
+                    });
+                } else {
+                    return Err(msg);
+                }
+            }
+        }
+    }
+
+    for r in all_relocs {
+        let target_idx = r.target_func as usize;
+        if target_idx >= metas.len() {
+            return Err(format!("MCU call target func index {target_idx} out of bounds"));
+        }
+        if metas[target_idx].status != 0 {
+            return Err(format!(
+                "MCU call target '{}' was skipped (status {})",
+                module.func_names[target_idx], metas[target_idx].status
+            ));
+        }
+        let target_off = metas[target_idx].code_offset as usize;
+        let patch_pos = r.patch_offset as usize;
+        if abi.is_riscv32() {
+            riscv32::patch_riscv32_jal(&mut code, patch_pos, target_off)?;
+        } else {
+            thumbv7m::patch_thumbv7m_bl(&mut code, patch_pos, target_off)?;
+        }
     }
 
     Ok(CodegenResult {
@@ -2247,6 +2096,298 @@ mod tests {
             assert_eq!(lt(f64::NAN, 1.0), 0);
             assert_eq!(lt(1.0, f64::NAN), 0);
             assert_eq!(lt(f64::NAN, f64::NAN), 0);
+        }
+    }
+
+    #[test]
+    fn wave6_o2_cse_cfg_inlining_rotr32_and_licm_mmio_safety() {
+        use gpurustc_ir::OptLevel;
+
+        // 1. Leaf-function inlining
+        let mut m_inl = MirModule::default();
+        let caller = vec![
+            MirInst::new(MirOp::Param, 0, 0, 0, 0),
+            MirInst::new(MirOp::Param, 1, 0, 0, 1),
+            MirInst::new(MirOp::Arg, 0, 0, 0, 0),
+            MirInst::new(MirOp::Arg, 0, 1, 0, 1),
+            MirInst::new(MirOp::Call, 2, 0, 0, 1),
+            MirInst::new(MirOp::ConstI64, 3, 0, 0, 3),
+            MirInst::new(MirOp::Mul, 4, 2, 3, 0),
+            MirInst::new(MirOp::Ret, 0, 4, 0, 0),
+        ];
+        let leaf = vec![
+            MirInst::new(MirOp::Param, 0, 0, 0, 0),
+            MirInst::new(MirOp::Param, 1, 0, 0, 1),
+            MirInst::new(MirOp::Add, 2, 0, 1, 0),
+            MirInst::new(MirOp::Ret, 0, 2, 0, 0),
+        ];
+        m_inl.func_names = vec!["caller".into(), "leaf_add".into()];
+        m_inl.funcs = vec![
+            MirFuncHeader { inst_offset: 0, inst_count: caller.len() as u32, param_count: 2, reg_count: 5, flags: 0 },
+            MirFuncHeader { inst_offset: caller.len() as u32, inst_count: leaf.len() as u32, param_count: 2, reg_count: 3, flags: 0 },
+        ];
+        m_inl.insts = [caller, leaf].concat();
+        optimize_mir_module_with_level(&mut m_inl, OptLevel::O2);
+        let cslice = &m_inl.insts[m_inl.funcs[0].inst_offset as usize..(m_inl.funcs[0].inst_offset + m_inl.funcs[0].inst_count) as usize];
+        assert!(!cslice.iter().any(|i| i.op == MirOp::Call as u16), "leaf_add must be inlined");
+        #[cfg(any(windows, all(unix, target_arch = "x86_64")))]
+        {
+            let r = codegen_module_cpu(&m_inl, TargetAbi::host_default()).unwrap();
+            assert_eq!(jit_exec_i64(&r, "caller", &[7, 13]).unwrap(), 60);
+        }
+
+        // 2. LICM hoists pure invariant math, NEVER Load32 (MMIO safety!)
+        let mut m_licm = MirModule::default();
+        let insts = vec![
+            MirInst::new(MirOp::Param, 0, 0, 0, 0),    // addr (MMIO)
+            MirInst::new(MirOp::Param, 1, 0, 0, 1),    // n
+            MirInst::new(MirOp::Param, 2, 0, 0, 2),    // x
+            MirInst::new(MirOp::ConstI64, 3, 0, 0, 0), // i = 0
+            MirInst::new(MirOp::ConstI64, 4, 0, 0, 0), // acc = 0
+            MirInst::new(MirOp::Label, 0, 0, 0, 0),
+            MirInst::new(MirOp::CmpLt, 5, 3, 1, 0),
+            MirInst::new(MirOp::BrIfZero, 0, 5, 0, 1),
+            MirInst::new(MirOp::Mul, 6, 2, 2, 0),      // pure loop-invariant -> HOIST!
+            MirInst::new(MirOp::Load32, 7, 0, 0, 0),   // MMIO load -> MUST STAY IN LOOP!
+            MirInst::new(MirOp::Add, 8, 6, 7, 0),
+            MirInst::new(MirOp::Add, 4, 4, 8, 0),
+            MirInst::new(MirOp::ConstI64, 9, 0, 0, 1),
+            MirInst::new(MirOp::Add, 3, 3, 9, 0),
+            MirInst::new(MirOp::Jmp, 0, 0, 0, 0),
+            MirInst::new(MirOp::Label, 0, 0, 0, 1),
+            MirInst::new(MirOp::Ret, 0, 4, 0, 0),
+        ];
+        m_licm.func_names.push("licm_mmio".into());
+        m_licm.funcs.push(MirFuncHeader { inst_offset: 0, inst_count: insts.len() as u32, param_count: 3, reg_count: 10, flags: 0 });
+        m_licm.insts = insts;
+        optimize_mir_module_with_level(&mut m_licm, OptLevel::O2);
+        let lbl0 = m_licm.insts.iter().position(|i| i.op == MirOp::Label as u16 && i.imm == 0).unwrap();
+        let mul_pos = m_licm.insts.iter().position(|i| i.op == MirOp::Mul as u16).unwrap();
+        let ld_pos = m_licm.insts.iter().position(|i| i.op == MirOp::Load32 as u16).unwrap();
+        assert!(mul_pos < lbl0, "pure invariant Mul must hoist before Label(0)");
+        assert!(ld_pos > lbl0, "Load32 must NEVER hoist out of loop (MMIO safety)");
+
+        // 3. CSE eliminates duplicate commutative Add
+        let mut m_cse = MirModule::default();
+        let cse_insts = vec![
+            MirInst::new(MirOp::Param, 0, 0, 0, 0),
+            MirInst::new(MirOp::Param, 1, 0, 0, 1),
+            MirInst::new(MirOp::Add, 2, 0, 1, 0),
+            MirInst::new(MirOp::Add, 3, 1, 0, 0), // duplicate commutative
+            MirInst::new(MirOp::Mul, 4, 2, 3, 0),
+            MirInst::new(MirOp::Ret, 0, 4, 0, 0),
+        ];
+        m_cse.func_names.push("cse_fn".into());
+        m_cse.funcs.push(MirFuncHeader { inst_offset: 0, inst_count: cse_insts.len() as u32, param_count: 2, reg_count: 5, flags: 0 });
+        m_cse.insts = cse_insts;
+        optimize_mir_module_with_level(&mut m_cse, OptLevel::O2);
+        assert_eq!(m_cse.insts.iter().filter(|i| i.op == MirOp::Add as u16).count(), 1);
+        #[cfg(any(windows, all(unix, target_arch = "x86_64")))]
+        {
+            let r = codegen_module_cpu(&m_cse, TargetAbi::host_default()).unwrap();
+            assert_eq!(jit_exec_i64(&r, "cse_fn", &[6, 4]).unwrap(), 100);
+            // Leaf frame-pointer omission check: must NOT start with `push rbp; mov rbp, rsp` (55 48 89 E5)
+            assert_ne!(&r.code[0..4], &[0x55, 0x48, 0x89, 0xE5], "leaf with 0 spills must omit frame pointer");
+        }
+
+        // 4. Rotr32 recognition + execution parity (including sh=0 zero-extension)
+        let mut m_rot = MirModule::default();
+        let rot_insts = vec![
+            MirInst::new(MirOp::Param, 0, 0, 0, 0),
+            MirInst::new(MirOp::ConstI64, 1, 0, 0, 0xFFFF_FFFF),
+            MirInst::new(MirOp::BitAnd, 2, 0, 1, 0),
+            MirInst::new(MirOp::ConstI64, 3, 0, 0, 6),
+            MirInst::new(MirOp::Shr, 4, 2, 3, 0),
+            MirInst::new(MirOp::ConstI64, 5, 0, 0, 26),
+            MirInst::new(MirOp::Shl, 6, 2, 5, 0),
+            MirInst::new(MirOp::BitAnd, 7, 6, 1, 0),
+            MirInst::new(MirOp::BitOr, 8, 4, 7, 0),
+            MirInst::new(MirOp::Ret, 0, 8, 0, 0),
+        ];
+        m_rot.func_names.push("rotr6".into());
+        m_rot.funcs.push(MirFuncHeader { inst_offset: 0, inst_count: rot_insts.len() as u32, param_count: 1, reg_count: 9, flags: 0 });
+        m_rot.insts = rot_insts;
+        optimize_mir_module_with_level(&mut m_rot, OptLevel::O2);
+        assert!(m_rot.insts.iter().any(|i| i.op == MirOp::Rotr32 as u16 && i.imm == 6));
+        #[cfg(any(windows, all(unix, target_arch = "x86_64")))]
+        {
+            let r = codegen_module_cpu(&m_rot, TargetAbi::host_default()).unwrap();
+            let inp = 0x1234_5678u32;
+            assert_eq!(jit_exec_i64(&r, "rotr6", &[inp as i64]).unwrap(), inp.rotate_right(6) as i64);
+        }
+
+        // 5. Stress LEA SIB/disp8 encoding specifically covering r12 & r13 (lots of hot vregs!)
+        let mut m_lea = MirModule::default();
+        let mut li = vec![
+            MirInst::new(MirOp::Param, 0, 0, 0, 0),
+            MirInst::new(MirOp::Param, 1, 0, 0, 1),
+        ];
+        for v in 2u16..10u16 {
+            li.push(MirInst::new(MirOp::ConstI64, 20 + v, 0, 0, v as i64 + 1));
+            li.push(MirInst::new(MirOp::Add, v, 0, 20 + v, 0));
+        }
+        li.push(MirInst::new(MirOp::ConstI64, 30, 0, 0, 3));
+        li.push(MirInst::new(MirOp::ConstI64, 31, 0, 0, 5));
+        li.push(MirInst::new(MirOp::ConstI64, 32, 0, 0, 9));
+        li.push(MirInst::new(MirOp::Mul, 10, 4, 30, 0)); // likely hits r12/r13!
+        li.push(MirInst::new(MirOp::Mul, 11, 5, 31, 0));
+        li.push(MirInst::new(MirOp::Mul, 12, 6, 32, 0));
+        li.push(MirInst::new(MirOp::Add, 13, 10, 11, 0));
+        li.push(MirInst::new(MirOp::Add, 14, 13, 12, 0));
+        // Add extra uses of 2..9 to force all 10 into r10,r11,r8,r9,rbx,r12,r13,r14,r15,rsi/rdi
+        let mut acc = 14u16;
+        for v in 2u16..10u16 {
+            let nxt = 40 + v;
+            li.push(MirInst::new(MirOp::Add, nxt, acc, v, 0));
+            acc = nxt;
+        }
+        li.push(MirInst::new(MirOp::Ret, 0, acc, 0, 0));
+        m_lea.func_names.push("lea_sib_stress".into());
+        m_lea.funcs.push(MirFuncHeader { inst_offset: 0, inst_count: li.len() as u32, param_count: 2, reg_count: 60, flags: 0 });
+        m_lea.insts = li;
+        #[cfg(any(windows, all(unix, target_arch = "x86_64")))]
+        {
+            let r = codegen_module_cpu(&m_lea, TargetAbi::host_default()).unwrap();
+            let a = 10i64;
+            let vs: Vec<i64> = (2..10).map(|v| a + v + 1).collect();
+            let exp = vs[2] * 3 + vs[3] * 5 + vs[4] * 9 + vs.iter().sum::<i64>();
+            assert_eq!(jit_exec_i64(&r, "lea_sib_stress", &[a, 0]).unwrap(), exp);
+        }
+
+        // 6. Test direct emit_lea_ri/rr/scale_self encoding on r12 & r13 directly
+        let mut direct_buf = Vec::new();
+        emit_lea_ri(&mut direct_buf, 0, 12, 7);
+        assert_eq!(&direct_buf, &[0x49, 0x8D, 0x44, 0x24, 0x07]); // lea rax, [r12 + 7]
+        direct_buf.clear();
+        emit_lea_rr(&mut direct_buf, 0, 13, 13);
+        assert_eq!(&direct_buf, &[0x4B, 0x8D, 0x44, 0x2D, 0x00]); // lea rax, [r13 + r13 + 0]
+        direct_buf.clear();
+        emit_lea_scale_self(&mut direct_buf, 0, 13, 2);
+        assert_eq!(&direct_buf, &[0x4B, 0x8D, 0x44, 0xAD, 0x00]); // lea rax, [r13 + r13*4 + 0]
+    }
+
+    #[test]
+    fn wave7_mcu_rv32_and_thumb2_emu_parity_mmio_and_elf32() {
+        use gpurustc_ir::CODEGEN_STATUS_UNSUPPORTED_64BIT_ON_MCU;
+
+        // Build module with: fib(n), helper/caller (multi-fn call), gpio_rw (MMIO 8/16/32),
+        // bitops (ShrU, Rotr32, Rem), and unsupported_f64 (must get status 10 on MCU).
+        let fib = vec![
+            MirInst::new(MirOp::Param, 0, 0, 0, 0),
+            MirInst::new(MirOp::ConstI64, 1, 0, 0, 0),
+            MirInst::new(MirOp::ConstI64, 2, 0, 0, 1),
+            MirInst::new(MirOp::ConstI64, 3, 0, 0, 0),
+            MirInst::new(MirOp::ConstI64, 4, 0, 0, 1),
+            MirInst::new(MirOp::Label, 0, 0, 0, 0),
+            MirInst::new(MirOp::CmpLt, 5, 3, 0, 0),
+            MirInst::new(MirOp::BrIfZero, 0, 5, 0, 1),
+            MirInst::new(MirOp::Add, 6, 1, 2, 0),
+            MirInst::new(MirOp::Copy, 1, 2, 0, 0),
+            MirInst::new(MirOp::Copy, 2, 6, 0, 0),
+            MirInst::new(MirOp::Add, 3, 3, 4, 0),
+            MirInst::new(MirOp::Jmp, 0, 0, 0, 0),
+            MirInst::new(MirOp::Label, 0, 0, 0, 1),
+            MirInst::new(MirOp::Ret, 0, 1, 0, 0),
+        ];
+        let fib_rec = vec![
+            MirInst::new(MirOp::Param, 0, 0, 0, 0),
+            MirInst::new(MirOp::ConstI64, 1, 0, 0, 1),
+            MirInst::new(MirOp::CmpLe, 2, 0, 1, 0),
+            MirInst::new(MirOp::BrIfZero, 0, 2, 0, 0),
+            MirInst::new(MirOp::Ret, 0, 0, 0, 0),
+            MirInst::new(MirOp::Label, 0, 0, 0, 0),
+            MirInst::new(MirOp::Sub, 3, 0, 1, 0),
+            MirInst::new(MirOp::Arg, 0, 3, 0, 0),
+            MirInst::new(MirOp::Call, 4, 0, 0, 1),
+            MirInst::new(MirOp::ConstI64, 5, 0, 0, 2),
+            MirInst::new(MirOp::Sub, 6, 0, 5, 0),
+            MirInst::new(MirOp::Arg, 0, 6, 0, 0),
+            MirInst::new(MirOp::Call, 7, 0, 0, 1),
+            MirInst::new(MirOp::Add, 8, 4, 7, 0),
+            MirInst::new(MirOp::Ret, 0, 8, 0, 0),
+        ];
+        let mmio_rw = vec![
+            MirInst::new(MirOp::Param, 0, 0, 0, 0), // base addr (0x4002_0000)
+            MirInst::new(MirOp::Param, 1, 0, 0, 1), // set mask
+            MirInst::new(MirOp::Load32, 2, 0, 0, 0),
+            MirInst::new(MirOp::BitOr, 3, 2, 1, 0),
+            MirInst::new(MirOp::Store32, 0, 0, 3, 0),
+            MirInst::new(MirOp::ConstI64, 4, 0, 0, 4),
+            MirInst::new(MirOp::Add, 5, 0, 4, 0),
+            MirInst::new(MirOp::Store16, 0, 5, 3, 0),
+            MirInst::new(MirOp::Load16, 6, 5, 0, 0),
+            MirInst::new(MirOp::Ret, 0, 6, 0, 0),
+        ];
+        let bitops = vec![
+            MirInst::new(MirOp::Param, 0, 0, 0, 0),
+            MirInst::new(MirOp::Param, 1, 0, 0, 1),
+            MirInst::new(MirOp::ConstI64, 2, 0, 0, 5),
+            MirInst::new(MirOp::ShrU, 3, 0, 2, 0),
+            MirInst::new(MirOp::Rotr32, 4, 0, 0, 7),
+            MirInst::new(MirOp::BitXor, 5, 3, 4, 0),
+            MirInst::new(MirOp::Rem, 6, 5, 1, 0),
+            MirInst::new(MirOp::Ret, 0, 6, 0, 0),
+        ];
+        let bad_f64 = vec![
+            MirInst::new(MirOp::Param, 0, 0, 0, 0),
+            MirInst::new(MirOp::FAdd64, 1, 0, 0, 0),
+            MirInst::new(MirOp::Ret, 0, 1, 0, 0),
+        ];
+
+        let mut m = MirModule::default();
+        let mut off = 0u32;
+        for (name, insts, params, regs) in [
+            ("fib", fib, 1u16, 7u16),
+            ("fib_rec", fib_rec, 1u16, 9u16),
+            ("mmio_rw", mmio_rw, 2u16, 7u16),
+            ("bitops", bitops, 2u16, 7u16),
+            ("bad_f64", bad_f64, 1u16, 2u16),
+        ] {
+            m.func_names.push(name.into());
+            m.funcs.push(MirFuncHeader { inst_offset: off, inst_count: insts.len() as u32, param_count: params, reg_count: regs, flags: 0 });
+            off += insts.len() as u32;
+            m.insts.extend(insts);
+        }
+
+        for abi in [TargetAbi::Riscv32Imac, TargetAbi::Thumbv7em] {
+            let res = codegen_module_cpu(&m, abi).expect("MCU codegen");
+            assert_eq!(res.metas[4].status, CODEGEN_STATUS_UNSUPPORTED_64BIT_ON_MCU);
+            assert_eq!(res.metas[4].code_len, 0);
+
+            // ELF32 validation
+            let elf = write_elf32_object(&res).expect("ELF32 emit");
+            assert_eq!(&elf[0..4], b"\x7fELF");
+            assert_eq!(elf[4], 1, "must be ELFCLASS32");
+            let e_machine = u16::from_le_bytes([elf[18], elf[19]]);
+            let e_flags = u32::from_le_bytes(elf[36..40].try_into().unwrap());
+            if abi.is_riscv32() {
+                assert_eq!(e_machine, 243, "EM_RISCV");
+                assert_eq!(e_flags & 1, 1, "EF_RISCV_RVC");
+            } else {
+                assert_eq!(e_machine, 40, "EM_ARM");
+                assert_eq!(e_flags, 0x0500_0000, "EF_ARM_EABI_VER5");
+                // Verify Thumb interworking LSB on first global symbol in .symtab
+                let shoff = u32::from_le_bytes(elf[32..36].try_into().unwrap()) as usize;
+                let symtab_off = u32::from_le_bytes(elf[shoff + 2 * 40 + 16..shoff + 2 * 40 + 20].try_into().unwrap()) as usize;
+                let sym0_val = u32::from_le_bytes(elf[symtab_off + 16 + 4..symtab_off + 16 + 8].try_into().unwrap());
+                assert_eq!(sym0_val & 1, 1, "ARM STT_FUNC st_value must have Thumb LSB set");
+            }
+
+            // Instruction-level execution checks via built-in MCU emulator
+            let mut mmio = emu_mcu::MmioBank::default();
+            assert_eq!(emu_mcu::emu_exec_i32(&res, "fib", &[20], &mut mmio).unwrap(), 6765);
+            assert_eq!(emu_mcu::emu_exec_i32(&res, "fib_rec", &[10], &mut mmio).unwrap(), 55);
+
+            // Virtual STM32 GPIOA_ODR MMIO read/write verification (32-bit & 16-bit!)
+            mmio.regs.insert(0x4002_0000, 0x0000_00A0);
+            let out = emu_mcu::emu_exec_i32(&res, "mmio_rw", &[0x4002_0000u32 as i32, 0x0000_1205], &mut mmio).unwrap();
+            assert_eq!(out, 0x12A5);
+            assert_eq!(mmio.regs.get(&0x4002_0000).copied().unwrap(), 0x12A5);
+            assert!(mmio.writes.iter().any(|&(a, v, w)| a == 0x4002_0004 && v == 0x12A5 && w == 2));
+
+            let x = 0xDEAD_BEEFu32;
+            let expected = (((x >> 5) ^ x.rotate_right(7)) as i32) % 97;
+            assert_eq!(emu_mcu::emu_exec_i32(&res, "bitops", &[x as i32, 97], &mut mmio).unwrap(), expected);
         }
     }
 }

@@ -5,10 +5,12 @@ mod wrapper;
 
 use std::path::{Path, PathBuf};
 use std::time::Instant;
-use gpurustc_codegen::{codegen_module_cpu, optimize_mir_module, write_coff_x64, write_elf64_x86_64};
+use gpurustc_codegen::{
+    codegen_module_cpu, optimize_mir_module_with_level, strip_64bit_norm_for_mcu, write_object_file,
+};
 use gpurustc_cuda::{ActiveGpuBackend, GpuBackend, GpuCompilerPool};
 use gpurustc_frontend::Parser;
-use gpurustc_ir::{CodegenResult, MirModule, TargetAbi};
+use gpurustc_ir::{CodegenResult, MirModule, OptLevel, TargetAbi};
 use gpurustc_lexer::{dfa_monoid_scan_states, tokens_from_states};
 
 pub(crate) fn find_cuda_kernel_binary() -> Option<PathBuf> {
@@ -156,11 +158,12 @@ fn compile_bytes_with_pool(
     backend: &str,
     pool: Option<&GpuCompilerPool>,
     abi: TargetAbi,
-    optimize: bool,
+    opt_level: OptLevel,
 ) -> Result<(CodegenResult, String, f64, f64, f64), String> {
-    // Fast path: 100% VRAM-resident GPU E2E pipeline (DFA + brace spans + k_parse_fns_gpu + k_mir_to_x86_64_small)
-    // with zero MIR host roundtrip. Automatically falls back if any function uses unsupported syntax.
-    if backend != "verify" {
+    // Fast path: 100% VRAM-resident GPU E2E pipeline (DFA + brace spans + k_parse_fns_gpu + k_mir_to_*)
+    // with zero MIR host roundtrip. Automatically falls back if any function uses unsupported syntax
+    // or when opt_level == O0 or abi requires CPU-side patching.
+    if backend != "verify" && opt_level != OptLevel::O0 {
         if let Some(p) = pool {
             if let Ok(Some((res, lex_ms, parse_ms, cg_ms))) =
                 p.compile_source_multi_gpu_e2e(src, abi)
@@ -182,9 +185,7 @@ fn compile_bytes_with_pool(
                     let lex_ms = t0.elapsed().as_secs_f64() * 1000.0;
                     let t1 = Instant::now();
                     let mut module = gpurustc_frontend::parse_source_from_fn_spans(src, &spans)?;
-                    if optimize {
-                        optimize_mir_module(&mut module);
-                    }
+                    optimize_mir_module_with_level(&mut module, opt_level);
                     let parse_ms = t1.elapsed().as_secs_f64() * 1000.0;
                     (module, lex_ms, parse_ms)
                 } else {
@@ -193,9 +194,7 @@ fn compile_bytes_with_pool(
                     let lex_ms = t0.elapsed().as_secs_f64() * 1000.0;
                     let t1 = Instant::now();
                     let mut module = Parser::new(src, &toks).parse_module()?;
-                    if optimize {
-                        optimize_mir_module(&mut module);
-                    }
+                    optimize_mir_module_with_level(&mut module, opt_level);
                     let parse_ms = t1.elapsed().as_secs_f64() * 1000.0;
                     (module, lex_ms, parse_ms)
                 }
@@ -205,9 +204,7 @@ fn compile_bytes_with_pool(
                 let lex_ms = t0.elapsed().as_secs_f64() * 1000.0;
                 let t1 = Instant::now();
                 let mut module = Parser::new(src, &toks).parse_module()?;
-                if optimize {
-                    optimize_mir_module(&mut module);
-                }
+                optimize_mir_module_with_level(&mut module, opt_level);
                 let parse_ms = t1.elapsed().as_secs_f64() * 1000.0;
                 (module, lex_ms, parse_ms)
             }
@@ -222,9 +219,7 @@ fn compile_bytes_with_pool(
             let lex_ms = t0.elapsed().as_secs_f64() * 1000.0;
             let t1 = Instant::now();
             let mut module = Parser::new(src, &toks).parse_module()?;
-            if optimize {
-                optimize_mir_module(&mut module);
-            }
+            optimize_mir_module_with_level(&mut module, opt_level);
             let parse_ms = t1.elapsed().as_secs_f64() * 1000.0;
             (module, lex_ms, parse_ms)
         }
@@ -235,9 +230,7 @@ fn compile_bytes_with_pool(
         let lex_ms = t0.elapsed().as_secs_f64() * 1000.0;
         let t1 = Instant::now();
         let mut module = Parser::new(src, &toks).parse_module()?;
-        if optimize {
-            optimize_mir_module(&mut module);
-        }
+        optimize_mir_module_with_level(&mut module, opt_level);
         let parse_ms = t1.elapsed().as_secs_f64() * 1000.0;
         (module, lex_ms, parse_ms)
     };
@@ -268,10 +261,10 @@ fn compile_bytes(
     gpu_spec: &str,
     gpu_backend: &str,
     abi: TargetAbi,
-    optimize: bool,
+    opt_level: OptLevel,
 ) -> Result<(CodegenResult, String, f64, f64, f64), String> {
     let pool = init_gpu_for_backend(backend, gpu_spec, gpu_backend)?;
-    compile_bytes_with_pool(src, backend, pool.as_ref(), abi, optimize)
+    compile_bytes_with_pool(src, backend, pool.as_ref(), abi, opt_level)
 }
 
 fn generate_bench_source(num_funcs: usize) -> String {
@@ -1060,12 +1053,12 @@ fn collect_rs_files(dir: &Path, out: &mut Vec<PathBuf>) -> Result<(), String> {
 fn print_usage() {
     eprintln!("gpurustc v1.2.0 — GPU-Accelerated Rust Compiler (NVIDIA CUDA + AMD HIP)");
     eprintln!("Usage:");
-    eprintln!("  gpurustc compile <file.rs> -o <out.obj> [--emit coff|elf] [--backend auto|gpu|cuda|hip|cpu|verify] [--gpu-backend auto|cuda|hip] [--gpus auto|all|0|0,1] [--no-opt]");
-    eprintln!("  gpurustc run <file.rs> --fn <name> [--arg <i64> ...] [--backend auto|gpu|cuda|hip|cpu|verify] [--gpu-backend auto|cuda|hip] [--gpus auto|all|0|0,1] [--no-opt]");
-    eprintln!("  gpurustc bench-exec <file.rs> --fn <name> [--arg <i64> ...] [--iters 1000] [--backend auto|gpu|cuda|hip|cpu|verify] [--gpu-backend auto|cuda|hip] [--gpus auto|all|0|0,1] [--no-opt]");
-    eprintln!("  gpurustc bench [--funcs 10000] [--backend auto|gpu|cuda|hip|cpu|verify] [--gpu-backend auto|cuda|hip] [--gpus auto|all|0|0,1] [--dump-src <path.rs>] [--compare-rustc] [--verify-exec] [--no-opt]");
+    eprintln!("  gpurustc compile <file.rs> -o <out.obj|out.o> [--emit coff|elf|riscv32imac|thumbv7em] [--target win64|sysv|riscv32imac|thumbv7em] [--opt-level 0|1|2] [--backend auto|gpu|cuda|hip|cpu|verify] [--gpu-backend auto|cuda|hip] [--gpus auto|all|0|0,1] [--no-opt]");
+    eprintln!("  gpurustc run <file.rs> --fn <name> [--arg <i64> ...] [--opt-level 0|1|2] [--backend auto|gpu|cuda|hip|cpu|verify] [--gpu-backend auto|cuda|hip] [--gpus auto|all|0|0,1] [--no-opt]");
+    eprintln!("  gpurustc bench-exec <file.rs> --fn <name> [--arg <i64> ...] [--iters 1000] [--opt-level 0|1|2] [--backend auto|gpu|cuda|hip|cpu|verify] [--gpu-backend auto|cuda|hip] [--gpus auto|all|0|0,1] [--no-opt]");
+    eprintln!("  gpurustc bench [--funcs 10000] [--target win64|sysv|riscv32imac|thumbv7em] [--opt-level 0|1|2] [--backend auto|gpu|cuda|hip|cpu|verify] [--gpu-backend auto|cuda|hip] [--gpus auto|all|0|0,1] [--dump-src <path.rs>] [--compare-rustc] [--verify-exec] [--no-opt]");
     eprintln!("  gpurustc corpus <dir> [--backend auto|gpu|cuda|hip|cpu|verify] [--gpu-backend auto|cuda|hip] [--gpus auto|all|0|0,1]");
-    eprintln!("  gpurustc mir-compile <file.mir> [--fn <name> --arg <i64> ...] [-o <out.obj>] [--emit coff|elf] [--backend auto|gpu|cuda|hip|cpu|verify] [--gpu-backend auto|cuda|hip] [--gpus auto|all|0|0,1] [--no-opt]");
+    eprintln!("  gpurustc mir-compile <file.mir> [--fn <name> --arg <i64> ...] [-o <out.obj|out.o>] [--emit coff|elf|riscv32imac|thumbv7em] [--target win64|sysv|riscv32imac|thumbv7em] [--opt-level 0|1|2] [--backend auto|gpu|cuda|hip|cpu|verify] [--gpu-backend auto|cuda|hip] [--gpus auto|all|0|0,1] [--no-opt]");
     eprintln!("  gpurustc doctor");
     eprintln!("  gpurustc cargo-stats <summary.ndjson>");
     eprintln!("  gpurustc daemon start|status|stop [--background] [--gpus auto|all|0,1] [--gpu-backend auto|cuda|hip] [--cache-mb auto|N] [--idle-secs 600]");
@@ -1103,6 +1096,11 @@ fn main() {
         .map(|s| s.trim().to_string())
         .filter(|s| !s.is_empty())
         .unwrap_or_else(|| "auto".to_string());
+    let mut opt_level = std::env::var("GPURUSTC_OPT_LEVEL")
+        .ok()
+        .and_then(|v| OptLevel::parse(&v).ok())
+        .unwrap_or(OptLevel::O2);
+    let mut target_override: Option<TargetAbi> = None;
     let mut gi = 2;
     while gi < args.len() {
         if args[gi] == "--backend" && gi + 1 < args.len() {
@@ -1123,11 +1121,37 @@ fn main() {
         } else if let Some(rest) = args[gi].strip_prefix("--gpus=") {
             gpu_spec = rest.to_string();
             gi += 1;
+        } else if args[gi] == "--opt-level" && gi + 1 < args.len() {
+            opt_level = OptLevel::parse(&args[gi + 1]).unwrap_or_else(|e| {
+                eprintln!("ERROR: {e}");
+                std::process::exit(1);
+            });
+            gi += 2;
+        } else if let Some(rest) = args[gi].strip_prefix("--opt-level=") {
+            opt_level = OptLevel::parse(rest).unwrap_or_else(|e| {
+                eprintln!("ERROR: {e}");
+                std::process::exit(1);
+            });
+            gi += 1;
+        } else if args[gi] == "--target" && gi + 1 < args.len() {
+            target_override = Some(TargetAbi::from_target_triple(&args[gi + 1]).unwrap_or_else(|| {
+                eprintln!("ERROR: unsupported --target '{}'", args[gi + 1]);
+                std::process::exit(1);
+            }));
+            gi += 2;
+        } else if let Some(rest) = args[gi].strip_prefix("--target=") {
+            target_override = Some(TargetAbi::from_target_triple(rest).unwrap_or_else(|| {
+                eprintln!("ERROR: unsupported --target '{rest}'");
+                std::process::exit(1);
+            }));
+            gi += 1;
         } else {
             gi += 1;
         }
     }
-    let optimize = !args.iter().any(|a| a == "--no-opt");
+    if args.iter().any(|a| a == "--no-opt") {
+        opt_level = OptLevel::O0;
+    }
 
     match args[1].as_str() {
         "doctor" => {
@@ -1163,28 +1187,35 @@ fn main() {
                     emit_fmt = w[1].to_lowercase();
                 }
             }
-            let abi = match emit_fmt.as_str() {
-                "coff" => TargetAbi::Win64,
-                "elf" => TargetAbi::SysV,
-                other => {
-                    eprintln!("ERROR: unsupported --emit format '{other}' (expected 'coff' or 'elf')");
-                    std::process::exit(1);
+            let abi = if let Some(t) = target_override {
+                t
+            } else {
+                match emit_fmt.as_str() {
+                    "coff" => TargetAbi::Win64,
+                    "elf" => TargetAbi::SysV,
+                    "riscv32" | "rv32" | "riscv32imac" => TargetAbi::Riscv32Imac,
+                    "thumb" | "thumbv7m" | "thumbv7em" | "cortex-m" => TargetAbi::Thumbv7em,
+                    other => {
+                        eprintln!("ERROR: unsupported --emit format '{other}' (expected 'coff', 'elf', 'riscv32imac', or 'thumbv7em')");
+                        std::process::exit(1);
+                    }
                 }
             };
             let src = std::fs::read(input).expect("read input");
             let (res, label, lex_ms, parse_ms, cg_ms) =
-                compile_bytes(&src, &backend, &gpu_spec, &gpu_backend, abi, optimize).unwrap_or_else(|e| {
+                compile_bytes(&src, &backend, &gpu_spec, &gpu_backend, abi, opt_level).unwrap_or_else(|e| {
                     eprintln!("ERROR: {e}");
                     std::process::exit(1);
                 });
-            let obj = match emit_fmt.as_str() {
-                "coff" => write_coff_x64(&res),
-                "elf" => write_elf64_x86_64(&res),
-                _ => unreachable!(),
-            };
+            let obj = write_object_file(&res).unwrap_or_else(|e| {
+                eprintln!("ERROR: {e}");
+                std::process::exit(1);
+            });
             std::fs::write(&out_path, &obj).expect("write obj");
             println!(
-                "[gpurustc] {label} | emit={emit_fmt} | {} funcs -> {} ({} B .text, {} B obj) | lex={lex_ms:.2}ms parse={parse_ms:.2}ms codegen={cg_ms:.2}ms",
+                "[gpurustc] {label} | target={} | opt=O{} | {} funcs -> {} ({} B .text, {} B obj) | lex={lex_ms:.2}ms parse={parse_ms:.2}ms codegen={cg_ms:.2}ms",
+                abi.short_name(),
+                opt_level as u8,
                 res.func_names.len(),
                 out_path.display(),
                 res.code.len(),
@@ -1222,7 +1253,7 @@ fn main() {
             }
             let src = std::fs::read(input).expect("read input");
             let (res, label, lex_ms, parse_ms, cg_ms) =
-                compile_bytes(&src, &backend, &gpu_spec, &gpu_backend, TargetAbi::host_default(), optimize)
+                compile_bytes(&src, &backend, &gpu_spec, &gpu_backend, TargetAbi::host_default(), opt_level)
                     .unwrap_or_else(|e| {
                         eprintln!("ERROR: {e}");
                         std::process::exit(1);
@@ -1279,7 +1310,7 @@ fn main() {
             }
             let src = std::fs::read(input).expect("read input");
             let (res, label, lex_ms, parse_ms, cg_ms) =
-                compile_bytes(&src, &backend, &gpu_spec, &gpu_backend, TargetAbi::host_default(), optimize)
+                compile_bytes(&src, &backend, &gpu_spec, &gpu_backend, TargetAbi::host_default(), opt_level)
                     .unwrap_or_else(|e| {
                         eprintln!("ERROR: {e}");
                         std::process::exit(1);
@@ -1336,12 +1367,13 @@ fn main() {
                 std::process::exit(1);
             });
             let gpu_count = pool.as_ref().map(|p| p.device_count()).unwrap_or(0);
+            let bench_abi = target_override.unwrap_or_else(TargetAbi::host_default);
             let (res, label, lex_ms, parse_ms, cg_ms) = compile_bytes_with_pool(
                 src.as_bytes(),
                 &backend,
                 pool.as_ref(),
-                TargetAbi::host_default(),
-                optimize,
+                bench_abi,
+                opt_level,
             )
             .unwrap_or_else(|e| {
                 eprintln!("ERROR: {e}");
@@ -1367,16 +1399,36 @@ fn main() {
                 "  total={total_ms:.2} ms | throughput={kloc_s:.1} kLOC/s ({mb_s:.2} MB/s)"
             );
             println!(
-                "  breakdown: lex={lex_ms:.2} ms ({lex_pct:.1}%) | parse={parse_ms:.2} ms ({parse_pct:.1}%) | x86-64 codegen={cg_ms:.2} ms ({cg_pct:.1}%, {cg_mb_s:.2} MB/s out)"
+                "  breakdown: lex={lex_ms:.2} ms ({lex_pct:.1}%) | parse={parse_ms:.2} ms ({parse_pct:.1}%) | {} codegen={cg_ms:.2} ms ({cg_pct:.1}%, {cg_mb_s:.2} MB/s out)",
+                bench_abi.short_name()
             );
             println!(
-                "  emitted x86-64 machine code: {} bytes across {} functions",
+                "  emitted {} machine code: {} bytes across {} functions",
+                bench_abi.short_name(),
                 res.code.len(),
                 res.metas.len()
             );
 
             if verify_exec {
-                if let Err(e) = verify_bench_execution(&res, num_funcs, gpu_count) {
+                if bench_abi.is_mcu() {
+                    let mut mmio = gpurustc_codegen::emu_mcu::MmioBank::default();
+                    for idx in sample_bench_indices(num_funcs) {
+                        let fname = format!("f_{idx}");
+                        for &(a, b) in &[(0i64, 0i64), (7, 13), (42, 99)] {
+                            let got = gpurustc_codegen::emu_mcu::emu_exec_i32(&res, &fname, &[a as i32, b as i32], &mut mmio)
+                                .unwrap_or_else(|e| {
+                                    eprintln!("ERROR (MCU --verify-exec {fname}): {e}");
+                                    std::process::exit(1);
+                                });
+                            let exp = expected_bench_val(idx, a, b) as i32;
+                            if got != exp {
+                                eprintln!("ERROR (MCU --verify-exec): {fname}({a},{b}) got {got}, expected {exp}");
+                                std::process::exit(1);
+                            }
+                        }
+                    }
+                    println!("  [VERIFY-MCU-EMU] PASS ({}, 8 sample fns x 3 inputs)", bench_abi.short_name());
+                } else if let Err(e) = verify_bench_execution(&res, num_funcs, gpu_count) {
                     eprintln!("ERROR (--verify-exec): {e}");
                     std::process::exit(1);
                 }
@@ -1387,7 +1439,7 @@ fn main() {
                     if p.device_count() > 1 {
                         match p.compile_source_multi_gpu_e2e(
                             src.as_bytes(),
-                            TargetAbi::host_default(),
+                            bench_abi,
                         ) {
                             Ok(Some((e2e_res, e2e_lex_ms, e2e_parse_ms, e2e_cg_ms))) => {
                                 println!(
@@ -1749,12 +1801,16 @@ fn main() {
                 }
             }
 
-            let abi = if out_path.is_some() {
+            let abi = if let Some(t) = target_override {
+                t
+            } else if out_path.is_some() {
                 match emit_fmt.as_str() {
                     "coff" => TargetAbi::Win64,
                     "elf" => TargetAbi::SysV,
+                    "riscv32" | "rv32" | "riscv32imac" => TargetAbi::Riscv32Imac,
+                    "thumb" | "thumbv7m" | "thumbv7em" | "cortex-m" => TargetAbi::Thumbv7em,
                     other => {
-                        eprintln!("ERROR: unsupported --emit format '{other}' (expected 'coff' or 'elf')");
+                        eprintln!("ERROR: unsupported --emit format '{other}' (expected 'coff', 'elf', 'riscv32imac', or 'thumbv7em')");
                         std::process::exit(1);
                     }
                 }
@@ -1772,8 +1828,9 @@ fn main() {
                 eprintln!("MIR PARSE ERROR: {e}");
                 std::process::exit(1);
             });
-            if optimize {
-                optimize_mir_module(&mut module);
+            optimize_mir_module_with_level(&mut module, opt_level);
+            if abi.is_mcu() && opt_level != OptLevel::O0 {
+                strip_64bit_norm_for_mcu(&mut module);
             }
             let parse_ms = t_parse.elapsed().as_secs_f64() * 1000.0;
 
@@ -1785,14 +1842,15 @@ fn main() {
                 });
 
             if let Some(ref out_p) = out_path {
-                let obj = match emit_fmt.as_str() {
-                    "coff" => write_coff_x64(&res),
-                    "elf" => write_elf64_x86_64(&res),
-                    _ => unreachable!(),
-                };
+                let obj = write_object_file(&res).unwrap_or_else(|e| {
+                    eprintln!("OBJECT EMIT ERROR: {e}");
+                    std::process::exit(1);
+                });
                 std::fs::write(out_p, &obj).expect("write obj");
                 println!(
-                    "[gpurustc MIR] {label} | emit={emit_fmt} | {} funcs -> {} ({} B .text, {} B obj) | mir_parse={parse_ms:.2}ms codegen={cg_ms:.2}ms",
+                    "[gpurustc MIR] {label} | target={} | opt=O{} | {} funcs -> {} ({} B .text, {} B obj) | mir_parse={parse_ms:.2}ms codegen={cg_ms:.2}ms",
+                    abi.short_name(),
+                    opt_level as u8,
                     res.func_names.len(),
                     out_p.display(),
                     res.code.len(),
@@ -1940,7 +1998,7 @@ mod tests {
         let num_funcs = 16usize;
         let src = generate_bench_source(num_funcs);
         let (res, label, _, _, _) =
-            compile_bytes(src.as_bytes(), "cpu", "auto", "auto", TargetAbi::host_default(), true)
+            compile_bytes(src.as_bytes(), "cpu", "auto", "auto", TargetAbi::host_default(), OptLevel::O2)
                 .expect("CPU compile of bench source");
         assert_eq!(label, "CPU-oracle");
         verify_bench_execution(&res, num_funcs, 0).expect("bench exec oracle verify");

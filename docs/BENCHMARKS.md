@@ -29,7 +29,46 @@ End-to-end compile throughput (`gpurustc bench`, 9 LOC/function synthetic crate,
 | `v1.1.0` | **60.32M LOC/s** (`1,091.8 MB/s`) | 100K funcs (`14.92 ms` on 2× GPU) / 500K funcs / 4.5M LOC (`77.48 ms`, `58.08M LOC/s`) | Multi-GPU `GpuCompilerPool` (`--gpus auto\|all\|0,1`), `--verify-exec` Win64 JIT runtime parity across all GPUs, crate-hash GPU routing in `RUSTC_WRAPPER`, **148.83M LOC/s** (`47.7×` vs Ryzen 9 7950X) on **3.34M LOC** 9-project mega-corpus |
 | `v1.2.0` | **76.09M LOC/s** (`1,384.5 MB/s`) | 100K funcs (`13.76 ms` PTX / `14.61 ms` fatbin on 2× 3090) / 500K funcs (`59.14 ms` PTX / `60.91 ms` fatbin) | **Dual NVIDIA CUDA + AMD HIP/ROCm backend**, native Linux SysV x86-64 W^X JIT, Wave 4 32-bit coalesced 64-bit DFA + fused corpus/brace kernels (`-50%` corpus VRAM), AMDGPU zero-scratch LDS MIR optimizer (`141 → 32 VGPR`), async streams + batched D2H overlapped with parallel CPU name extraction. Verified live on **5 GPUs** (RX 7800 XT, RX 9070 XT, RX 7900 XTX, RTX 5090 `949.8×` vs `-O3`, 2× RTX 3090) |
 | **Wave 5A** (`00b43d4`) | **`111.68M LOC/s`** (**`2,033.2 MB/s`**) | `1M` funcs / `9.0M LOC` (**`80.59 ms`** on 2× 3090) / `500K` (**`46.30 ms`** 2×, **`53.76 ms`** 1×) | Adaptive host RAM budget (`ram_budget.rs`), `+12.5%` VRAM scratch headroom, `12 MiB` CUDA auto-chunking (`> 24 MiB`, keeps L2/TLB & driver DMA ring hot), parallel 16-thread direct-buffer corpus loader (`ruff` CLI **`-19.3%..-20.5%`**), opt-in `HostRegister` & 2-stream pipeline (`8/8 PASS`) |
-| **Wave 5B** (`main`) | **`110.07M LOC/s`** (**`2,003.9 MB/s`**) | `100K` (**`12.98 ms`** 2×, **`17.57 ms`** 1×) / `500K` (**`45.55 ms`** 2×) / `12-crate` wrap (**`2.41 s`** vs `3.41 s`) | Warm persistent GPU daemon (`gpurustc daemon start\|status\|stop`, detached Windows `CreateProcessW` `bInheritHandles=FALSE`), adaptive LRU RAM codegen cache (`min(10% free RAM, 2 GiB)`), tiny-crate CPU router, **`5.9×` smaller `.gpurustc.obj`**, exact single-shot alloc fix (`100K` regression removed), **`1,200/1,200` COFF symbol byte parity** |
+| **Wave 5B** (`a1f23cd`) | **`110.07M LOC/s`** (**`2,003.9 MB/s`**) | `100K` (**`12.98 ms`** 2×, **`17.57 ms`** 1×) / `500K` (**`45.55 ms`** 2×) / `12-crate` wrap (**`2.41 s`** vs `3.41 s`) | Warm persistent GPU daemon (`gpurustc daemon start\|status\|stop`, detached Windows `CreateProcessW` `bInheritHandles=FALSE`), adaptive LRU RAM codegen cache (`min(10% free RAM, 2 GiB)`), tiny-crate CPU router, **`5.9×` smaller `.gpurustc.obj`**, exact single-shot alloc fix (`100K` regression removed), **`1,200/1,200` COFF symbol byte parity** |
+| **Wave 6 + Wave 7** (`main`) | **`125.07M LOC/s`** (**`2,277.2 MB/s`**) | `1M` funcs / `9.0M LOC`: x86-64 **`71.96 ms`** (`125.1M`) / RV32IMAC **`84.61 ms`** (`106.4M`) / Thumb-2 **`88.34 ms`** (`101.9M`) on 2× 3090 | `-O2`-tier MIR optimizer (leaf inlining, pow2 `Div`/`Rem`, `Rotr32`, CSE/GVN, CFG simplify, MMIO-safe LICM), leaf FP omission + 3-op `LEA` (`1M` output `96 → 80 MB`, **`+13.6%`** vs W5B), `1.51×–3.50×` faster runtime vs `rustc -O0`; embedded **RISC-V `RV32IMAC` & ARM Cortex-M `Thumb-2`** GPU kernels + ELF32 `.o` (`rust-lld` `EXIT=0`) + MCU emulator (`81/81` tests) |
+
+### Wave 6 & Wave 7 — `-O2` Optimizer, x86-64 Peepholes & Embedded MCU Targets (`2× RTX 3090`, `CUDA_CACHE_DISABLE=1`)
+
+Measured live on `epyc-windows` (`2× NVIDIA GeForce RTX 3090`, bare-metal Windows, `CUDA_CACHE_DISABLE=1`, locked via `C:\Temp\epyc_gpu_bench.lock`, `LOCK_RELEASED=OK`).
+
+#### Multi-ISA GPU Throughput & Parity (`100K` / `500K` / `1M` Funcs, 100% VRAM E2E)
+
+| Target ISA | `10K` `--backend verify` | `100K` `1× / 2×` GPU | `500K` `1× / 2×` GPU | `1M` (`9.0M LOC`) `1×` GPU | `1M` (`9.0M LOC`) `2×` GPU (Code Out) |
+| --- | --- | ---: | ---: | ---: | ---: |
+| **`win64` (x86-64, W6)** | **PASS (`8/8`)** | `17.24 / 12.47 ms` (`52.2M / 72.2M`) | `51.60 / 41.34 ms` (`87.2M / 108.9M`) | `94.93 ms` (`94.81M`) | **`71.96 ms` (`125.07M`, `2,277.15 MB/s`, `80 MB`)** |
+| **`riscv32imac` (RV32IMAC)** | **`[VERIFY-MCU-EMU] PASS`** | `28.63 / 23.67 ms` (`31.4M / 38.0M`) | `64.22 / 64.32 ms` (`70.1M / 70.0M`) | `110.78 ms` (`81.24M`) | **`84.61 ms` (`106.37M`, `1,936.61 MB/s`, `80 MB`)** |
+| **`thumbv7em` (Thumb-2)** | **`[VERIFY-MCU-EMU] PASS`** | `28.02 / 23.35 ms` (`32.1M / 38.5M`) | `64.18 / 53.32 ms` (`70.1M / 84.4M`) | `110.76 ms` (`81.26M`) | **`88.34 ms` (`101.88M`, `1,854.83 MB/s`, `96 MB`)** |
+
+Leaf frame-pointer omission (`!has_call && n_spills == 0`) and 3-operand `LEA` peepholes (`*3`/`*5`/`*9`, `r12`/`r13` SIB/disp8 rules) shrank `1M` x86-64 emitted code from `96 MB` to **`80 MB`**, improving `1M` `2× RTX 3090` throughput by **`+13.6%`** over Wave 5B (`81.77 ms` → **`71.96 ms`**). Both MCU backends (`k_mir_to_riscv32` and `k_mir_to_thumbv7m`) achieved GPU↔CPU byte-exact parity and passed instruction-level RV32IMAC/Thumb-2 emulation (`8` sample funcs × `3` inputs).
+
+#### Wave 6 Runtime Benchmarks (`gpurustc -O0/-O1/-O2` vs `rustc -O0/-O1/-O2/-O3`, RTX 3090 JIT)
+
+All outputs verified bit-exact vs `rustc` (`dct_energy_4x4=472`, `sad_4x4=1004`, `bench_hash=-5720842180902144626`, `fib(30)=832040`):
+
+| Kernel | `gpurustc -O0` | `gpurustc -O1` | `gpurustc -O2` | Code Size (`-O0 → -O1/-O2`) | `rustc -O0` | `rustc -O1 / -O2 / -O3` | Best `gpurustc` vs `rustc -O0` |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| **`dct_energy_4x4`** (`200K` iters) | `0.051 us` | **`0.046 us`** | `0.049 us` | `28,704 → 25,584 B` (`-10.9%`) | `0.088 us` | `0.035 / 0.031 / 0.022 us` | **`1.91×` faster** (`-O1`) |
+| **`sad_4x4`** (`200K` iters) | `0.027 us` | **`0.026 us`** | `0.028 us` | `28,704 → 25,584 B` (`-10.9%`) | `0.086 us` | `0.012 / 0.012 / 0.010 us` | **`3.31×` faster** (`-O1`) |
+| **`bench_hash`** (`sha256_mix`, `20K`) | **`4.979 us`** | `4.982 us` | `5.351 us`\* | `15,616 → 14,176 B` (`-9.2%`) | `7.517 us` | `3.553 / 3.558 / 3.482 us` | **`1.51×` faster** (`-O1`) |
+| **`fib(30)`** (`200K` iters) | **`0.008 us`** | **`0.008 us`** | **`0.008 us`** | `1,632 → 128 B` (VRAM E2E) | `0.028 us` | `0.003 / 0.003 / 0.003 us` | **`3.50×` faster** (`-O1`/`-O2`) |
+
+_\*On the 64-round `sha256_mix` loop, `-O2` LICM hoists loop-invariant constants across the loop body, slightly increasing live register pressure against the simple allocator (`5.351` vs `-O1` `4.982 us/iter`). Code size shrinks `-9.2%`–`-10.9%` at both `-O1` and `-O2`._
+
+#### Wave 7 Embedded MCU Firmware Comparison (`examples/mcu_firmware.rs` & Real HAL Crates)
+
+| Workload / Target | `gpurustc -O2` | `rustc -O0` | `rustc -O2` | `rustc -Os` | Notes / `rust-lld` Link |
+| --- | ---: | ---: | ---: | ---: | --- |
+| **`examples/mcu_firmware.rs` — RV32IMAC** (5 funcs) | **`518 B`** (`0 B .rodata`) | `1,630 B` (`3.15×` larger) | `1,144 B` (`120 B .text` + `1,024 B` CRC32 LUT)\* | `128 B` | `rust-lld -flavor gnu` **`EXIT=0`** |
+| **`examples/mcu_firmware.rs` — Thumb-2** (5 funcs) | **`592 B`** (`0 B .rodata`) | `1,578 B` (`2.67×` larger) | `1,230 B` (`166 B .text` + `1,024 B` CRC32 LUT)\* | `174 B` | `rust-lld -flavor gnu` **`EXIT=0`** |
+| **`stm32f4xx-hal`** (`thumbv7em-none-eabihf`, `stm32f405` dev) | **`910` real funcs** (`31,715 B` `.text`, `176,105 B` `.o`, `113.16 ms`) | `19.58 s` stock `rustc` vs `21.30 s` wrapped | — | release `--example blinky` (`stm32f401`): `12.87 s`, `688 B` Flash / `4 B` RAM | `stm32f4.gpurustc.o` (`679` funcs, `24,506 B` w/ align) & `stm32f4xx_hal.gpurustc.o` (`92` funcs, `3,458 B`): **`rust-lld EXIT=0`** |
+| **`rust-embedded/riscv`** (`-p riscv`, `riscv32imac-unknown-none-elf`) | dev `34` funcs (`476 B`, `22.21 ms`); rel **`59` funcs** (`riscv` `58`/`484 B` + `embedded_hal` `1`/`16 B`, `6,512 B` `.o`, `24.31 ms`) | dev `4.58 s` stock vs `6.44 s` wrapped; rel `2.68 s` vs `5.05 s` | — | — | `riscv.gpurustc.o` (`33` funcs, `510 B`): **`rust-lld EXIT=0`** |
+
+_\*LLVM auto-recognizes the CRC32 loop in `examples/mcu_firmware.rs` at `-O2` and emits a `1,024 B` `.rodata..L.crctable` lookup table counted in `llvm-size` `text`; pure `.text` is `120 B` (RV32) / `166 B` (Thumb-2) vs `gpurustc -O2` `518 B` / `592 B` (`0 B` `.rodata`). Per-function `llvm-objdump -t` (RV32 / Thumb-2, `gpurustc -O2` vs `rustc -Os`): `pid_step_q8` `96/22 B` · `106/22 B`, `crc32_step` `218/26+1024/34 B` · `252/26+1024/38 B`, `gpio_set_mask` `32/16 B` · `46/18 B`, `adc_clamp_scale` `56/26 B` · `68/22 B`, `fib_mcu` `114/30 B` · `116/78/34 B`. **Known minor gap:** CPU `thumbv7m.rs` hoists entry-block `Param` (`r0..r3`) captures into the prologue to prevent `r1` clobbering on unstripped `-O0` `rustc` MIR; GPU `k_mir_to_thumbv7m` does not yet mirror that hoist (unaffected after `strip_64bit_norm_for_mcu` and on `gpurustc-frontend`, where all `Param`s are consecutive at entry)._
 
 ### Wave 5B — Warm GPU Daemon & Adaptive RAM LRU Cache (`2× RTX 3090`, 12 Real `rustc` Crates, 1,200 Funcs)
 

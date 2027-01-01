@@ -18,7 +18,9 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use gpurustc_codegen::codegen_module_cpu;
 use gpurustc_cuda::ram_budget::{HostRamInfo, query_host_ram};
 use gpurustc_cuda::{ActiveGpuBackend, GpuBackend, GpuCompilerContext, GpuCompilerPool};
-use gpurustc_ir::{CodegenFuncMeta, CodegenResult, MirFuncHeader, MirInst, MirModule, MirOp, TargetAbi};
+use gpurustc_ir::{
+    CodegenFuncMeta, CodegenResult, MirFuncHeader, MirInst, MirModule, MirOp, OptLevel, TargetAbi,
+};
 
 use crate::{find_cuda_kernel_binary, find_hip_kernel_binary, verify_gpu_vs_cpu_codegen, wrapper};
 
@@ -31,6 +33,8 @@ const OP_CODEGEN_MIR: u8 = 3;
 const FLAG_VERIFY: u8 = 1 << 0;
 const FLAG_FORCE_GPU: u8 = 1 << 1;
 const FLAG_FORCE_CPU: u8 = 1 << 2;
+const FLAG_OPT_LEVEL_SHIFT: u8 = 3;
+const FLAG_OPT_LEVEL_MASK: u8 = 0b11 << FLAG_OPT_LEVEL_SHIFT;
 
 pub const CACHE_MODE_MISS: u8 = 0;
 pub const CACHE_MODE_FULL_HIT: u8 = 1;
@@ -458,11 +462,41 @@ impl RamCodegenCache {
     }
 }
 
+fn align_code_buf(code: &mut Vec<u8>, abi: TargetAbi) {
+    let align = abi.code_alignment();
+    if align == 16 {
+        let pad = (16 - (code.len() & 15)) & 15;
+        code.resize(code.len() + pad, 0xCC);
+    } else if abi.is_riscv32() {
+        while (code.len() & 3) != 0 {
+            code.extend_from_slice(&0x0001u16.to_le_bytes()); // c.nop
+        }
+    } else {
+        while (code.len() & 3) != 0 {
+            code.extend_from_slice(&0xBF00u16.to_le_bytes()); // thumb nop
+        }
+    }
+}
+
 /// Core reusable codegen + adaptive LRU cache execution (used by daemon & unit tests).
+#[cfg(test)]
 pub fn compile_module_with_cache<F>(
     cache: &Mutex<RamCodegenCache>,
     module: &MirModule,
     abi: TargetAbi,
+    mut compile_fn: F,
+) -> Result<(CodegenResult, String, f64, u8), String>
+where
+    F: FnMut(&MirModule) -> Result<(CodegenResult, String, f64), String>,
+{
+    compile_module_with_cache_opt(cache, module, abi, OptLevel::O2, &mut compile_fn)
+}
+
+pub fn compile_module_with_cache_opt<F>(
+    cache: &Mutex<RamCodegenCache>,
+    module: &MirModule,
+    abi: TargetAbi,
+    opt_level: OptLevel,
     mut compile_fn: F,
 ) -> Result<(CodegenResult, String, f64, u8), String>
 where
@@ -483,8 +517,11 @@ where
         ));
     }
 
+    let opt_salt = (opt_level as u64).wrapping_mul(0x9e37_79b9_7f4a_7c15);
     if module_has_calls(module) {
-        let key = hash_module_key(abi, &module.funcs, &module.insts);
+        let mut key = hash_module_key(abi, &module.funcs, &module.insts);
+        key.0 ^= opt_salt;
+        key.1 = splitmix64(key.1 ^ opt_salt);
         let t0 = Instant::now();
         if let Some((metas, code)) = cache.lock().unwrap_or_else(|e| e.into_inner()).get_module(key)
         {
@@ -520,7 +557,9 @@ where
         for (i, hdr) in module.funcs.iter().enumerate() {
             let s = hdr.inst_offset as usize;
             let e = s.saturating_add(hdr.inst_count as usize).min(module.insts.len());
-            let key = hash_func_key(abi, hdr, &module.insts[s..e]);
+            let mut key = hash_func_key(abi, hdr, &module.insts[s..e]);
+            key.0 ^= opt_salt;
+            key.1 = splitmix64(key.1 ^ opt_salt);
             keys.push(key);
             if let Some(hit) = c.get_func(key) {
                 cached_slots.push(Some(hit));
@@ -536,8 +575,7 @@ where
         let mut code = Vec::new();
         for (idx, slot) in cached_slots.into_iter().flatten().enumerate() {
             if idx > 0 {
-                let pad = (16 - (code.len() & 15)) & 15;
-                code.resize(code.len() + pad, 0xCC);
+                align_code_buf(&mut code, abi);
             }
             let mut m = slot.0;
             m.code_offset = code.len() as u32;
@@ -602,8 +640,7 @@ where
     let mut code = Vec::new();
     for (idx, slot) in cached_slots.into_iter().flatten().enumerate() {
         if idx > 0 {
-            let pad = (16 - (code.len() & 15)) & 15;
-            code.resize(code.len() + pad, 0xCC);
+            align_code_buf(&mut code, abi);
         }
         let mut m = slot.0;
         m.code_offset = code.len() as u32;
@@ -741,11 +778,9 @@ fn encode_codegen_req(
 
 fn decode_codegen_req(payload: &[u8]) -> Result<(String, MirModule, TargetAbi, u8), String> {
     let mut r = WireReader::new(payload);
-    let abi = match r.read_u8()? {
-        0 => TargetAbi::Win64,
-        1 => TargetAbi::SysV,
-        other => return Err(format!("invalid TargetAbi byte {other}")),
-    };
+    let abi_byte = r.read_u8()?;
+    let abi = TargetAbi::from_u32(abi_byte as u32)
+        .ok_or_else(|| format!("invalid TargetAbi byte {abi_byte}"))?;
     let flags = r.read_u8()?;
     let crate_name = r.read_str()?;
     let funcs: Vec<MirFuncHeader> = r.read_pod_vec()?;
@@ -912,10 +947,11 @@ impl DaemonState {
         let verify = (flags & FLAG_VERIFY) != 0;
         let force_gpu = (flags & FLAG_FORCE_GPU) != 0;
         let force_cpu = (flags & FLAG_FORCE_CPU) != 0;
+        let opt_level = OptLevel::from_u8((flags & FLAG_OPT_LEVEL_MASK) >> FLAG_OPT_LEVEL_SHIFT);
         self.total_funcs
             .fetch_add(module.funcs.len() as u64, Ordering::Relaxed);
 
-        let res = compile_module_with_cache(&self.cache, &module, abi, |sub| {
+        let res = compile_module_with_cache_opt(&self.cache, &module, abi, opt_level, |sub| {
             let use_cpu = force_cpu
                 || self.gpus.is_empty()
                 || (!force_gpu && !verify && sub.funcs.len() < self.cpu_threshold_funcs);
@@ -1338,6 +1374,7 @@ pub fn try_codegen_via_daemon(
     verify: bool,
     force_gpu: bool,
     force_cpu: bool,
+    opt_level: OptLevel,
 ) -> Option<(CodegenResult, String, f64, u8)> {
     let mode = daemon_client_mode();
     if mode == DaemonClientMode::Off {
@@ -1368,6 +1405,7 @@ pub fn try_codegen_via_daemon(
     if force_cpu {
         flags |= FLAG_FORCE_CPU;
     }
+    flags |= ((opt_level as u8) << FLAG_OPT_LEVEL_SHIFT) & FLAG_OPT_LEVEL_MASK;
     let req = encode_codegen_req(crate_name, module, abi, flags);
     send_frame(&mut stream, ep.token, OP_CODEGEN_MIR, &req).ok()?;
     let (_, op, resp) = recv_frame(&mut stream).ok()?;

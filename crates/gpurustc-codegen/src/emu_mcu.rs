@@ -1,0 +1,721 @@
+//! Deterministic instruction-level emulator for verifying emitted
+//! RISC-V `RV32IMAC` and ARM Cortex-M `Thumb-2` machine code bytes
+//! (including virtual MMIO peripheral register read/write tracking).
+
+use std::collections::BTreeMap;
+
+use gpurustc_ir::{CodegenResult, TargetAbi};
+
+const CODE_BASE: u32 = 0x0800_0000;
+const STACK_TOP: u32 = 0x2001_0000;
+const STACK_SIZE: usize = 64 * 1024;
+const SENTINEL_RET: u32 = 0xFFFF_FFFE;
+const MAX_STEPS: usize = 200_000;
+
+/// Virtual peripheral MMIO register bank for firmware verification.
+#[derive(Debug, Default, Clone)]
+pub struct MmioBank {
+    pub regs: BTreeMap<u32, u32>,
+    pub reads: Vec<(u32, u8)>,        // (addr, width_bytes)
+    pub writes: Vec<(u32, u32, u8)>,  // (addr, val, width_bytes)
+}
+
+impl MmioBank {
+    fn read_u8(&mut self, addr: u32) -> u8 {
+        self.reads.push((addr, 1));
+        let base = addr & !3;
+        let shift = (addr & 3) * 8;
+        ((self.regs.get(&base).copied().unwrap_or(0) >> shift) & 0xFF) as u8
+    }
+    fn read_u16(&mut self, addr: u32) -> u16 {
+        self.reads.push((addr, 2));
+        let base = addr & !3;
+        let shift = (addr & 2) * 8;
+        ((self.regs.get(&base).copied().unwrap_or(0) >> shift) & 0xFFFF) as u16
+    }
+    fn read_u32(&mut self, addr: u32) -> u32 {
+        self.reads.push((addr, 4));
+        self.regs.get(&addr).copied().unwrap_or(0)
+    }
+    fn write_u8(&mut self, addr: u32, val: u8) {
+        self.writes.push((addr, val as u32, 1));
+        let base = addr & !3;
+        let shift = (addr & 3) * 8;
+        let cur = self.regs.get(&base).copied().unwrap_or(0);
+        let mask = !(0xFFu32 << shift);
+        self.regs.insert(base, (cur & mask) | ((val as u32) << shift));
+    }
+    fn write_u16(&mut self, addr: u32, val: u16) {
+        self.writes.push((addr, val as u32, 2));
+        let base = addr & !3;
+        let shift = (addr & 2) * 8;
+        let cur = self.regs.get(&base).copied().unwrap_or(0);
+        let mask = !(0xFFFFu32 << shift);
+        self.regs.insert(base, (cur & mask) | ((val as u32) << shift));
+    }
+    fn write_u32(&mut self, addr: u32, val: u32) {
+        self.writes.push((addr, val, 4));
+        self.regs.insert(addr, val);
+    }
+}
+
+struct EmuMem<'a> {
+    code: &'a [u8],
+    stack: Vec<u8>,
+    mmio: &'a mut MmioBank,
+}
+
+impl<'a> EmuMem<'a> {
+    fn new(code: &'a [u8], mmio: &'a mut MmioBank) -> Self {
+        Self {
+            code,
+            stack: vec![0u8; STACK_SIZE],
+            mmio,
+        }
+    }
+
+    fn stack_off(addr: u32) -> Option<usize> {
+        let base = STACK_TOP - STACK_SIZE as u32;
+        if addr >= base && addr < STACK_TOP {
+            Some((addr - base) as usize)
+        } else {
+            None
+        }
+    }
+
+    fn fetch_u16(&self, pc: u32) -> Result<u16, String> {
+        let off = pc.wrapping_sub(CODE_BASE) as usize;
+        if off + 2 > self.code.len() {
+            return Err(format!("fetch_u16 out of bounds at pc=0x{pc:08x}"));
+        }
+        Ok(u16::from_le_bytes([self.code[off], self.code[off + 1]]))
+    }
+
+    fn fetch_u32(&self, pc: u32) -> Result<u32, String> {
+        let off = pc.wrapping_sub(CODE_BASE) as usize;
+        if off + 4 > self.code.len() {
+            return Err(format!("fetch_u32 out of bounds at pc=0x{pc:08x}"));
+        }
+        Ok(u32::from_le_bytes([
+            self.code[off],
+            self.code[off + 1],
+            self.code[off + 2],
+            self.code[off + 3],
+        ]))
+    }
+
+    fn load_u8(&mut self, addr: u32) -> u8 {
+        if let Some(off) = Self::stack_off(addr) {
+            self.stack[off]
+        } else {
+            self.mmio.read_u8(addr)
+        }
+    }
+
+    fn load_u16(&mut self, addr: u32) -> u16 {
+        if let Some(off) = Self::stack_off(addr) {
+            u16::from_le_bytes([self.stack[off], self.stack[off + 1]])
+        } else {
+            self.mmio.read_u16(addr)
+        }
+    }
+
+    fn load_u32(&mut self, addr: u32) -> u32 {
+        if let Some(off) = Self::stack_off(addr) {
+            u32::from_le_bytes([
+                self.stack[off],
+                self.stack[off + 1],
+                self.stack[off + 2],
+                self.stack[off + 3],
+            ])
+        } else {
+            self.mmio.read_u32(addr)
+        }
+    }
+
+    fn store_u8(&mut self, addr: u32, v: u8) {
+        if let Some(off) = Self::stack_off(addr) {
+            self.stack[off] = v;
+        } else {
+            self.mmio.write_u8(addr, v);
+        }
+    }
+
+    fn store_u16(&mut self, addr: u32, v: u16) {
+        if let Some(off) = Self::stack_off(addr) {
+            self.stack[off..off + 2].copy_from_slice(&v.to_le_bytes());
+        } else {
+            self.mmio.write_u16(addr, v);
+        }
+    }
+
+    fn store_u32(&mut self, addr: u32, v: u32) {
+        if let Some(off) = Self::stack_off(addr) {
+            self.stack[off..off + 4].copy_from_slice(&v.to_le_bytes());
+        } else {
+            self.mmio.write_u32(addr, v);
+        }
+    }
+}
+
+/// Execute emitted RV32IMAC or Thumb-2 machine code in memory against `mmio`.
+pub fn emu_exec_i32(
+    res: &CodegenResult,
+    fn_name: &str,
+    args: &[i32],
+    mmio: &mut MmioBank,
+) -> Result<i32, String> {
+    let idx = res
+        .func_names
+        .iter()
+        .position(|n| n == fn_name)
+        .ok_or_else(|| format!("function '{fn_name}' not found"))?;
+    let meta = res.metas[idx];
+    if meta.status != 0 {
+        return Err(format!("function '{fn_name}' failed codegen with status {}", meta.status));
+    }
+    let entry_pc = CODE_BASE + meta.code_offset;
+    match res.abi {
+        TargetAbi::Riscv32Imac => exec_rv32(&res.code, entry_pc, args, mmio),
+        TargetAbi::Thumbv7em => exec_thumbv7m(&res.code, entry_pc, args, mmio),
+        other => Err(format!("emu_exec_i32 requires MCU TargetAbi (got {other:?})")),
+    }
+}
+
+fn sext(val: u32, bits: u32) -> i32 {
+    let shift = 32 - bits;
+    ((val << shift) as i32) >> shift
+}
+
+fn exec_rv32(code: &[u8], entry_pc: u32, args: &[i32], mmio: &mut MmioBank) -> Result<i32, String> {
+    let mut mem = EmuMem::new(code, mmio);
+    let mut x = [0u32; 32];
+    x[1] = SENTINEL_RET;
+    x[2] = STACK_TOP;
+    for (i, &a) in args.iter().take(4).enumerate() {
+        x[10 + i] = a as u32;
+    }
+    let mut pc = entry_pc;
+
+    for _ in 0..MAX_STEPS {
+        if pc == SENTINEL_RET {
+            return Ok(x[10] as i32);
+        }
+        x[0] = 0;
+        let hw = mem.fetch_u16(pc)?;
+        if (hw & 3) != 3 {
+            // Compressed 16-bit RVC instruction
+            let next_pc = pc + 2;
+            if hw == 0x0001 {
+                // c.nop
+                pc = next_pc;
+            } else if hw == 0x8082 {
+                // c.jr ra (ret)
+                pc = x[1] & !1;
+            } else if (hw & 0xF003) == 0x8002 {
+                // c.mv rd, rs2
+                let rd = ((hw >> 7) & 31) as usize;
+                let rs2 = ((hw >> 2) & 31) as usize;
+                if rd != 0 {
+                    x[rd] = x[rs2];
+                }
+                pc = next_pc;
+            } else if (hw & 0xF003) == 0x9002 {
+                // c.add rd, rs2
+                let rd = ((hw >> 7) & 31) as usize;
+                let rs2 = ((hw >> 2) & 31) as usize;
+                if rd != 0 {
+                    x[rd] = x[rd].wrapping_add(x[rs2]);
+                }
+                pc = next_pc;
+            } else if (hw & 0xE003) == 0x4001 {
+                // c.li rd, imm
+                let rd = ((hw >> 7) & 31) as usize;
+                let imm = sext((((hw >> 12) & 1) << 5 | ((hw >> 2) & 0x1F)) as u32, 6);
+                if rd != 0 {
+                    x[rd] = imm as u32;
+                }
+                pc = next_pc;
+            } else if (hw & 0xE003) == 0x0001 {
+                // c.addi rd, imm
+                let rd = ((hw >> 7) & 31) as usize;
+                let imm = sext((((hw >> 12) & 1) << 5 | ((hw >> 2) & 0x1F)) as u32, 6);
+                if rd != 0 {
+                    x[rd] = x[rd].wrapping_add(imm as u32);
+                }
+                pc = next_pc;
+            } else {
+                return Err(format!("unsupported RVC insn 0x{hw:04x} at pc=0x{pc:08x}"));
+            }
+            continue;
+        }
+
+        let insn = mem.fetch_u32(pc)?;
+        let opcode = insn & 0x7F;
+        let rd = ((insn >> 7) & 31) as usize;
+        let f3 = (insn >> 12) & 7;
+        let rs1 = ((insn >> 15) & 31) as usize;
+        let rs2 = ((insn >> 20) & 31) as usize;
+        let f7 = insn >> 25;
+        let mut next_pc = pc + 4;
+
+        match opcode {
+            0x33 => {
+                let a = x[rs1];
+                let b = x[rs2];
+                let res = match (f7, f3) {
+                    (0x00, 0) => a.wrapping_add(b),
+                    (0x20, 0) => a.wrapping_sub(b),
+                    (0x01, 0) => a.wrapping_mul(b),
+                    (0x01, 4) => {
+                        let ia = a as i32;
+                        let ib = b as i32;
+                        if ib == 0 {
+                            u32::MAX
+                        } else if ia == i32::MIN && ib == -1 {
+                            a
+                        } else {
+                            (ia / ib) as u32
+                        }
+                    }
+                    (0x01, 6) => {
+                        let ia = a as i32;
+                        let ib = b as i32;
+                        if ib == 0 {
+                            a
+                        } else if ia == i32::MIN && ib == -1 {
+                            0
+                        } else {
+                            (ia % ib) as u32
+                        }
+                    }
+                    (0x00, 1) => a.wrapping_shl(b & 31),
+                    (0x00, 2) => ((a as i32) < (b as i32)) as u32,
+                    (0x00, 3) => (a < b) as u32,
+                    (0x00, 4) => a ^ b,
+                    (0x00, 5) => a.wrapping_shr(b & 31),
+                    (0x20, 5) => ((a as i32).wrapping_shr(b & 31)) as u32,
+                    (0x00, 6) => a | b,
+                    (0x00, 7) => a & b,
+                    _ => return Err(format!("unsupported RV32 R-type 0x{insn:08x}")),
+                };
+                if rd != 0 {
+                    x[rd] = res;
+                }
+            }
+            0x13 => {
+                let imm = sext(insn >> 20, 12);
+                let shamt = (insn >> 20) & 31;
+                let a = x[rs1];
+                let res = match f3 {
+                    0 => a.wrapping_add(imm as u32),
+                    2 => ((a as i32) < imm) as u32,
+                    3 => (a < imm as u32) as u32,
+                    4 => a ^ imm as u32,
+                    6 => a | imm as u32,
+                    7 => a & imm as u32,
+                    1 => a.wrapping_shl(shamt),
+                    5 => {
+                        if f7 == 0x20 {
+                            ((a as i32).wrapping_shr(shamt)) as u32
+                        } else {
+                            a.wrapping_shr(shamt)
+                        }
+                    }
+                    _ => return Err(format!("unsupported RV32 I-type 0x{insn:08x}")),
+                };
+                if rd != 0 {
+                    x[rd] = res;
+                }
+            }
+            0x03 => {
+                let imm = sext(insn >> 20, 12);
+                let addr = x[rs1].wrapping_add(imm as u32);
+                let val = match f3 {
+                    4 => mem.load_u8(addr) as u32,
+                    5 => mem.load_u16(addr) as u32,
+                    2 => mem.load_u32(addr),
+                    _ => return Err(format!("unsupported RV32 load f3={f3}")),
+                };
+                if rd != 0 {
+                    x[rd] = val;
+                }
+            }
+            0x23 => {
+                let imm12 = ((insn >> 25) << 5) | ((insn >> 7) & 0x1F);
+                let imm = sext(imm12, 12);
+                let addr = x[rs1].wrapping_add(imm as u32);
+                match f3 {
+                    0 => mem.store_u8(addr, x[rs2] as u8),
+                    1 => mem.store_u16(addr, x[rs2] as u16),
+                    2 => mem.store_u32(addr, x[rs2]),
+                    _ => return Err(format!("unsupported RV32 store f3={f3}")),
+                }
+            }
+            0x37 => {
+                if rd != 0 {
+                    x[rd] = insn & 0xFFFF_F000;
+                }
+            }
+            0x63 => {
+                let imm13 = (((insn >> 31) & 1) << 12)
+                    | (((insn >> 7) & 1) << 11)
+                    | (((insn >> 25) & 0x3F) << 5)
+                    | (((insn >> 8) & 0xF) << 1);
+                let off = sext(imm13, 13);
+                let a = x[rs1];
+                let b = x[rs2];
+                let take = match f3 {
+                    0 => a == b,
+                    1 => a != b,
+                    4 => (a as i32) < (b as i32),
+                    5 => (a as i32) >= (b as i32),
+                    _ => return Err(format!("unsupported RV32 branch f3={f3}")),
+                };
+                if take {
+                    next_pc = pc.wrapping_add(off as u32);
+                }
+            }
+            0x6F => {
+                let imm21 = (((insn >> 31) & 1) << 20)
+                    | (((insn >> 12) & 0xFF) << 12)
+                    | (((insn >> 20) & 1) << 11)
+                    | (((insn >> 21) & 0x3FF) << 1);
+                let off = sext(imm21, 21);
+                if rd != 0 {
+                    x[rd] = pc + 4;
+                }
+                next_pc = pc.wrapping_add(off as u32);
+            }
+            _ => return Err(format!("unsupported RV32 opcode 0x{opcode:02x} (0x{insn:08x}) at pc=0x{pc:08x}")),
+        }
+        pc = next_pc;
+    }
+    Err("RV32 emulator step limit exceeded".into())
+}
+
+#[derive(Default)]
+struct Apsr {
+    n: bool,
+    z: bool,
+    c: bool,
+    v: bool,
+}
+
+impl Apsr {
+    fn set_sub(&mut self, a: u32, b: u32) {
+        let (res, borrow) = a.overflowing_sub(b);
+        let sa = (a as i32) < 0;
+        let sb = (b as i32) < 0;
+        let sr = (res as i32) < 0;
+        self.n = sr;
+        self.z = res == 0;
+        self.c = !borrow;
+        self.v = (sa != sb) && (sr != sa);
+    }
+
+    fn cond_passes(&self, cc: u8) -> bool {
+        match cc & 0xF {
+            0x0 => self.z,
+            0x1 => !self.z,
+            0xA => self.n == self.v,
+            0xB => self.n != self.v,
+            0xC => !self.z && (self.n == self.v),
+            0xD => self.z || (self.n != self.v),
+            0xE => true,
+            _ => false,
+        }
+    }
+}
+
+fn exec_thumbv7m(
+    code: &[u8],
+    entry_pc: u32,
+    args: &[i32],
+    mmio: &mut MmioBank,
+) -> Result<i32, String> {
+    let mut mem = EmuMem::new(code, mmio);
+    let mut r = [0u32; 16];
+    r[13] = STACK_TOP;
+    r[14] = SENTINEL_RET | 1;
+    for (i, &a) in args.iter().take(4).enumerate() {
+        r[i] = a as u32;
+    }
+    let mut apsr = Apsr::default();
+    let mut pc = entry_pc & !1;
+    let mut it_queue: Vec<u8> = Vec::new(); // condition codes for upcoming instructions
+
+    for _ in 0..MAX_STEPS {
+        if pc == SENTINEL_RET {
+            return Ok(r[0] as i32);
+        }
+        let cond_exec = if !it_queue.is_empty() {
+            apsr.cond_passes(it_queue.remove(0))
+        } else {
+            true
+        };
+
+        let hw1 = mem.fetch_u16(pc)?;
+        let is_t32 = matches!(hw1 >> 11, 0b11101 | 0b11110 | 0b11111);
+
+        if !is_t32 {
+            let next_pc = pc + 2;
+            if !cond_exec {
+                pc = next_pc;
+                continue;
+            }
+            if hw1 == 0xBF00 {
+                // nop
+                pc = next_pc;
+            } else if (hw1 & 0xFF00) == 0xBF00 {
+                // IT block
+                let firstcond = ((hw1 >> 4) & 0xF) as u8;
+                let mask = (hw1 & 0xF) as u8;
+                if mask == 0b0100 {
+                    // ITE
+                    it_queue.push(firstcond);
+                    it_queue.push(firstcond ^ 1);
+                } else if mask == 0b1000 {
+                    it_queue.push(firstcond);
+                } else {
+                    return Err(format!("unsupported IT mask 0x{mask:x}"));
+                }
+                pc = next_pc;
+            } else if hw1 == 0x4770 {
+                // bx lr
+                pc = r[14] & !1;
+            } else if (hw1 & 0xF800) == 0x2000 {
+                // movs rd, #imm8
+                let rd = ((hw1 >> 8) & 7) as usize;
+                let imm = (hw1 & 0xFF) as u32;
+                r[rd] = imm;
+                pc = next_pc;
+            } else if (hw1 & 0xF800) == 0x2800 {
+                // cmp rn, #imm8
+                let rn = ((hw1 >> 8) & 7) as usize;
+                let imm = (hw1 & 0xFF) as u32;
+                apsr.set_sub(r[rn], imm);
+                pc = next_pc;
+            } else if (hw1 & 0xFF00) == 0x4500 {
+                // cmp rn, rm
+                let rn = ((((hw1 >> 7) & 1) << 3) | (hw1 & 7)) as usize;
+                let rm = ((hw1 >> 3) & 0xF) as usize;
+                apsr.set_sub(r[rn], r[rm]);
+                pc = next_pc;
+            } else if (hw1 & 0xFF00) == 0x4600 {
+                // mov rd, rm
+                let rd = ((((hw1 >> 7) & 1) << 3) | (hw1 & 7)) as usize;
+                let rm = ((hw1 >> 3) & 0xF) as usize;
+                r[rd] = r[rm];
+                pc = next_pc;
+            } else if (hw1 & 0xFE00) == 0xB400 {
+                // push {r0..r7, lr?}
+                let mut mask = hw1 & 0xFF;
+                if (hw1 & 0x0100) != 0 {
+                    mask |= 1 << 14;
+                }
+                for reg in (0..15).rev() {
+                    if (mask & (1 << reg)) != 0 {
+                        r[13] = r[13].wrapping_sub(4);
+                        mem.store_u32(r[13], r[reg]);
+                    }
+                }
+                pc = next_pc;
+            } else if (hw1 & 0xFE00) == 0xBC00 {
+                // pop {r0..r7, pc?}
+                let mut mask = hw1 & 0xFF;
+                if (hw1 & 0x0100) != 0 {
+                    mask |= 1 << 15;
+                }
+                let mut jumped = false;
+                for reg in 0..16 {
+                    if (mask & (1 << reg)) != 0 {
+                        let v = mem.load_u32(r[13]);
+                        r[13] = r[13].wrapping_add(4);
+                        if reg == 15 {
+                            pc = v & !1;
+                            jumped = true;
+                        } else {
+                            r[reg] = v;
+                        }
+                    }
+                }
+                if !jumped {
+                    pc = next_pc;
+                }
+            } else if (hw1 & 0xFF80) == 0xB080 {
+                // sub sp, #imm7*4
+                r[13] = r[13].wrapping_sub(((hw1 & 0x7F) as u32) << 2);
+                pc = next_pc;
+            } else if (hw1 & 0xFF80) == 0xB000 {
+                // add sp, #imm7*4
+                r[13] = r[13].wrapping_add(((hw1 & 0x7F) as u32) << 2);
+                pc = next_pc;
+            } else {
+                return Err(format!("unsupported Thumb-16 insn 0x{hw1:04x} at pc=0x{pc:08x}"));
+            }
+            continue;
+        }
+
+        let hw2 = mem.fetch_u16(pc + 2)?;
+        let mut next_pc = pc + 4;
+        if !cond_exec {
+            pc = next_pc;
+            continue;
+        }
+
+        let rn = (hw1 & 0xF) as usize;
+        let rd = ((hw2 >> 8) & 0xF) as usize;
+        let rm = (hw2 & 0xF) as usize;
+
+        if (hw1 & 0xFBF0) == 0xF240 || (hw1 & 0xFBF0) == 0xF2C0 {
+            // movw / movt
+            let imm16 = (((hw1 & 0xF) << 12)
+                | (((hw1 >> 10) & 1) << 11)
+                | (((hw2 >> 12) & 7) << 8)
+                | (hw2 & 0xFF)) as u32;
+            if (hw1 & 0x0080) == 0 {
+                r[rd] = imm16;
+            } else {
+                r[rd] = (r[rd] & 0x0000_FFFF) | (imm16 << 16);
+            }
+        } else if hw1 == 0xE92D {
+            // push.w {mask16}
+            for reg in (0..16).rev() {
+                if (hw2 & (1 << reg)) != 0 {
+                    r[13] = r[13].wrapping_sub(4);
+                    mem.store_u32(r[13], r[reg]);
+                }
+            }
+        } else if hw1 == 0xE8BD {
+            // pop.w {mask16}
+            let mut jumped = false;
+            for reg in 0..16 {
+                if (hw2 & (1 << reg)) != 0 {
+                    let v = mem.load_u32(r[13]);
+                    r[13] = r[13].wrapping_add(4);
+                    if reg == 15 {
+                        next_pc = v & !1;
+                        jumped = true;
+                    } else {
+                        r[reg] = v;
+                    }
+                }
+            }
+            let _ = jumped;
+        } else if hw1 == 0xF84D && (hw2 & 0x0FFF) == 0x0D04 {
+            // str rt, [sp, #-4]!
+            let rt = ((hw2 >> 12) & 0xF) as usize;
+            r[13] = r[13].wrapping_sub(4);
+            mem.store_u32(r[13], r[rt]);
+        } else if hw1 == 0xF85D && (hw2 & 0x0FFF) == 0x0B04 {
+            // ldr rt, [sp], #4
+            let rt = ((hw2 >> 12) & 0xF) as usize;
+            r[rt] = mem.load_u32(r[13]);
+            r[13] = r[13].wrapping_add(4);
+        } else if (hw1 & 0xFFF0) == 0xEB00 {
+            r[rd] = r[rn].wrapping_add(r[rm]);
+        } else if (hw1 & 0xFFF0) == 0xEBA0 {
+            r[rd] = r[rn].wrapping_sub(r[rm]);
+        } else if hw1 == 0xEA4F && ((hw2 >> 4) & 3) == 3 {
+            // ror.w rd, rm, #imm5 (must precede orr.w since 0xEA4F & 0xFFF0 == 0xEA40)
+            let sh = (((hw2 >> 12) & 7) << 2) | ((hw2 >> 6) & 3);
+            r[rd] = r[rm].rotate_right(sh as u32);
+        } else if (hw1 & 0xFFF0) == 0xEA00 {
+            r[rd] = r[rn] & r[rm];
+        } else if (hw1 & 0xFFF0) == 0xEA40 {
+            r[rd] = r[rn] | r[rm];
+        } else if (hw1 & 0xFFF0) == 0xEA80 {
+            r[rd] = r[rn] ^ r[rm];
+        } else if (hw1 & 0xFFF0) == 0xF1C0 && (hw2 & 0xF0FF) == 0 {
+            // rsb.w rd, rn, #0
+            r[rd] = 0u32.wrapping_sub(r[rn]);
+        } else if (hw1 & 0xFFF0) == 0xF1B0 && ((hw2 >> 8) & 0xF) == 0xF {
+            // cmp.w rn, #imm8
+            apsr.set_sub(r[rn], (hw2 & 0xFF) as u32);
+        } else if (hw1 & 0xFFF0) == 0xFB00 && (hw2 & 0xF0F0) == 0xF000 {
+            // mul rd, rn, rm
+            r[rd] = r[rn].wrapping_mul(r[rm]);
+        } else if (hw1 & 0xFFF0) == 0xFB00 && (hw2 & 0x00F0) == 0x0010 {
+            // mls rd, rn, rm, ra
+            let ra = ((hw2 >> 12) & 0xF) as usize;
+            r[rd] = r[ra].wrapping_sub(r[rn].wrapping_mul(r[rm]));
+        } else if (hw1 & 0xFFF0) == 0xFB90 && (hw2 & 0xF0F0) == 0xF0F0 {
+            // sdiv rd, rn, rm
+            let a = r[rn] as i32;
+            let b = r[rm] as i32;
+            r[rd] = if b == 0 {
+                0
+            } else if a == i32::MIN && b == -1 {
+                r[rn]
+            } else {
+                (a / b) as u32
+            };
+        } else if (hw1 & 0xFFF0) == 0xFA00 {
+            r[rd] = r[rn].wrapping_shl(r[rm] & 255);
+        } else if (hw1 & 0xFFF0) == 0xFA20 {
+            r[rd] = r[rn].wrapping_shr(r[rm] & 255);
+        } else if (hw1 & 0xFFF0) == 0xFA40 {
+            r[rd] = ((r[rn] as i32).wrapping_shr(r[rm] & 255)) as u32;
+        } else if (hw1 & 0xFFF0) == 0xF890 {
+            let rt = ((hw2 >> 12) & 0xF) as usize;
+            let off = (hw2 & 0xFFF) as u32;
+            r[rt] = mem.load_u8(r[rn].wrapping_add(off)) as u32;
+        } else if (hw1 & 0xFFF0) == 0xF8B0 {
+            let rt = ((hw2 >> 12) & 0xF) as usize;
+            let off = (hw2 & 0xFFF) as u32;
+            r[rt] = mem.load_u16(r[rn].wrapping_add(off)) as u32;
+        } else if (hw1 & 0xFFF0) == 0xF8D0 {
+            let rt = ((hw2 >> 12) & 0xF) as usize;
+            let off = (hw2 & 0xFFF) as u32;
+            r[rt] = mem.load_u32(r[rn].wrapping_add(off));
+        } else if (hw1 & 0xFFF0) == 0xF880 {
+            let rt = ((hw2 >> 12) & 0xF) as usize;
+            let off = (hw2 & 0xFFF) as u32;
+            mem.store_u8(r[rn].wrapping_add(off), r[rt] as u8);
+        } else if (hw1 & 0xFFF0) == 0xF8A0 {
+            let rt = ((hw2 >> 12) & 0xF) as usize;
+            let off = (hw2 & 0xFFF) as u32;
+            mem.store_u16(r[rn].wrapping_add(off), r[rt] as u16);
+        } else if (hw1 & 0xFFF0) == 0xF8C0 {
+            let rt = ((hw2 >> 12) & 0xF) as usize;
+            let off = (hw2 & 0xFFF) as u32;
+            mem.store_u32(r[rn].wrapping_add(off), r[rt]);
+        } else if (hw1 & 0xF800) == 0xF000 && (hw2 & 0xD000) == 0x8000 {
+            // T3 B<c>.W
+            let cc = ((hw1 >> 6) & 0xF) as u8;
+            if apsr.cond_passes(cc) {
+                let s = ((hw1 >> 10) & 1) as u32;
+                let j1 = ((hw2 >> 13) & 1) as u32;
+                let j2 = ((hw2 >> 11) & 1) as u32;
+                let imm6 = (hw1 & 0x3F) as u32;
+                let imm11 = (hw2 & 0x7FF) as u32;
+                let raw = (s << 20) | (j2 << 19) | (j1 << 18) | (imm6 << 12) | (imm11 << 1);
+                let off = sext(raw, 21);
+                next_pc = (pc + 4).wrapping_add(off as u32);
+            }
+        } else if (hw1 & 0xF800) == 0xF000 && ((hw2 & 0xD000) == 0x9000 || (hw2 & 0xD000) == 0xD000) {
+            // T4 B.W / T1 BL
+            let is_link = (hw2 & 0x4000) != 0;
+            let s = ((hw1 >> 10) & 1) as u32;
+            let j1 = ((hw2 >> 13) & 1) as u32;
+            let j2 = ((hw2 >> 11) & 1) as u32;
+            let i1 = (!(j1 ^ s)) & 1;
+            let i2 = (!(j2 ^ s)) & 1;
+            let imm10 = (hw1 & 0x3FF) as u32;
+            let imm11 = (hw2 & 0x7FF) as u32;
+            let raw = (s << 24) | (i1 << 23) | (i2 << 22) | (imm10 << 12) | (imm11 << 1);
+            let off = sext(raw, 25);
+            if is_link {
+                r[14] = (pc + 4) | 1;
+            }
+            next_pc = (pc + 4).wrapping_add(off as u32);
+        } else {
+            return Err(format!(
+                "unsupported Thumb-32 insn 0x{hw1:04x}_0x{hw2:04x} at pc=0x{pc:08x}"
+            ));
+        }
+        pc = next_pc;
+    }
+    Err("Thumb-2 emulator step limit exceeded".into())
+}

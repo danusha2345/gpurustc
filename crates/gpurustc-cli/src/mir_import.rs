@@ -898,12 +898,48 @@ fn parse_builtin_ptr_callee(callee: &str) -> Option<(BuiltinPtrOp, PointeeTy)> {
                 }
                 "byte_sub" | "wrapping_byte_sub" => BuiltinPtrOp::ByteSub,
                 "cast" | "cast_const" | "cast_mut" => BuiltinPtrOp::Cast,
-                "read" | "read_unaligned" if pt != PointeeTy::Unit => BuiltinPtrOp::Read,
-                "write" | "write_unaligned" if pt != PointeeTy::Unit => BuiltinPtrOp::Write,
+                "read" | "read_unaligned" | "read_volatile" if pt != PointeeTy::Unit => {
+                    BuiltinPtrOp::Read
+                }
+                "write" | "write_unaligned" | "write_volatile" if pt != PointeeTy::Unit => {
+                    BuiltinPtrOp::Write
+                }
                 _ => return None,
             };
             return Some((op, pt));
         }
+    }
+    // Free-function forms: `read_volatile::<u32>`, `core::ptr::read_volatile::<u32>`,
+    // `write_volatile::<u32>`, `std::ptr::read::<u16>`, `volatile_load::<u32>`, etc.
+    let base = c.rsplit("::").find(|seg| !seg.starts_with('<')).unwrap_or(c);
+    if let Some(turbo_pos) = c.find("::<") {
+        let before = &c[..turbo_pos];
+        let fn_name = before.rsplit("::").next().unwrap_or(before).trim();
+        let after = &c[turbo_pos + 3..];
+        let end_ty = after.find('>')?;
+        let ty_str = after[..end_ty].trim();
+        let pt = match ty_str {
+            "u8" => PointeeTy::U8,
+            "i8" => PointeeTy::I8,
+            "bool" => PointeeTy::Bool,
+            "u16" => PointeeTy::U16,
+            "i16" => PointeeTy::I16,
+            "u32" => PointeeTy::U32,
+            "i32" => PointeeTy::I32,
+            "u64" => PointeeTy::U64,
+            "i64" => PointeeTy::I64,
+            "f64" => PointeeTy::F64,
+            _ => return None,
+        };
+        let op = match fn_name {
+            "read" | "read_unaligned" | "read_volatile" | "volatile_load" => BuiltinPtrOp::Read,
+            "write" | "write_unaligned" | "write_volatile" | "volatile_store" => {
+                BuiltinPtrOp::Write
+            }
+            _ => return None,
+        };
+        let _ = base;
+        return Some((op, pt));
     }
     None
 }
@@ -2470,13 +2506,15 @@ fn remap_inst_regs(inst: &mut MirInst, offset: u16) {
         || op == MirOp::I64ToF64 as u16
         || op == MirOp::F64ToI64 as u16
         || op == MirOp::Load8 as u16
+        || op == MirOp::Load16 as u16
         || op == MirOp::Load32 as u16
+        || op == MirOp::Rotr32 as u16
     {
         inst.dst = inst.dst.saturating_add(offset);
         inst.lhs = inst.lhs.saturating_add(offset);
         return;
     }
-    if op == MirOp::Store8 as u16 || op == MirOp::Store32 as u16 {
+    if op == MirOp::Store8 as u16 || op == MirOp::Store16 as u16 || op == MirOp::Store32 as u16 {
         inst.lhs = inst.lhs.saturating_add(offset);
         inst.rhs = inst.rhs.saturating_add(offset);
         return;
@@ -2691,33 +2729,18 @@ impl<'a> FnLowerer<'a> {
         val: u16,
         shift: u16,
         ty: ScalarTy,
-        const_shift: Option<i64>,
+        _const_shift: Option<i64>,
     ) {
         match ty {
             ScalarTy::U8 | ScalarTy::U16 | ScalarTy::U32 => {
-                // Zero-extend to guarantee bit 63 is 0, then arithmetic `Shr` shifts in 0s.
                 let clean = self.alloc_tmp();
                 self.emit_normalize(clean, val, ty);
                 self.cur_insts
-                    .push(MirInst::new(MirOp::Shr, dst, clean, shift, 0));
+                    .push(MirInst::new(MirOp::ShrU, dst, clean, shift, 0));
             }
             ScalarTy::U64 => {
-                if let Some(c) = const_shift {
-                    let s = (c as u64) & 63;
-                    if s == 0 {
-                        self.cur_insts
-                            .push(MirInst::new(MirOp::Copy, dst, val, 0, 0));
-                    } else {
-                        let tmp = self.alloc_tmp();
-                        self.cur_insts
-                            .push(MirInst::new(MirOp::Shr, tmp, val, shift, 0));
-                        let mask = self.emit_const((u64::MAX >> s) as i64);
-                        self.cur_insts
-                            .push(MirInst::new(MirOp::BitAnd, dst, tmp, mask, 0));
-                    }
-                } else {
-                    self.emit_lshr64(dst, val, shift);
-                }
+                self.cur_insts
+                    .push(MirInst::new(MirOp::ShrU, dst, val, shift, 0));
             }
             _ => {
                 self.cur_insts
@@ -4281,30 +4304,15 @@ impl<'a> FnLowerer<'a> {
                     .push(MirInst::new(MirOp::Load8, tmp, addr_reg, 0, 0));
                 self.emit_normalize(dst, tmp, ScalarTy::I8);
             }
-            PointeeTy::U16 | PointeeTy::I16 => {
-                let lo = self.alloc_tmp();
-                let one = self.emit_const(1);
-                let addr1 = self.alloc_tmp();
-                let hi = self.alloc_tmp();
-                let eight = self.emit_const(8);
-                let hi_sh = self.alloc_tmp();
+            PointeeTy::U16 => {
                 self.cur_insts
-                    .push(MirInst::new(MirOp::Load8, lo, addr_reg, 0, 0));
+                    .push(MirInst::new(MirOp::Load16, dst, addr_reg, 0, 0));
+            }
+            PointeeTy::I16 => {
+                let tmp = self.alloc_tmp();
                 self.cur_insts
-                    .push(MirInst::new(MirOp::Add, addr1, addr_reg, one, 0));
-                self.cur_insts
-                    .push(MirInst::new(MirOp::Load8, hi, addr1, 0, 0));
-                self.cur_insts
-                    .push(MirInst::new(MirOp::Shl, hi_sh, hi, eight, 0));
-                if pointee == PointeeTy::U16 {
-                    self.cur_insts
-                        .push(MirInst::new(MirOp::BitOr, dst, lo, hi_sh, 0));
-                } else {
-                    let tmp = self.alloc_tmp();
-                    self.cur_insts
-                        .push(MirInst::new(MirOp::BitOr, tmp, lo, hi_sh, 0));
-                    self.emit_normalize(dst, tmp, ScalarTy::I16);
-                }
+                    .push(MirInst::new(MirOp::Load16, tmp, addr_reg, 0, 0));
+                self.emit_normalize(dst, tmp, ScalarTy::I16);
             }
             PointeeTy::U32 => {
                 self.cur_insts
@@ -4341,18 +4349,8 @@ impl<'a> FnLowerer<'a> {
                     .push(MirInst::new(MirOp::Store8, 0, addr_reg, val_reg, 0));
             }
             PointeeTy::U16 | PointeeTy::I16 => {
-                let one = self.emit_const(1);
-                let addr1 = self.alloc_tmp();
-                let eight = self.emit_const(8);
-                let hi = self.alloc_tmp();
                 self.cur_insts
-                    .push(MirInst::new(MirOp::Store8, 0, addr_reg, val_reg, 0));
-                self.cur_insts
-                    .push(MirInst::new(MirOp::Add, addr1, addr_reg, one, 0));
-                self.cur_insts
-                    .push(MirInst::new(MirOp::Shr, hi, val_reg, eight, 0));
-                self.cur_insts
-                    .push(MirInst::new(MirOp::Store8, 0, addr1, hi, 0));
+                    .push(MirInst::new(MirOp::Store16, 0, addr_reg, val_reg, 0));
             }
             PointeeTy::U32 | PointeeTy::I32 => {
                 self.cur_insts
@@ -8896,6 +8894,127 @@ pub fn then_some_and_ord(a: u64, b: u64, flag: bool) -> u64 {
                 gpurustc_codegen::jit_exec_i64(&res, "then_some_and_ord", &[25, 4, 1]).unwrap()
                     as u64,
                 7
+            );
+        }
+    }
+
+    #[test]
+    fn compiles_and_executes_real_rustc_mcu_firmware_rv32_and_thumb2() {
+        let src_path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("..")
+            .join("..")
+            .join("examples")
+            .join("mcu_firmware.rs");
+        let tmp_dir = std::env::temp_dir();
+        let mir_path = tmp_dir.join(format!("gpurustc_mcu_fw_test_{}.mir", std::process::id()));
+        let status = std::process::Command::new("rustc")
+            .args([
+                "--edition",
+                "2024",
+                "--crate-type",
+                "lib",
+                "--target",
+                "thumbv7em-none-eabihf",
+                "--emit=mir",
+                "-o",
+            ])
+            .arg(&mir_path)
+            .arg(&src_path)
+            .status()
+            .expect("invoke rustc --target thumbv7em-none-eabihf");
+        assert!(status.success(), "rustc failed on examples/mcu_firmware.rs");
+        let mir_text = std::fs::read_to_string(&mir_path).expect("read mcu mir");
+        let _ = std::fs::remove_file(&mir_path);
+
+        for abi in [TargetAbi::Riscv32Imac, TargetAbi::Thumbv7em] {
+            let mut module = parse_rustc_mir(&mir_text).expect("parse mcu mir");
+            gpurustc_codegen::optimize_mir_module_with_level(
+                &mut module,
+                gpurustc_ir::OptLevel::O2,
+            );
+            gpurustc_codegen::strip_64bit_norm_for_mcu(&mut module);
+            let res = codegen_module_cpu(&module, abi).expect("mcu codegen");
+            let mut mmio = gpurustc_codegen::emu_mcu::MmioBank::default();
+
+            // pid_step_q8(err, prev_err, integral, kp)
+            assert_eq!(
+                gpurustc_codegen::emu_mcu::emu_exec_i32(
+                    &res,
+                    "pid_step_q8",
+                    &[100, 80, 50, 12],
+                    &mut mmio
+                )
+                .unwrap(),
+                (100 * 12 + 50 * 2 + (100 - 80) * 5) >> 8
+            );
+
+            // crc32_step(0xFFFF_FFFF, 0x31)
+            let mut ref_crc = 0xFFFF_FFFFu32 ^ 0x31u32;
+            for _ in 0..8 {
+                if (ref_crc & 1) != 0 {
+                    ref_crc = (ref_crc >> 1) ^ 0xEDB8_8320;
+                } else {
+                    ref_crc >>= 1;
+                }
+            }
+            assert_eq!(
+                gpurustc_codegen::emu_mcu::emu_exec_i32(
+                    &res,
+                    "crc32_step",
+                    &[0xFFFF_FFFFu32 as i32, 0x31],
+                    &mut mmio
+                )
+                .unwrap() as u32,
+                ref_crc
+            );
+
+            // gpio_set_mask via real core::ptr::read_volatile / write_volatile
+            mmio.regs.insert(0x4002_0014, 0x0000_00F0);
+            let next = gpurustc_codegen::emu_mcu::emu_exec_i32(
+                &res,
+                "gpio_set_mask",
+                &[0x4002_0014u32 as i32, 0x0000_0005, 0x0000_0020],
+                &mut mmio,
+            )
+            .unwrap() as u32;
+            assert_eq!(next, 0x0000_00D5);
+            assert_eq!(mmio.regs.get(&0x4002_0014).copied().unwrap(), 0x0000_00D5);
+
+            // adc_clamp_scale & fib_mcu
+            assert_eq!(
+                gpurustc_codegen::emu_mcu::emu_exec_i32(
+                    &res,
+                    "adc_clamp_scale",
+                    &[10, 50, 100],
+                    &mut mmio
+                )
+                .unwrap(),
+                0
+            );
+            assert_eq!(
+                gpurustc_codegen::emu_mcu::emu_exec_i32(
+                    &res,
+                    "adc_clamp_scale",
+                    &[180, 50, 100],
+                    &mut mmio
+                )
+                .unwrap(),
+                300
+            );
+            assert_eq!(
+                gpurustc_codegen::emu_mcu::emu_exec_i32(
+                    &res,
+                    "adc_clamp_scale",
+                    &[75, 50, 100],
+                    &mut mmio
+                )
+                .unwrap(),
+                75
+            );
+            assert_eq!(
+                gpurustc_codegen::emu_mcu::emu_exec_i32(&res, "fib_mcu", &[20], &mut mmio)
+                    .unwrap(),
+                6765
             );
         }
     }

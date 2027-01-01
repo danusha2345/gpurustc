@@ -23,9 +23,11 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::time::Instant;
 
-use gpurustc_codegen::{optimize_mir_module, write_coff_x64, write_elf64_x86_64};
+use gpurustc_codegen::{
+    optimize_mir_module_with_level, strip_64bit_norm_for_mcu, write_object_file,
+};
 use gpurustc_cuda::{ActiveGpuBackend, GpuBackend, GpuCompilerContext};
-use gpurustc_ir::{CodegenResult, TargetAbi};
+use gpurustc_ir::{CodegenResult, OptLevel, TargetAbi};
 
 use crate::{
     codegen_mir_module, find_cuda_kernel_binary, find_hip_kernel_binary, mir_import,
@@ -197,11 +199,23 @@ pub fn is_linking_invocation(rustc_args: &[String]) -> bool {
 /// Discover sidecar `*.gpurustc.obj` (Win64) or `*.gpurustc.o` (SysV) files
 /// inside `dir`, excluding `exclude_crate`'s own object file to avoid duplicate
 /// symbols. Results are sorted deterministically.
+pub fn extract_target_triple(rustc_args: &[String]) -> Option<String> {
+    let mut i = 0;
+    while i < rustc_args.len() {
+        let a = rustc_args[i].as_str();
+        if a == "--target" && i + 1 < rustc_args.len() {
+            return Some(rustc_args[i + 1].clone());
+        }
+        if let Some(rest) = a.strip_prefix("--target=") {
+            return Some(rest.to_string());
+        }
+        i += 1;
+    }
+    None
+}
+
 pub fn discover_offload_objects(dir: &Path, exclude_crate: &str) -> Vec<PathBuf> {
-    let ext = match TargetAbi::host_default() {
-        TargetAbi::Win64 => ".gpurustc.obj",
-        TargetAbi::SysV => ".gpurustc.o",
-    };
+    let ext = format!(".gpurustc{}", TargetAbi::host_default().object_extension());
     let own_name = format!("{}{ext}", sanitize_filename(exclude_crate));
     let mut found = Vec::new();
 
@@ -215,9 +229,9 @@ pub fn discover_offload_objects(dir: &Path, exclude_crate: &str) -> Vec<PathBuf>
                 continue;
             };
             let matches_ext = if cfg!(windows) {
-                fname.to_ascii_lowercase().ends_with(ext)
+                fname.to_ascii_lowercase().ends_with(&ext)
             } else {
-                fname.ends_with(ext)
+                fname.ends_with(&ext)
             };
             if !matches_ext {
                 continue;
@@ -595,7 +609,8 @@ pub fn append_summary_log(log_path: &Path, line: &str) -> std::io::Result<()> {
         .create(true)
         .append(true)
         .open(log_path)?;
-    writeln!(file, "{line}")
+    let buf = format!("{line}\n");
+    file.write_all(buf.as_bytes())
 }
 
 /// Parsed per-crate row from a `GPURUSTC_SUMMARY_LOG` NDJSON file.
@@ -1028,9 +1043,13 @@ fn try_offload_mir(rustc_path: &str, rustc_args: &[String]) {
     let mut module = match mir_import::parse_rustc_mir(&mir_text) {
         Ok(m) if !m.funcs.is_empty() => m,
         _ => {
+            let abi_tag = extract_target_triple(rustc_args)
+                .and_then(|t| TargetAbi::from_target_triple(&t))
+                .unwrap_or_else(TargetAbi::host_default);
             let parse_ms = t_parse.elapsed().as_secs_f64() * 1000.0;
             eprintln!(
-                "[gpurustc-wrapper] crate={crate_name} rustc={rustc_ver} offloaded=0 funcs (0 B x86-64 on {backend})"
+                "[gpurustc-wrapper] crate={crate_name} rustc={rustc_ver} offloaded=0 funcs (0 B {} on {backend})",
+                abi_tag.short_name()
             );
             record_crate_summary(&CrateSummaryRecord {
                 crate_name: &crate_name,
@@ -1047,10 +1066,18 @@ fn try_offload_mir(rustc_path: &str, rustc_args: &[String]) {
         }
     };
 
-    optimize_mir_module(&mut module);
+    let opt_level = std::env::var("GPURUSTC_OPT_LEVEL")
+        .ok()
+        .and_then(|v| OptLevel::parse(&v).ok())
+        .unwrap_or(OptLevel::O2);
+    let abi = extract_target_triple(rustc_args)
+        .and_then(|t| TargetAbi::from_target_triple(&t))
+        .unwrap_or_else(TargetAbi::host_default);
+    optimize_mir_module_with_level(&mut module, opt_level);
+    if abi.is_mcu() && opt_level != OptLevel::O0 {
+        strip_64bit_norm_for_mcu(&mut module);
+    }
     let mir_parse_ms = t_parse.elapsed().as_secs_f64() * 1000.0;
-
-    let abi = TargetAbi::host_default();
     let gpu_backend_override = std::env::var("GPURUSTC_GPU_BACKEND")
         .ok()
         .map(|s| s.trim().to_string())
@@ -1075,6 +1102,7 @@ fn try_offload_mir(rustc_path: &str, rustc_args: &[String]) {
         verify,
         forced_gpu,
         forced_cpu,
+        opt_level,
     );
     let codegen_out: Result<(CodegenResult, String, f64), String> = if let Some((res, label, cg_ms, _cache_mode)) = daemon_out {
         Ok((res, label, cg_ms))
@@ -1175,10 +1203,14 @@ fn try_offload_mir(rustc_path: &str, rustc_args: &[String]) {
                 let _ = std::fs::create_dir_all(&out_dir);
 
                 let safe_crate = sanitize_filename(&crate_name);
-                let (obj_bytes, obj_ext) = match abi {
-                    TargetAbi::Win64 => (write_coff_x64(&res), "gpurustc.obj"),
-                    TargetAbi::SysV => (write_elf64_x86_64(&res), "gpurustc.o"),
+                let obj_bytes = match write_object_file(&res) {
+                    Ok(b) => b,
+                    Err(e) => {
+                        eprintln!("[gpurustc-wrapper] crate={crate_name} object emit skipped: {e}");
+                        return;
+                    }
                 };
+                let obj_ext = format!("gpurustc{}", abi.object_extension());
                 let obj_size = obj_bytes.len();
                 let obj_path = out_dir.join(format!("{safe_crate}.{obj_ext}"));
                 let json_path = out_dir.join(format!("{safe_crate}.gpurustc.json"));
@@ -1202,12 +1234,14 @@ fn try_offload_mir(rustc_path: &str, rustc_args: &[String]) {
 
                 if obj_ok && json_ok {
                     eprintln!(
-                        "[gpurustc-wrapper] crate={crate_name} rustc={rustc_ver} offloaded={offloaded} funcs ({code_bytes} B x86-64 on {target_tag}) -> {}",
+                        "[gpurustc-wrapper] crate={crate_name} rustc={rustc_ver} offloaded={offloaded} funcs ({code_bytes} B {} on {target_tag}) -> {}",
+                        abi.short_name(),
                         obj_path.display()
                     );
                 } else {
                     eprintln!(
-                        "[gpurustc-wrapper] crate={crate_name} rustc={rustc_ver} offloaded={offloaded} funcs ({code_bytes} B x86-64 on {target_tag}) [warn: failed to write offload artifacts in {}]",
+                        "[gpurustc-wrapper] crate={crate_name} rustc={rustc_ver} offloaded={offloaded} funcs ({code_bytes} B {} on {target_tag}) [warn: failed to write offload artifacts in {}]",
+                        abi.short_name(),
                         out_dir.display()
                     );
                 }
@@ -1225,7 +1259,8 @@ fn try_offload_mir(rustc_path: &str, rustc_args: &[String]) {
                 });
             } else {
                 eprintln!(
-                    "[gpurustc-wrapper] crate={crate_name} rustc={rustc_ver} offloaded=0 funcs (0 B x86-64 on {target_tag})"
+                    "[gpurustc-wrapper] crate={crate_name} rustc={rustc_ver} offloaded=0 funcs (0 B {} on {target_tag})",
+                    abi.short_name()
                 );
                 record_crate_summary(&CrateSummaryRecord {
                     crate_name: &crate_name,
@@ -1810,13 +1845,11 @@ pub extern "C" fn gpu_dot_step(a: i64, b: i64) -> i64 {
             module.func_names
         );
 
-        optimize_mir_module(&mut module);
+        optimize_mir_module_with_level(&mut module, OptLevel::O2);
         let abi = TargetAbi::host_default();
         let res = codegen_module_cpu(&module, abi).expect("codegen_module_cpu");
-        let (obj_bytes, obj_ext) = match abi {
-            TargetAbi::Win64 => (write_coff_x64(&res), "gpurustc.obj"),
-            TargetAbi::SysV => (write_elf64_x86_64(&res), "gpurustc.o"),
-        };
+        let obj_bytes = write_object_file(&res).expect("write_object_file");
+        let obj_ext = format!("gpurustc{}", abi.object_extension());
         let obj_path = work_dir.join(format!("math_kernel.{obj_ext}"));
         std::fs::write(&obj_path, &obj_bytes).expect("write object file");
 

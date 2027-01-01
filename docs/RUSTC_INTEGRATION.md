@@ -18,13 +18,13 @@ Works with **any** installed `rustc` toolchain (`stable`, `beta`, `nightly`, `1.
 2. **100% transparent pass-through**: `gpurustc` spawns the real `<rustc>` with all `<rustc-args...>` and inherited stdio, returning `<rustc>`'s exact exit code. `cargo check`, `cargo build`, `cargo test`, proc-macros, and `build.rs` scripts succeed unchanged on any crate and any Rust version.
 3. **Optional MIR offload (`GPURUSTC_MIR_OFFLOAD=1`)**:
    - When `GPURUSTC_MIR_OFFLOAD=1` is set and the invocation compiles a `.rs` crate (skipping `--version`, `--print`, Cargo's `___` probe, and `build_script_*`), `gpurustc` runs a shadow `<rustc> --emit=mir -o <temp.mir>` (stripping conflicting `--emit`, `-o`, `--out-dir`, `--json`, and `--error-format` flags).
-   - Eligible scalar functions are imported via `mir_import::parse_rustc_mir`, optimized with `optimize_mir_module`, and lowered to x86-64 machine code on GPU (or CPU fallback).
+   - Eligible scalar functions are imported via `mir_import::parse_rustc_mir`, optimized with `optimize_mir_module_with_level` (`GPURUSTC_OPT_LEVEL=0|1|2`), and lowered to native machine code on GPU (or CPU fallback) matching the invocation's `--target` (`win64`, `sysv`, `riscv32imac-unknown-none-elf`, or `thumbv7em-none-eabihf`).
    - For every crate with at least one offloaded function, `gpurustc` emits two sidecar artifacts into `--out-dir` (or `GPURUSTC_OFFLOAD_DIR` if set, falling back to the OS temp directory):
-     1. `<crate_name>.gpurustc.obj` (Win64 COFF on Windows) or `<crate_name>.gpurustc.o` (ELF64 on Unix) containing the compiled x86-64 machine code for all offloaded functions.
+     1. `<crate_name>.gpurustc.obj` (Win64 COFF on Windows) or `<crate_name>.gpurustc.o` (ELF64 on Unix, or ELF32 `.o` for `riscv32imac` / `thumbv7em` embedded targets, incl. `EF_RISCV_RVC` / Thumb LSB `st_value | 1` & `.ARM.attributes` / `.riscv.attributes`) containing the compiled machine code for all offloaded functions.
      2. `<crate_name>.gpurustc.json` manifest describing the offloaded crate and compiled functions.
    - A single summary line is logged to stderr without interfering with Cargo's JSON diagnostics or exit code:
      ```text
-     [gpurustc-wrapper] crate=<name> rustc=<ver> offloaded=<N> funcs (<B> B x86-64 on <GPU/CPU>) -> <out_dir>/<crate_name>.gpurustc.obj
+     [gpurustc-wrapper] crate=<name> rustc=<ver> offloaded=<N> funcs (<B> B <target> on <GPU/CPU>) -> <out_dir>/<crate_name>.gpurustc.<obj|o>
      ```
 
 ### Sidecar Offload Artifacts (`.gpurustc.obj` / `.gpurustc.json`)
@@ -157,7 +157,7 @@ gpurustc daemon status
 gpurustc daemon stop
 ```
 
-`RUSTC_WRAPPER` connects automatically via loopback TCP (`127.0.0.1:0` with a random 64-bit token in `gpurustc_daemon.addr`) when `GPURUSTC_DAEMON=auto` (default if running) or auto-spawns it when `GPURUSTC_DAEMON=1`. Repeated functions (or whole modules when `Op::Call` is present) are served directly from an adaptive LRU RAM cache (`min(10% free RAM, 2 GiB)`, auto-evicting when free RAM drops below `15%`), compacting `.gpurustc.obj` **5.9× smaller** (16-byte `0xCC` alignment) with **100% symbol-by-symbol byte parity** (`1,200/1,200` syms verified).
+`RUSTC_WRAPPER` connects automatically via loopback TCP (`127.0.0.1:0` with a random 64-bit token in `gpurustc_daemon.addr`) when `GPURUSTC_DAEMON=auto` (default if running) or auto-spawns it when `GPURUSTC_DAEMON=1`. Repeated functions (or whole modules when `Op::Call` is present) are served directly from an adaptive LRU RAM cache keyed by **`hash(MIR + TargetAbi + opt_level)`** (`min(10% free RAM, 2 GiB)`, auto-evicting when free RAM drops below `15%`), compacting `.gpurustc.obj` **5.9× smaller** (16-byte `0xCC` alignment) with **100% symbol-by-symbol byte parity** (`1,200/1,200` syms verified). Parallel `rustc` invocations write `GPURUSTC_SUMMARY_LOG` NDJSON lines atomically (`write_all` per line) to avoid interleaving.
 
 ### Environment Variables
 
@@ -169,6 +169,7 @@ gpurustc daemon stop
 | `GPURUSTC_OFFLOAD_DIR` | Directory path | Overrides `--out-dir` as the destination for `<crate_name>.gpurustc.{obj,o}` and `<crate_name>.gpurustc.json` (and search dir for `GPURUSTC_LINK_OBJ=1`). |
 | `GPURUSTC_SUMMARY_LOG` | File path (`.ndjson`) | Appends one NDJSON summary line per compiled crate (`offloaded_funcs`, `text_bytes`, `obj_bytes`, `mir_parse_ms`, `codegen_ms`, `compile_ms`, `obj_path`). |
 | `GPURUSTC_WRAPPER_VERBOSE` | `1` / `true` / `yes` | Prints concise NDJSON summaries and injected `link-obj` object paths to stderr. |
+| `GPURUSTC_OPT_LEVEL` | `0`, `1` (default), `2` | MIR optimization tier (`-O2` adds leaf inlining, pow2 `Div`/`Rem`, `Rotr32`, CSE/GVN, CFG simplify, MMIO-safe LICM; MCU targets also strip 64-bit normalize no-ops). |
 | `GPURUSTC_BACKEND` | `auto` (default), `gpu`, `cuda`, `hip`, `cpu`, `verify` | Selects codegen backend during MIR offload. |
 | `GPURUSTC_GPU_BACKEND` | `auto` (default), `cuda`, `hip` | Selects preferred GPU vendor for `auto`/`gpu`/`verify` and `RUSTC_WRAPPER`. |
 | `GPURUSTC_GPUS` | `auto`, `all`, `0`, `0,1` | Selects GPU devices for multi-GPU crate-hash routing and parallel compilation. |

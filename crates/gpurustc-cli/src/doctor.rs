@@ -53,6 +53,8 @@ pub fn run_doctor() -> i32 {
     let abi_label = match abi {
         TargetAbi::Win64 => "Win64 (COFF .obj)",
         TargetAbi::SysV => "SysV (ELF64 .o)",
+        TargetAbi::Riscv32Imac => "RISC-V RV32IMAC (ELF32 .o)",
+        TargetAbi::Thumbv7em => "ARM Cortex-M Thumb-2 (ELF32 .o)",
     };
 
     println!("gpurustc doctor (v{version})");
@@ -250,6 +252,7 @@ pub fn run_doctor() -> i32 {
                 failed = true;
             }
         }
+        TargetAbi::Riscv32Imac | TargetAbi::Thumbv7em => {}
     }
 
     for pool in &active_pools {
