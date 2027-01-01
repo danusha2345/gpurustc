@@ -297,10 +297,16 @@ pub fn strip_64bit_norm_for_mcu_target(module: &mut MirModule, is_thumb: bool) {
     strip_64bit_norm_for_mcu_abi(module, abi);
 }
 
-/// Full ABI-aware MCU normalization pass (`Riscv32Imac`, `Thumbv7em`, `Thumbv6m`).
+/// Full ABI-aware MCU normalization pass (`Riscv32Imac`, `Thumbv7em`, `Thumbv6m`, `XtensaEsp32s3`).
 pub fn strip_64bit_norm_for_mcu_abi(module: &mut MirModule, abi: TargetAbi) {
     let is_thumb = abi.is_thumb();
     let is_v6m = abi.is_thumbv6m();
+    let is_xtensa = abi.is_xtensa();
+    let fold_target = if is_xtensa {
+        FoldTarget::Xtensa
+    } else {
+        FoldTarget::Mcu { is_thumb, is_v6m }
+    };
     let mut new_insts = Vec::with_capacity(module.insts.len());
     for func in &mut module.funcs {
         let s = func.inst_offset as usize;
@@ -420,13 +426,15 @@ pub fn strip_64bit_norm_for_mcu_abi(module: &mut MirModule, abi: TargetAbi) {
         fold_branchless_abs(&mut fi, &mut next_reg, 31);
         fold_leaf_tail_returns(&mut fi, is_thumb);
         sink_pure_def_past_last_read(&mut fi, next_reg);
-        split_multi_use_foldable_consts(&mut fi, &mut next_reg, is_thumb, is_v6m);
-        sink_single_use_consts(&mut fi, next_reg, is_thumb, is_v6m);
-        hoist_loop_large_consts(&mut fi, next_reg, is_thumb, is_v6m);
+        split_multi_use_foldable_consts_for_target(&mut fi, &mut next_reg, fold_target);
+        sink_single_use_consts_for_target(&mut fi, next_reg, fold_target);
+        if !is_xtensa {
+            hoist_loop_large_consts(&mut fi, next_reg, is_thumb, is_v6m);
+        }
         eliminate_dead_code(&mut fi, next_reg);
         coalesce_dead_copies(&mut fi, next_reg);
         coalesce_inplace_loop_updates(&mut fi, next_reg);
-        reuse_dead_vregs(&mut fi, &mut next_reg, is_thumb, is_v6m);
+        reuse_dead_vregs_for_target(&mut fi, &mut next_reg, fold_target);
         compact_vregs(&mut fi, &mut next_reg);
 
         let new_off = new_insts.len() as u32;
@@ -2053,6 +2061,7 @@ fn is_cmp_op(op: u16) -> bool {
 enum FoldTarget {
     X86_64,
     Mcu { is_thumb: bool, is_v6m: bool },
+    Xtensa,
 }
 
 #[inline]
@@ -2067,6 +2076,21 @@ fn is_foldable_const_for_target(next_op: u16, imm: i64, target: FoldTarget) -> b
         FoldTarget::Mcu { is_thumb, is_v6m } => {
             is_mcu_foldable_const_for_op(next_op, imm, is_thumb, is_v6m)
         }
+        FoldTarget::Xtensa => match next_op {
+            x if x == MirOp::Add as u16 => (-128..=127).contains(&imm),
+            x if x == MirOp::Sub as u16 => (-127..=128).contains(&imm),
+            x if x == MirOp::BitAnd as u16 => {
+                (1..=0xFFFF).contains(&imm) && ((imm + 1) & imm) == 0
+            }
+            x if x == MirOp::Shl as u16
+                || x == MirOp::Shr as u16
+                || x == MirOp::ShrU as u16 =>
+            {
+                (0..=31).contains(&imm)
+            }
+            x if x == MirOp::CmpEq as u16 || x == MirOp::CmpNe as u16 => imm == 0,
+            _ => false,
+        },
     }
 }
 
@@ -3990,19 +4014,6 @@ fn fold_mcu_lsb_mul(insts: &mut Vec<MirInst>, next_reg: &mut usize) {
 /// `hi >> 1` in 64-bit shifts) into dedicated single-use `ConstI64`s immediately
 /// before each consumer. This unlocks immediate folding (`lsrs #1`, `srli 1`,
 /// `andi`, `adds`) and frees a physical register, preventing Thumb-1 stack spills.
-fn split_multi_use_foldable_consts(
-    insts: &mut Vec<MirInst>,
-    next_reg: &mut usize,
-    is_thumb: bool,
-    is_v6m: bool,
-) {
-    split_multi_use_foldable_consts_for_target(
-        insts,
-        next_reg,
-        FoldTarget::Mcu { is_thumb, is_v6m },
-    );
-}
-
 fn split_multi_use_foldable_consts_for_target(
     insts: &mut Vec<MirInst>,
     next_reg: &mut usize,
@@ -4497,15 +4508,6 @@ fn coalesce_inplace_loop_updates(insts: &mut [MirInst], next_reg: usize) {
 /// Sink single-def, single-use foldable `ConstI64` instructions within the same
 /// basic block to immediately before their sole consumer (swapping commutative
 /// operands if needed) so MCU immediate-folding peepholes always trigger.
-fn sink_single_use_consts(
-    insts: &mut Vec<MirInst>,
-    next_reg: usize,
-    is_thumb: bool,
-    is_v6m: bool,
-) {
-    sink_single_use_consts_for_target(insts, next_reg, FoldTarget::Mcu { is_thumb, is_v6m });
-}
-
 fn sink_single_use_consts_for_target(
     insts: &mut Vec<MirInst>,
     next_reg: usize,
@@ -4611,10 +4613,6 @@ fn sink_single_use_consts_for_target(
 /// register slots while pinning only genuinely foldable `ConstI64` and fusable
 /// `Cmp* + BrIfZero` single-use temps so MCU `leaf_rvc_mode` / `leaf_low_mode`
 /// stay active without pushing callee-saved registers or spilling to stack.
-fn reuse_dead_vregs(func_insts: &mut Vec<MirInst>, next_reg: &mut usize, is_thumb: bool, is_v6m: bool) {
-    reuse_dead_vregs_for_target(func_insts, next_reg, FoldTarget::Mcu { is_thumb, is_v6m });
-}
-
 fn reuse_dead_vregs_for_target(
     func_insts: &mut Vec<MirInst>,
     next_reg: &mut usize,

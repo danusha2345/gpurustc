@@ -179,6 +179,11 @@ pub fn emu_exec_i32(
         TargetAbi::Riscv32Imac => exec_rv32(&res.code, entry_pc, args, mmio),
         TargetAbi::Thumbv7em => exec_thumbv7m(&res.code, entry_pc, args, mmio, false),
         TargetAbi::Thumbv6m => exec_thumbv7m(&res.code, entry_pc, args, mmio, true),
+        TargetAbi::XtensaEsp32s3 => {
+            let slots: Vec<u32> = args.iter().map(|&v| v as u32).collect();
+            let (a2, _) = exec_xtensa_slots(&res.code, entry_pc, &slots, mmio)?;
+            Ok(a2 as i32)
+        }
         other => Err(format!("emu_exec_i32 requires MCU TargetAbi (got {other:?})")),
     }
 }
@@ -216,6 +221,7 @@ pub fn emu_exec_u64_slots(
             let (r0, r1, _) = exec_thumb_full(&res.code, entry_pc, slots, &[], mmio, true)?;
             (r0, r1)
         }
+        TargetAbi::XtensaEsp32s3 => exec_xtensa_slots(&res.code, entry_pc, slots, mmio)?,
         other => return Err(format!("emu_exec_u64_slots requires MCU TargetAbi (got {other:?})")),
     };
     Ok((lo as u64) | ((hi as u64) << 32))
@@ -1334,4 +1340,360 @@ fn exec_thumb_full(
         pc = next_pc;
     }
     Err("Thumb-2 emulator step limit exceeded".into())
+}
+
+/// Software emulator for emitted Tensilica Xtensa LX7 (Windowed ABI) code.
+fn exec_xtensa_slots(
+    code: &[u8],
+    entry_pc: u32,
+    slots: &[u32],
+    mmio: &mut MmioBank,
+) -> Result<(u32, u32), String> {
+    // Poison uninitialized stack memory (including [sp+0..16) register-window save area)
+    // so reads from skipped/unallocated vregs can never silently pass emulation.
+    let mut mem = vec![0xA5u8; STACK_SIZE];
+    let stack_base = STACK_TOP - STACK_SIZE as u32;
+    let mut sp = STACK_TOP - 64;
+    let stack_offset = |addr: u32| -> Option<usize> {
+        if addr >= stack_base && addr < STACK_TOP {
+            Some((addr - stack_base) as usize)
+        } else {
+            None
+        }
+    };
+    let read_u8 = |pc: u32| -> Result<u8, String> {
+        let off = pc.wrapping_sub(CODE_BASE) as usize;
+        code.get(off)
+            .copied()
+            .ok_or_else(|| format!("Xtensa fetch OOB at 0x{pc:08x}"))
+    };
+    let load_u8 = |addr: u32, mem: &[u8], mmio: &mut MmioBank| -> Result<u8, String> {
+        if let Some(o) = stack_offset(addr) {
+            return Ok(mem[o]);
+        }
+        Ok(mmio.read_u8(addr))
+    };
+    let load_u16 = |addr: u32, mem: &[u8], mmio: &mut MmioBank| -> Result<u16, String> {
+        if let Some(o) = stack_offset(addr) {
+            return Ok(u16::from_le_bytes([mem[o], mem[o + 1]]));
+        }
+        Ok(mmio.read_u16(addr))
+    };
+    let load_u32 = |addr: u32, mem: &[u8], mmio: &mut MmioBank| -> Result<u32, String> {
+        if addr >= CODE_BASE && addr + 4 <= CODE_BASE + code.len() as u32 {
+            let o = (addr - CODE_BASE) as usize;
+            return Ok(u32::from_le_bytes([code[o], code[o + 1], code[o + 2], code[o + 3]]));
+        }
+        if let Some(o) = stack_offset(addr) {
+            return Ok(u32::from_le_bytes([mem[o], mem[o + 1], mem[o + 2], mem[o + 3]]));
+        }
+        Ok(mmio.read_u32(addr))
+    };
+    let store_u8 = |addr: u32, val: u8, mem: &mut [u8], mmio: &mut MmioBank| {
+        if let Some(o) = stack_offset(addr) {
+            mem[o] = val;
+        } else {
+            mmio.write_u8(addr, val);
+        }
+    };
+    let store_u16 = |addr: u32, val: u16, mem: &mut [u8], mmio: &mut MmioBank| {
+        if let Some(o) = stack_offset(addr) {
+            mem[o..o + 2].copy_from_slice(&val.to_le_bytes());
+        } else {
+            mmio.write_u16(addr, val);
+        }
+    };
+    let store_u32 = |addr: u32, val: u32, mem: &mut [u8], mmio: &mut MmioBank| {
+        if let Some(o) = stack_offset(addr) {
+            mem[o..o + 4].copy_from_slice(&val.to_le_bytes());
+        } else {
+            mmio.write_u32(addr, val);
+        }
+    };
+
+    // Pass extra stack args (>6 slots) above initial entry frame
+    let mut a = [0u32; 16];
+    a[1] = sp;
+    for (i, &val) in slots.iter().enumerate() {
+        if i < 6 {
+            a[2 + i] = val;
+        } else {
+            let off = sp.wrapping_add((i as u32 - 6) * 4);
+            store_u32(off, val, &mut mem, mmio);
+        }
+    }
+    let _ = &mut sp;
+    // Call window stack: saves (caller a[0..16], return_pc)
+    let mut frames: Vec<([u32; 16], u32)> = Vec::new();
+    let mut sar: u32 = 0;
+    let mut pc = entry_pc;
+    let mut entered_root = false;
+
+    for _step in 0..200_000usize {
+        let b0 = read_u8(pc)?;
+        let is_narrow = (b0 & 0x08) != 0;
+        let next_pc = pc.wrapping_add(if is_narrow { 2 } else { 3 });
+        let mut target_pc = next_pc;
+
+        if is_narrow {
+            let b1 = read_u8(pc + 1)?;
+            let hw = (b0 as u16) | ((b1 as u16) << 8);
+            let op0 = hw & 0xF;
+            let t = ((hw >> 4) & 0xF) as usize;
+            let s = ((hw >> 8) & 0xF) as usize;
+            let r = ((hw >> 12) & 0xF) as usize;
+            match op0 {
+                0x8 => {
+                    // l32i.n t, s, imm4*4
+                    let addr = a[s].wrapping_add((r as u32) * 4);
+                    a[t] = load_u32(addr, &mem, mmio)?;
+                }
+                0x9 => {
+                    // s32i.n t, s, imm4*4
+                    let addr = a[s].wrapping_add((r as u32) * 4);
+                    store_u32(addr, a[t], &mut mem, mmio);
+                }
+                0xA => {
+                    // add.n r, s, t
+                    a[r] = a[s].wrapping_add(a[t]);
+                }
+                0xB => {
+                    // addi.n r, s, imm4 (0 => -1)
+                    let imm = if t == 0 { -1i32 } else { t as i32 };
+                    a[r] = a[s].wrapping_add(imm as u32);
+                }
+                0xC => {
+                    let op1 = (hw >> 6) & 3;
+                    if op1 < 2 {
+                        // movi.n s, imm7
+                        let raw = ((r as u32) & 0xF) | (((t as u32) & 0x7) << 4);
+                        let imm = if (raw & 0x60) == 0x60 {
+                            (raw | 0xFFFF_FF80) as i32
+                        } else {
+                            raw as i32
+                        };
+                        a[s] = imm as u32;
+                    } else if op1 == 2 {
+                        // beqz.n s, imm6
+                        let imm6 = ((r as u32) & 0xF) | (((t as u32) & 0x3) << 4);
+                        if a[s] == 0 {
+                            target_pc = pc.wrapping_add(4).wrapping_add(imm6);
+                        }
+                    } else {
+                        // bnez.n s, imm6
+                        let imm6 = ((r as u32) & 0xF) | (((t as u32) & 0x3) << 4);
+                        if a[s] != 0 {
+                            target_pc = pc.wrapping_add(4).wrapping_add(imm6);
+                        }
+                    }
+                }
+                0xD => match r {
+                    0 => a[t] = a[s], // mov.n t, s
+                    15 if s == 0 && t == 1 => {
+                        // retw.n
+                        if let Some((mut caller_a, ret_pc)) = frames.pop() {
+                            // Rotate return window back: callee a2..a3 -> caller a10..a11
+                            caller_a[10] = a[2];
+                            caller_a[11] = a[3];
+                            a = caller_a;
+                            target_pc = ret_pc;
+                        } else {
+                            return Ok((a[2], a[3]));
+                        }
+                    }
+                    15 if s == 0 && t == 3 => {} // nop.n
+                    _ => return Err(format!("unsupported Xtensa .n 0x{hw:04x} at pc=0x{pc:08x}")),
+                },
+                _ => return Err(format!("unsupported Xtensa .n 0x{hw:04x} at pc=0x{pc:08x}")),
+            }
+        } else {
+            let b1 = read_u8(pc + 1)?;
+            let b2 = read_u8(pc + 2)?;
+            let w = (b0 as u32) | ((b1 as u32) << 8) | ((b2 as u32) << 16);
+            let op0 = w & 0xF;
+            let t = ((w >> 4) & 0xF) as usize;
+            let s = ((w >> 8) & 0xF) as usize;
+            let r = ((w >> 12) & 0xF) as usize;
+            let op1 = (w >> 16) & 0xF;
+            let op2 = (w >> 20) & 0xF;
+            match op0 {
+                0x0 => match (op2, op1, r) {
+                    (0, 0, 1) if s == 0 && t == 0 => {} // nop (rare)
+                    (0, 0, 0) if s == 0 => {}
+                    (0, 2, 0) if s == 0 && t == 0 => {}
+                    (0, 0, 12) if s == 2 && t == 0 => {} // memw (0x0020C0)
+                    _ if (w & 0xFFFF_FF) == 0x0020C0 => {} // memw
+                    (1, 0, _) => a[r] = a[s] & a[t],
+                    (2, 0, _) => a[r] = a[s] | a[t],
+                    (3, 0, _) => a[r] = a[s] ^ a[t],
+                    (6, 0, _) => a[r] = (a[t] as i32).wrapping_neg() as u32,
+                    (11, 0, _) => a[r] = a[s].wrapping_mul(8).wrapping_add(a[t]),
+                    (12, 0, _) => a[r] = a[s].wrapping_sub(a[t]),
+                    _ if op1 == 0 && op2 == 4 => {
+                        match r {
+                            0 => sar = a[s] & 31, // ssr
+                            1 => sar = 32u32.wrapping_sub(a[s] & 31), // ssl
+                            4 => {
+                                // ssai
+                                let sa = (((w >> 4) & 1) << 4) | ((w >> 8) & 0xF);
+                                sar = sa;
+                            }
+                            _ => return Err(format!("unsupported Xtensa SAR op 0x{w:06x}")),
+                        }
+                    }
+                    _ if op1 == 1 => match op2 {
+                        0 | 1 => {
+                            // slli r, s, 32 - sh
+                            let sh = ((w >> 4) & 0xF) | (((w >> 20) & 1) << 4);
+                            let sa = (32 - sh) & 31;
+                            a[r] = a[s].wrapping_shl(sa);
+                        }
+                        2 | 3 => {
+                            // srai r, t, sa
+                            let sa = ((w >> 8) & 0xF) | (((w >> 20) & 1) << 4);
+                            a[r] = ((a[t] as i32) >> sa) as u32;
+                        }
+                        4 => {
+                            // srli r, t, sa (0..15)
+                            a[r] = a[t] >> s;
+                        }
+                        8 => {
+                            // src r, s, t
+                            let sh = sar & 31;
+                            let combined = ((a[s] as u64) << 32) | (a[t] as u64);
+                            a[r] = (combined >> sh) as u32;
+                        }
+                        9 => a[r] = a[t].wrapping_shr(sar & 31), // srl
+                        10 => a[r] = a[s].wrapping_shl((32u32.wrapping_sub(sar)) & 31), // sll
+                        11 => a[r] = ((a[t] as i32) >> (sar & 31)) as u32, // sra
+                        _ => return Err(format!("unsupported Xtensa shift 0x{w:06x}")),
+                    },
+                    _ if op1 == 2 => match op2 {
+                        8 => a[r] = a[s].wrapping_mul(a[t]), // mull
+                        10 => a[r] = (((a[s] as u64) * (a[t] as u64)) >> 32) as u32, // muluh
+                        12 => a[r] = if a[t] == 0 { 0 } else { a[s] / a[t] }, // quou
+                        13 => {
+                            a[r] = if a[t] == 0 {
+                                0
+                            } else {
+                                (a[s] as i32).wrapping_div(a[t] as i32) as u32
+                            };
+                        }
+                        14 => a[r] = if a[t] == 0 { 0 } else { a[s] % a[t] }, // remu
+                        15 => {
+                            a[r] = if a[t] == 0 {
+                                0
+                            } else {
+                                (a[s] as i32).wrapping_rem(a[t] as i32) as u32
+                            };
+                        }
+                        _ => return Err(format!("unsupported Xtensa M/D op 0x{w:06x}")),
+                    },
+                    _ if (op1 & 0xE) == 4 => {
+                        // extui r, t, shiftimm, maskimm
+                        let sh = ((w >> 8) & 0xF) | (((w >> 16) & 1) << 4);
+                        let mb = ((w >> 20) & 0xF) + 1;
+                        let mask = if mb == 32 { u32::MAX } else { (1u32 << mb) - 1 };
+                        a[r] = (a[t].wrapping_shr(sh)) & mask;
+                    }
+                    _ => return Err(format!("unsupported Xtensa op0=0 0x{w:06x} at pc=0x{pc:08x}")),
+                },
+                0x1 => {
+                    // l32r t, off16
+                    let off16 = (((w >> 8) & 0xFFFF) | 0xFFFF_0000) as i32;
+                    let base = pc.wrapping_add(3) & !3;
+                    let addr = base.wrapping_add((off16 << 2) as u32);
+                    a[t] = load_u32(addr, &mem, mmio)?;
+                }
+                0x2 => {
+                    let imm8 = (w >> 16) & 0xFF;
+                    match r {
+                        0 => a[t] = load_u8(a[s].wrapping_add(imm8), &mem, mmio)? as u32,
+                        1 => a[t] = load_u16(a[s].wrapping_add(imm8 * 2), &mem, mmio)? as u32,
+                        2 => a[t] = load_u32(a[s].wrapping_add(imm8 * 4), &mem, mmio)?,
+                        4 => store_u8(a[s].wrapping_add(imm8), a[t] as u8, &mut mem, mmio),
+                        5 => store_u16(a[s].wrapping_add(imm8 * 2), a[t] as u16, &mut mem, mmio),
+                        6 => store_u32(a[s].wrapping_add(imm8 * 4), a[t], &mut mem, mmio),
+                        10 => {
+                            // movi t, imm12
+                            let raw = ((w >> 16) & 0xFF) | (((w >> 8) & 0xF) << 8);
+                            a[t] = sext(raw, 12) as u32;
+                        }
+                        12 => {
+                            // addi t, s, imm8
+                            a[t] = a[s].wrapping_add(sext(imm8, 8) as u32);
+                        }
+                        13 => {
+                            // addmi t, s, imm8 << 8
+                            a[t] = a[s].wrapping_add((sext(imm8, 8) << 8) as u32);
+                        }
+                        _ => return Err(format!("unsupported Xtensa op0=2 0x{w:06x}")),
+                    }
+                }
+                0x5 => {
+                    // call8 off18
+                    let n = (w >> 4) & 3;
+                    if n != 2 {
+                        return Err(format!("unsupported Xtensa call{n} 0x{w:06x}"));
+                    }
+                    let off18 = sext(w >> 6, 18);
+                    let call_base = pc.wrapping_add(3) & !3;
+                    let callee = call_base.wrapping_add((off18 << 2) as u32);
+                    let mut callee_a = [0u32; 16];
+                    callee_a[0] = next_pc;
+                    callee_a[1] = a[1];
+                    callee_a[2..8].copy_from_slice(&a[10..16]);
+                    frames.push((a, next_pc));
+                    a = callee_a;
+                    target_pc = callee;
+                }
+                0x6 => {
+                    let n = (w >> 4) & 3;
+                    if n == 0 {
+                        // j off18
+                        let off18 = sext(w >> 6, 18);
+                        target_pc = pc.wrapping_add(4).wrapping_add(off18 as u32);
+                    } else if n == 3 && ((w >> 6) & 3) == 0 {
+                        // entry a1, imm12*8
+                        let frame_sz = ((w >> 12) & 0xFFF) * 8;
+                        a[s] = a[s].wrapping_sub(frame_sz);
+                        entered_root = true;
+                    } else if n == 1 && ((w >> 6) & 3) == 0 {
+                        // beqz s, imm12
+                        let off12 = sext(w >> 12, 12);
+                        if a[s] == 0 {
+                            target_pc = pc.wrapping_add(4).wrapping_add(off12 as u32);
+                        }
+                    } else if n == 1 && ((w >> 6) & 3) == 1 {
+                        // bnez s, imm12
+                        let off12 = sext(w >> 12, 12);
+                        if a[s] != 0 {
+                            target_pc = pc.wrapping_add(4).wrapping_add(off12 as u32);
+                        }
+                    } else {
+                        return Err(format!("unsupported Xtensa op0=6 0x{w:06x} at pc=0x{pc:08x}"));
+                    }
+                }
+                0x7 => {
+                    let rel = sext(w >> 16, 8);
+                    let take = match r {
+                        1 => a[s] == a[t],
+                        9 => a[s] != a[t],
+                        2 => (a[s] as i32) < (a[t] as i32),
+                        10 => (a[s] as i32) >= (a[t] as i32),
+                        3 => a[s] < a[t],
+                        11 => a[s] >= a[t],
+                        _ => return Err(format!("unsupported Xtensa bcc 0x{w:06x}")),
+                    };
+                    if take {
+                        target_pc = pc.wrapping_add(4).wrapping_add(rel as u32);
+                    }
+                }
+                _ => return Err(format!("unsupported Xtensa op0={op0} 0x{w:06x} at pc=0x{pc:08x}")),
+            }
+        }
+        let _ = entered_root;
+        pc = target_pc;
+    }
+    Err("Xtensa emulator step limit exceeded".into())
 }

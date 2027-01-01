@@ -1407,7 +1407,7 @@ impl<'a, 'tcx> FnLowerer<'a, 'tcx> {
             for sp in args {
                 let (ar, a_hi, aty, _) = self.lower_operand(&sp.node)?;
                 if aty.is_pair64(self.is_mcu_32bit) {
-                    if self.abi.is_thumb() {
+                    if self.abi.is_thumb() || self.abi.is_xtensa() {
                         slot = (slot + 1) & !1;
                     }
                     if slot + 2 > MAX_PARAMS {
@@ -1550,7 +1550,7 @@ fn lower_instance<'tcx>(
                 .push(MirInst::new(MirOp::FParam32, r, 0, 0, f32_slot as i64));
             f32_slot += 1;
         } else if pty.is_pair64(is_mcu_32bit) {
-            if abi.is_thumb() {
+            if abi.is_thumb() || abi.is_xtensa() {
                 int_slot = (int_slot + 1) & !1;
             }
             if int_slot + 2 > MAX_PARAMS {

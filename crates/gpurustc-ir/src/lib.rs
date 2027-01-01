@@ -277,6 +277,7 @@ pub enum TargetAbi {
     Riscv32Imac = 2,
     Thumbv7em = 3,
     Thumbv6m = 4,
+    XtensaEsp32s3 = 5,
 }
 
 impl TargetAbi {
@@ -294,6 +295,7 @@ impl TargetAbi {
             2 => Some(Self::Riscv32Imac),
             3 => Some(Self::Thumbv7em),
             4 => Some(Self::Thumbv6m),
+            5 => Some(Self::XtensaEsp32s3),
             _ => None,
         }
     }
@@ -303,7 +305,10 @@ impl TargetAbi {
     }
 
     pub const fn is_mcu(self) -> bool {
-        matches!(self, Self::Riscv32Imac | Self::Thumbv7em | Self::Thumbv6m)
+        matches!(
+            self,
+            Self::Riscv32Imac | Self::Thumbv7em | Self::Thumbv6m | Self::XtensaEsp32s3
+        )
     }
 
     pub const fn is_riscv32(self) -> bool {
@@ -318,17 +323,25 @@ impl TargetAbi {
         matches!(self, Self::Thumbv6m)
     }
 
+    pub const fn is_xtensa(self) -> bool {
+        matches!(self, Self::XtensaEsp32s3)
+    }
+
     pub const fn object_extension(self) -> &'static str {
         match self {
             Self::Win64 => ".obj",
-            Self::SysV | Self::Riscv32Imac | Self::Thumbv7em | Self::Thumbv6m => ".o",
+            Self::SysV
+            | Self::Riscv32Imac
+            | Self::Thumbv7em
+            | Self::Thumbv6m
+            | Self::XtensaEsp32s3 => ".o",
         }
     }
 
     pub const fn code_alignment(self) -> usize {
         match self {
             Self::Win64 | Self::SysV => 16,
-            Self::Riscv32Imac | Self::Thumbv7em | Self::Thumbv6m => 4,
+            Self::Riscv32Imac | Self::Thumbv7em | Self::Thumbv6m | Self::XtensaEsp32s3 => 4,
         }
     }
 
@@ -339,12 +352,15 @@ impl TargetAbi {
             Self::Riscv32Imac => "riscv32imac",
             Self::Thumbv7em => "thumbv7em",
             Self::Thumbv6m => "thumbv6m",
+            Self::XtensaEsp32s3 => "xtensa-esp32s3",
         }
     }
 
     pub fn from_target_triple(triple: &str) -> Option<Self> {
         let t = triple.trim().to_ascii_lowercase();
-        if t.starts_with("riscv32") || t == "rv32imac" || t == "rv32im" || t == "rv32" {
+        if t.starts_with("xtensa") || t == "esp32s3" || t == "lx7" {
+            Some(Self::XtensaEsp32s3)
+        } else if t.starts_with("riscv32") || t == "rv32imac" || t == "rv32im" || t == "rv32" {
             Some(Self::Riscv32Imac)
         } else if t.starts_with("thumbv6m")
             || t == "thumb1"

@@ -56,7 +56,9 @@ fn is_mcu_32bit_mode() -> bool {
 
 #[inline]
 fn is_thumb_mcu_mode() -> bool {
-    current_mcu_abi().map(|a| a.is_thumb()).unwrap_or(false)
+    current_mcu_abi()
+        .map(|a| a.is_thumb() || a.is_xtensa())
+        .unwrap_or(false)
 }
 
 #[inline]
@@ -11353,6 +11355,94 @@ pub fn crc64(poly: u64, reflect: bool, mut value: u64) -> u64 {
                 )
                 .unwrap();
                 assert_eq!(got, ref_crc64(poly, reflect, val), "thumbv6m crc64 reflect={reflect}");
+            }
+        }
+    }
+
+    #[test]
+    fn wave19_xtensa_crc64_and_mir_parity() {
+        let src = r#"#![no_std]
+pub fn crc64(poly: u64, reflect: bool, mut value: u64) -> u64 {
+    if reflect {
+        let mut i = 0;
+        while i < 8 {
+            value = (value >> 1) ^ ((value & 1) * poly);
+            i += 1;
+        }
+    } else {
+        value <<= 56;
+        let mut i = 0;
+        while i < 8 {
+            value = (value << 1) ^ (((value >> 63) & 1) * poly);
+            i += 1;
+        }
+    }
+    value
+}
+"#;
+        let tmp = std::env::temp_dir().join(format!("gpurustc_w19_xt_{}", std::process::id()));
+        let src_path = tmp.with_extension("rs");
+        let mir_path = tmp.with_extension("mir");
+        std::fs::write(&src_path, src).expect("write xtensa crc64 src");
+        let status = std::process::Command::new("rustc")
+            .args([
+                "--edition",
+                "2024",
+                "--crate-type",
+                "lib",
+                "--target",
+                "riscv32imac-unknown-none-elf",
+                "--emit=mir",
+                "-C",
+                "opt-level=0",
+                "-o",
+            ])
+            .arg(&mir_path)
+            .arg(&src_path)
+            .status()
+            .expect("invoke rustc on xtensa crc64");
+        let _ = std::fs::remove_file(&src_path);
+        assert!(status.success(), "rustc failed on xtensa crc64");
+        let mir_text = std::fs::read_to_string(&mir_path).expect("read xtensa crc64 mir");
+        let _ = std::fs::remove_file(&mir_path);
+
+        let ref_crc64 = |poly: u64, reflect: bool, mut v: u64| -> u64 {
+            if reflect {
+                for _ in 0..8 {
+                    v = (v >> 1) ^ ((v & 1).wrapping_mul(poly));
+                }
+            } else {
+                v <<= 56;
+                for _ in 0..8 {
+                    v = (v << 1) ^ (((v >> 63) & 1).wrapping_mul(poly));
+                }
+            }
+            v
+        };
+
+        let (mut m, _) = parse_rustc_mir_for_target(&mir_text, TargetAbi::XtensaEsp32s3)
+            .expect("parse crc64 for xtensa");
+        gpurustc_codegen::optimize_mir_module_for_abi(
+            &mut m,
+            gpurustc_ir::OptLevel::Os,
+            TargetAbi::XtensaEsp32s3,
+        );
+        let res = codegen_module_cpu(&m, TargetAbi::XtensaEsp32s3).expect("codegen crc64 xtensa");
+        let mut mmio = gpurustc_codegen::emu_mcu::MmioBank::default();
+        for &reflect in &[false, true] {
+            for &(poly, val) in &[
+                (0x42F0_E1EB_A9EA_3693u64, 0x3132_3334_3536_3738u64),
+                (0xC96C_5795_D787_0F42u64, 0x0123_4567_89AB_CDEFu64),
+            ] {
+                let got = gpurustc_codegen::emu_mcu::emu_exec_u64_slots(
+                    &res,
+                    "crc64",
+                    // Xtensa ABI aligns 64-bit args to even register pairs: (a2,a3)=poly, a4=reflect, pad a5, (a6,a7)=value
+                    &[poly as u32, (poly >> 32) as u32, reflect as u32, 0, val as u32, (val >> 32) as u32],
+                    &mut mmio,
+                )
+                .unwrap();
+                assert_eq!(got, ref_crc64(poly, reflect, val), "xtensa crc64 reflect={reflect}");
             }
         }
     }

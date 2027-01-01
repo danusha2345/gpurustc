@@ -10,6 +10,7 @@ pub mod emu_mcu;
 pub mod opt;
 pub mod riscv32;
 pub mod thumbv7m;
+pub mod xtensa;
 
 pub use elf32::{write_elf32_object, write_object_file};
 pub use opt::{
@@ -1583,6 +1584,8 @@ fn codegen_module_mcu_cpu(module: &MirModule, abi: TargetAbi) -> Result<CodegenR
         while (code.len() & 3) != 0 {
             if abi.is_riscv32() {
                 code.extend_from_slice(&0x0001u16.to_le_bytes()); // c.nop
+            } else if abi.is_xtensa() {
+                code.push(0x00); // 1-byte zero pad (handles odd lengths from 3-byte Xtensa insns)
             } else {
                 code.extend_from_slice(&0xBF00u16.to_le_bytes()); // thumb nop
             }
@@ -1591,6 +1594,8 @@ fn codegen_module_mcu_cpu(module: &MirModule, abi: TargetAbi) -> Result<CodegenR
         let slice = &module.insts[f.inst_offset as usize..(f.inst_offset + f.inst_count) as usize];
         let emitted = if abi.is_riscv32() {
             riscv32::emit_function_riscv32_with_relocs(f, slice)
+        } else if abi.is_xtensa() {
+            xtensa::emit_function_xtensa_with_relocs(f, slice)
         } else {
             thumbv7m::emit_function_thumb_with_relocs(f, slice, abi.is_thumbv6m())
         };
@@ -1641,6 +1646,8 @@ fn codegen_module_mcu_cpu(module: &MirModule, abi: TargetAbi) -> Result<CodegenR
         let patch_pos = r.patch_offset as usize;
         if abi.is_riscv32() {
             riscv32::patch_riscv32_jal(&mut code, patch_pos, target_off)?;
+        } else if abi.is_xtensa() {
+            xtensa::patch_xtensa_call8(&mut code, patch_pos, target_off)?;
         } else {
             thumbv7m::patch_thumbv7m_bl(&mut code, patch_pos, target_off)?;
         }
@@ -3243,6 +3250,192 @@ mod tests {
             } else {
                 assert!(res.metas[0].code_len <= 14, "v7em gpio_bic len={} B", res.metas[0].code_len);
             }
+        }
+    }
+
+    #[test]
+    fn wave19_xtensa_lx7_cpu_elf32_and_emu_parity() {
+        let mut m = MirModule::default();
+
+        // Func 0: xt_leaf(a, b, c, d) -> a + b - c, rotr32(7), extui, muluh, l32r 0xEDB88320
+        let f0_off = m.insts.len() as u32;
+        m.insts.extend_from_slice(&[
+            MirInst::new(MirOp::Param, 0, 0, 0, 0),
+            MirInst::new(MirOp::Param, 1, 0, 0, 1),
+            MirInst::new(MirOp::Param, 2, 0, 0, 2),
+            MirInst::new(MirOp::Param, 3, 0, 0, 3),
+            MirInst::new(MirOp::Add, 4, 0, 1, 0),
+            MirInst::new(MirOp::Sub, 5, 4, 2, 0),
+            MirInst::new(MirOp::Rotr32, 6, 5, 0, 7),
+            MirInst::new(MirOp::ConstI64, 7, 0, 0, 0xFFFF),
+            MirInst::new(MirOp::BitAnd, 8, 6, 7, 0),
+            MirInst::new(MirOp::MulHiU, 9, 2, 3, 0),
+            MirInst::new(MirOp::BitXor, 10, 8, 9, 0),
+            MirInst::new(MirOp::ConstI64, 11, 0, 0, 0xEDB8_8320u32 as i64),
+            MirInst::new(MirOp::BitXor, 12, 10, 11, 0),
+            MirInst::new(MirOp::Ret, 0, 12, 0, 0),
+        ]);
+        m.func_names.push("xt_leaf".into());
+        m.funcs.push(MirFuncHeader {
+            inst_offset: f0_off,
+            inst_count: (m.insts.len() as u32) - f0_off,
+            param_count: 4,
+            reg_count: 13,
+            flags: 0,
+        });
+
+        // Func 1: xt_div_shift_cmp(a, b, s) -> div/rem/divu/remu + dyn shifts + cmp
+        let f1_off = m.insts.len() as u32;
+        m.insts.extend_from_slice(&[
+            MirInst::new(MirOp::Param, 0, 0, 0, 0),
+            MirInst::new(MirOp::Param, 1, 0, 0, 1),
+            MirInst::new(MirOp::Param, 2, 0, 0, 2),
+            MirInst::new(MirOp::Div, 3, 0, 1, 0),
+            MirInst::new(MirOp::Rem, 4, 0, 1, 0),
+            MirInst::new(MirOp::DivU, 5, 0, 1, 0),
+            MirInst::new(MirOp::RemU, 6, 0, 1, 0),
+            MirInst::new(MirOp::Shl, 7, 3, 2, 0),
+            MirInst::new(MirOp::ShrU, 8, 5, 2, 0),
+            MirInst::new(MirOp::Shr, 9, 4, 2, 0),
+            MirInst::new(MirOp::BitXor, 10, 7, 8, 0),
+            MirInst::new(MirOp::BitXor, 11, 10, 9, 0),
+            MirInst::new(MirOp::Add, 12, 11, 6, 0),
+            MirInst::new(MirOp::CmpLt, 13, 0, 1, 0),
+            MirInst::new(MirOp::Add, 14, 12, 13, 0),
+            MirInst::new(MirOp::CmpLtU, 15, 0, 1, 0),
+            MirInst::new(MirOp::Add, 16, 14, 15, 0),
+            MirInst::new(MirOp::Ret, 0, 16, 0, 0),
+        ]);
+        m.func_names.push("xt_div_shift_cmp".into());
+        m.funcs.push(MirFuncHeader {
+            inst_offset: f1_off,
+            inst_count: (m.insts.len() as u32) - f1_off,
+            param_count: 3,
+            reg_count: 17,
+            flags: 0,
+        });
+
+        // Func 2: xt_mem_call(addr, val) -> MMIO read/write + Fence + call8 xt_leaf
+        let f2_off = m.insts.len() as u32;
+        m.insts.extend_from_slice(&[
+            MirInst::new(MirOp::Param, 0, 0, 0, 0),
+            MirInst::new(MirOp::Param, 1, 0, 0, 1),
+            MirInst::new(MirOp::Fence, 0, 0, 0, 0),
+            MirInst::new(MirOp::Store32, 0, 0, 1, 0),
+            MirInst::new(MirOp::Load32, 2, 0, 0, 0),
+            MirInst::new(MirOp::Arg, 0, 2, 0, 0),
+            MirInst::new(MirOp::Arg, 0, 1, 0, 1),
+            MirInst::new(MirOp::Arg, 0, 2, 0, 2),
+            MirInst::new(MirOp::Arg, 0, 1, 0, 3),
+            MirInst::new(MirOp::Call, 3, 0, 0, 0), // call8 xt_leaf
+            MirInst::new(MirOp::Ret, 0, 3, 0, 0),
+        ]);
+        m.func_names.push("xt_mem_call".into());
+        m.funcs.push(MirFuncHeader {
+            inst_offset: f2_off,
+            inst_count: (m.insts.len() as u32) - f2_off,
+            param_count: 2,
+            reg_count: 4,
+            flags: 0,
+        });
+
+        // Func 3: xt_crc32_loop(crc, byte) -> 8-iter CRC32 loop with literal pool 0xEDB88320
+        let f3_off = m.insts.len() as u32;
+        m.insts.extend_from_slice(&[
+            MirInst::new(MirOp::Param, 0, 0, 0, 0),
+            MirInst::new(MirOp::Param, 1, 0, 0, 1),
+            MirInst::new(MirOp::BitXor, 0, 0, 1, 0),
+            MirInst::new(MirOp::ConstI64, 2, 0, 0, 8),
+            MirInst::new(MirOp::ConstI64, 3, 0, 0, 0xEDB8_8320u32 as i64),
+            MirInst::new(MirOp::Label, 0, 0, 0, 0),
+            MirInst::new(MirOp::ConstI64, 4, 0, 0, 1),
+            MirInst::new(MirOp::BitAnd, 5, 0, 4, 0),
+            MirInst::new(MirOp::ConstI64, 6, 0, 0, 1),
+            MirInst::new(MirOp::ShrU, 0, 0, 6, 0),
+            MirInst::new(MirOp::BrIfZero, 0, 5, 0, 1),
+            MirInst::new(MirOp::BitXor, 0, 0, 3, 0),
+            MirInst::new(MirOp::Label, 0, 0, 0, 1),
+            MirInst::new(MirOp::ConstI64, 7, 0, 0, 1),
+            MirInst::new(MirOp::Sub, 2, 2, 7, 0),
+            MirInst::new(MirOp::BrIfZero, 0, 2, 0, 2),
+            MirInst::new(MirOp::Jmp, 0, 0, 0, 0),
+            MirInst::new(MirOp::Label, 0, 0, 0, 2),
+            MirInst::new(MirOp::Ret, 0, 0, 0, 0),
+        ]);
+        m.func_names.push("xt_crc32_loop".into());
+        m.funcs.push(MirFuncHeader {
+            inst_offset: f3_off,
+            inst_count: (m.insts.len() as u32) - f3_off,
+            param_count: 2,
+            reg_count: 8,
+            flags: 0,
+        });
+
+        // Func 4: xt_ret2(lo, hi) -> Ret2(hi, lo) (exercises register swap!)
+        let f4_off = m.insts.len() as u32;
+        m.insts.extend_from_slice(&[
+            MirInst::new(MirOp::Param, 0, 0, 0, 0),
+            MirInst::new(MirOp::Param, 1, 0, 0, 1),
+            MirInst::new(MirOp::Ret2, 0, 1, 0, 0),
+        ]);
+        m.func_names.push("xt_ret2".into());
+        m.funcs.push(MirFuncHeader {
+            inst_offset: f4_off,
+            inst_count: (m.insts.len() as u32) - f4_off,
+            param_count: 2,
+            reg_count: 2,
+            flags: 0,
+        });
+
+        let abi = TargetAbi::XtensaEsp32s3;
+        optimize_mir_module_for_abi(&mut m, gpurustc_ir::OptLevel::Os, abi);
+        let res = codegen_module_cpu(&m, abi).expect("Xtensa codegen");
+        let elf = write_object_file(&res).expect("Xtensa ELF32 .o");
+        assert_eq!(&elf[0..4], b"\x7fELF");
+        assert_eq!(u16::from_le_bytes([elf[18], elf[19]]), 94, "EM_XTENSA == 94");
+        assert_eq!(u32::from_le_bytes([elf[36], elf[37], elf[38], elf[39]]), 0x300);
+
+        let mut mmio = emu_mcu::MmioBank::default();
+        let ref_leaf = |a: u32, b: u32, c: u32, d: u32| -> u32 {
+            let v = a.wrapping_add(b).wrapping_sub(c).rotate_right(7) & 0xFFFF;
+            let mh = (((c as u64) * (d as u64)) >> 32) as u32;
+            (v ^ mh) ^ 0xEDB8_8320
+        };
+        assert_eq!(
+            emu_mcu::emu_exec_i32(&res, "xt_leaf", &[100, 200, 50, 0x1234_5678], &mut mmio).unwrap() as u32,
+            ref_leaf(100, 200, 50, 0x1234_5678)
+        );
+        let (a, b, s) = (-17i32, 5i32, 3u32);
+        let ref_ds = ((a / b).wrapping_shl(s) as u32)
+            ^ ((a as u32) / (b as u32)).wrapping_shr(s)
+            ^ ((a % b) >> s) as u32;
+        let ref_ds = ref_ds
+            .wrapping_add((a as u32) % (b as u32))
+            .wrapping_add((a < b) as u32)
+            .wrapping_add(((a as u32) < (b as u32)) as u32);
+        assert_eq!(
+            emu_mcu::emu_exec_i32(&res, "xt_div_shift_cmp", &[a, b, s as i32], &mut mmio).unwrap() as u32,
+            ref_ds
+        );
+        let got_mc = emu_mcu::emu_exec_i32(&res, "xt_mem_call", &[0x6000_0000, 0x0001_0003], &mut mmio).unwrap() as u32;
+        assert_eq!(got_mc, ref_leaf(0x0001_0003, 0x0001_0003, 0x0001_0003, 0x0001_0003));
+        assert_eq!(mmio.regs.get(&0x6000_0000).copied(), Some(0x0001_0003));
+
+        let mut ref_crc = 0xFFFF_FFFFu32 ^ 0xA5;
+        for _ in 0..8 {
+            ref_crc = (ref_crc >> 1) ^ ((ref_crc & 1).wrapping_mul(0xEDB8_8320));
+        }
+        assert_eq!(
+            emu_mcu::emu_exec_i32(&res, "xt_crc32_loop", &[0xFFFF_FFFFu32 as i32, 0xA5], &mut mmio).unwrap() as u32,
+            ref_crc
+        );
+        assert_eq!(
+            emu_mcu::emu_exec_u64_slots(&res, "xt_ret2", &[0x1122_3344, 0x5566_7788], &mut mmio).unwrap(),
+            0x1122_3344_5566_7788u64
+        );
+        // Optional local dump when inspecting with xtensa-esp32s3-elf-objdump
+        if let Ok(path) = std::env::var("GPURUSTC_DUMP_XTENSA_OBJ") {
+            let _ = std::fs::write(path, &elf);
         }
     }
 }

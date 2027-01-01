@@ -141,7 +141,52 @@ fn mcu_bytes_match_modulo_calls(
     };
     let mut pc = 0usize;
     while pc + 2 <= gb.len() {
-        if abi.is_riscv32() {
+        if abi.is_xtensa() {
+            if pc == 3 && gb.len() >= 8 && (gb[3] & 0x3F) == 0x06 && (cb[3] & 0x3F) == 0x06 {
+                let gw = (gb[3] as u32) | ((gb[4] as u32) << 8) | ((gb[5] as u32) << 16);
+                let cw = (cb[3] as u32) | ((cb[4] as u32) << 8) | ((cb[5] as u32) << 16);
+                if gw != cw {
+                    return false;
+                }
+                let rel = sext(gw >> 6, 18);
+                let next = (pc as i32 + 4 + rel) as usize;
+                if next > pc && next <= gb.len() {
+                    if gb[pc..next] != cb[pc..next] {
+                        return false;
+                    }
+                    pc = next;
+                    continue;
+                }
+            }
+            if (gb[pc] & 0x08) != 0 || (cb[pc] & 0x08) != 0 {
+                if gb[pc..pc + 2] != cb[pc..pc + 2] {
+                    return false;
+                }
+                pc += 2;
+                continue;
+            }
+            if pc + 3 > gb.len() {
+                return gb[pc..] == cb[pc..];
+            }
+            let gi = (gb[pc] as u32) | ((gb[pc + 1] as u32) << 8) | ((gb[pc + 2] as u32) << 16);
+            let ci = (cb[pc] as u32) | ((cb[pc + 1] as u32) << 8) | ((cb[pc + 2] as u32) << 16);
+            if gi != ci {
+                if (gi & 0x3F) != 0x25 || (ci & 0x3F) != 0x25 {
+                    return false;
+                }
+                let dec = |insn: u32, base: u32| -> u32 {
+                    let off18 = sext(insn >> 6, 18);
+                    let call_base = (base.wrapping_add(pc as u32).wrapping_add(3)) & !3;
+                    call_base.wrapping_add((off18 << 2) as u32)
+                };
+                let gt = g_off_to_fn.get(&dec(gi, g_base));
+                let ct = c_off_to_fn.get(&dec(ci, c_base));
+                if gt.is_none() || gt != ct {
+                    return false;
+                }
+            }
+            pc += 3;
+        } else if abi.is_riscv32() {
             let gh = u16::from_le_bytes([gb[pc], gb[pc + 1]]);
             let ch = u16::from_le_bytes([cb[pc], cb[pc + 1]]);
             if (gh & 3) != 3 || (ch & 3) != 3 {
@@ -234,7 +279,7 @@ pub(crate) fn verify_gpu_vs_cpu_codegen(
             cres.metas.len()
         ));
     }
-    let is_mcu = abi.is_riscv32() || abi.is_thumb();
+    let is_mcu = abi.is_mcu();
     let (g_off_to_fn, c_off_to_fn) = if is_mcu {
         let mut gm_map = std::collections::HashMap::with_capacity(gres.metas.len());
         let mut cm_map = std::collections::HashMap::with_capacity(cres.metas.len());
@@ -1327,8 +1372,9 @@ fn main() {
                     "riscv32" | "rv32" | "riscv32imac" => TargetAbi::Riscv32Imac,
                     "thumb" | "thumbv7m" | "thumbv7em" | "cortex-m" => TargetAbi::Thumbv7em,
                     "thumbv6m" | "thumb1" | "cortex-m0" | "armv6m" => TargetAbi::Thumbv6m,
+                    "xtensa" | "esp32s3" | "xtensa-esp32s3" | "xtensa-esp32s3-none-elf" | "lx7" => TargetAbi::XtensaEsp32s3,
                     other => {
-                        eprintln!("ERROR: unsupported --emit format '{other}' (expected 'coff', 'elf', 'riscv32imac', 'thumbv7em', or 'thumbv6m')");
+                        eprintln!("ERROR: unsupported --emit format '{other}' (expected 'coff', 'elf', 'riscv32imac', 'thumbv7em', 'thumbv6m', or 'xtensa-esp32s3')");
                         std::process::exit(1);
                     }
                 }
@@ -1970,8 +2016,9 @@ fn main() {
                     "riscv32" | "rv32" | "riscv32imac" => TargetAbi::Riscv32Imac,
                     "thumb" | "thumbv7m" | "thumbv7em" | "cortex-m" => TargetAbi::Thumbv7em,
                     "thumbv6m" | "thumb1" | "cortex-m0" | "armv6m" => TargetAbi::Thumbv6m,
+                    "xtensa" | "esp32s3" | "xtensa-esp32s3" | "xtensa-esp32s3-none-elf" | "lx7" => TargetAbi::XtensaEsp32s3,
                     other => {
-                        eprintln!("ERROR: unsupported --emit format '{other}' (expected 'coff', 'elf', 'riscv32imac', 'thumbv7em', or 'thumbv6m')");
+                        eprintln!("ERROR: unsupported --emit format '{other}' (expected 'coff', 'elf', 'riscv32imac', 'thumbv7em', 'thumbv6m', or 'xtensa-esp32s3')");
                         std::process::exit(1);
                     }
                 }

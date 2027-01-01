@@ -2,6 +2,7 @@
 crates/gpurustc-rustc-backend/target/
 examples/esp32c6_lcd_demo/target/
 examples/esp32c6_wifi_imu_demo/target/
+examples/esp32s3_touch_imu_demo/target/
 examples/stm32f051_discovery_demo/target/
 **/*.rs.bk
 *.pdb

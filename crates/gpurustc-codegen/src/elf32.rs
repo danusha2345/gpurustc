@@ -15,9 +15,11 @@ use crate::riscv32::encode_j;
 use crate::{write_coff_x64, write_elf64_x86_64};
 
 const EM_ARM: u16 = 40;
+const EM_XTENSA: u16 = 94;
 const EM_RISCV: u16 = 243;
 const EF_RISCV_RVC: u32 = 0x0001;
 const EF_ARM_EABI_VER5: u32 = 0x0500_0000;
+const EF_XTENSA_MACH_BASE: u32 = 0x0000_0300;
 const SHT_PROGBITS: u32 = 1;
 const SHT_SYMTAB: u32 = 2;
 const SHT_STRTAB: u32 = 3;
@@ -30,6 +32,7 @@ const SHF_EXECINSTR: u32 = 0x4;
 const SHF_INFO_LINK: u32 = 0x40;
 const R_ARM_THM_CALL: u32 = 10;
 const R_RISCV_JAL: u32 = 17;
+const R_XTENSA_SLOT0_OP: u32 = 20;
 const MAX_PER_FN_SECTIONS: usize = 10_000;
 
 fn build_riscv_attributes() -> Vec<u8> {
@@ -96,7 +99,7 @@ pub fn write_elf32_object_with_ext_calls(
     res: &CodegenResult,
     ext_calls: &[(usize, u32, String)],
 ) -> Result<Vec<u8>, String> {
-    let (e_machine, e_flags, attr_name, attr_type, attr_bytes, thumb_bit, is_riscv) = match res.abi {
+    let (e_machine, e_flags, attr_name, attr_type, attr_bytes, thumb_bit, is_riscv, is_xtensa) = match res.abi {
         TargetAbi::Riscv32Imac => (
             EM_RISCV,
             EF_RISCV_RVC,
@@ -105,6 +108,7 @@ pub fn write_elf32_object_with_ext_calls(
             build_riscv_attributes(),
             0u32,
             true,
+            false,
         ),
         TargetAbi::Thumbv7em | TargetAbi::Thumbv6m => (
             EM_ARM,
@@ -114,6 +118,17 @@ pub fn write_elf32_object_with_ext_calls(
             build_arm_attributes(res.abi.is_thumbv6m()),
             1u32, // Mandatory Thumb interworking LSB on ARM STT_FUNC symbols
             false,
+            false,
+        ),
+        TargetAbi::XtensaEsp32s3 => (
+            EM_XTENSA,
+            EF_XTENSA_MACH_BASE,
+            b".comment\0".as_slice(),
+            SHT_PROGBITS,
+            b"gpurustc xtensa-esp32s3\0".to_vec(),
+            0u32,
+            false,
+            true,
         ),
         other => {
             return Err(format!(
@@ -224,7 +239,46 @@ pub fn write_elf32_object_with_ext_calls(
         let mut pc = 0usize;
 
         while pc + 2 <= bytes.len() {
-            if is_riscv {
+            if is_xtensa {
+                // Skip inline literal pool placed immediately after `entry` (pc=3 `j after_pool`)
+                if pc == 3 && bytes.len() >= 8 && (bytes[3] & 0x3F) == 0x06 {
+                    let w = (bytes[3] as u32) | ((bytes[4] as u32) << 8) | ((bytes[5] as u32) << 16);
+                    let rel = sext(w >> 6, 18);
+                    let next = (pc as i32 + 4 + rel) as usize;
+                    if next > pc && next <= bytes.len() {
+                        pc = next;
+                        continue;
+                    }
+                }
+                if (bytes[pc] & 0x08) != 0 {
+                    pc += 2;
+                    continue;
+                }
+                if pc + 3 > bytes.len() {
+                    break;
+                }
+                let insn = (bytes[pc] as u32)
+                    | ((bytes[pc + 1] as u32) << 8)
+                    | ((bytes[pc + 2] as u32) << 16);
+                let mut target_sym: Option<u32> = caller_exts.and_then(|m| m.get(&(pc as u32)).copied());
+                if target_sym.is_none() && (insn & 0x3F) == 0x25 {
+                    let off18 = sext(insn >> 6, 18);
+                    let call_base = (base_off.wrapping_add(pc as u32).wrapping_add(3)) & !3;
+                    let target_global = call_base.wrapping_add((off18 << 2) as u32);
+                    target_sym = offset_to_sym.get(&target_global).copied();
+                }
+                if let Some(sym_idx) = target_sym {
+                    let zero_call8 = 0x000025u32;
+                    bytes[pc] = (zero_call8 & 0xFF) as u8;
+                    bytes[pc + 1] = ((zero_call8 >> 8) & 0xFF) as u8;
+                    bytes[pc + 2] = ((zero_call8 >> 16) & 0xFF) as u8;
+                    // Elf32_Rela (12 B): r_offset, r_info = (sym << 8) | R_XTENSA_SLOT0_OP, r_addend = 0
+                    rel_buf.extend_from_slice(&(pc as u32).to_le_bytes());
+                    rel_buf.extend_from_slice(&((sym_idx << 8) | R_XTENSA_SLOT0_OP).to_le_bytes());
+                    rel_buf.extend_from_slice(&0i32.to_le_bytes());
+                }
+                pc += 3;
+            } else if is_riscv {
                 let hw = u16::from_le_bytes([bytes[pc], bytes[pc + 1]]);
                 if (hw & 3) != 3 {
                     pc += 2;
@@ -296,7 +350,7 @@ pub fn write_elf32_object_with_ext_calls(
         }
 
         if !rel_buf.is_empty() {
-            let prefix = if is_riscv { ".rela.text." } else { ".rel.text." };
+            let prefix = if is_riscv || is_xtensa { ".rela.text." } else { ".rel.text." };
             let rname = format!("{prefix}{}", res.func_names[*orig_i]);
             let rname_off = add_shstr(rname.as_bytes());
             rel_sections.push((*sec_idx, rname_off, rel_buf));
@@ -345,7 +399,7 @@ pub fn write_elf32_object_with_ext_calls(
         let off = align4(out.len());
         out.resize(off, 0);
         out.extend_from_slice(rel_buf);
-        let (rtype, entsize) = if is_riscv {
+        let (rtype, entsize) = if is_riscv || is_xtensa {
             (SHT_RELA, 12u32)
         } else {
             (SHT_REL, 8u32)
@@ -533,8 +587,9 @@ pub fn write_object_file(res: &CodegenResult) -> Result<Vec<u8>, String> {
     match res.abi {
         TargetAbi::Win64 => Ok(write_coff_x64(res)),
         TargetAbi::SysV => Ok(write_elf64_x86_64(res)),
-        TargetAbi::Riscv32Imac | TargetAbi::Thumbv7em | TargetAbi::Thumbv6m => {
-            write_elf32_object(res)
-        }
+        TargetAbi::Riscv32Imac
+        | TargetAbi::Thumbv7em
+        | TargetAbi::Thumbv6m
+        | TargetAbi::XtensaEsp32s3 => write_elf32_object(res),
     }
 }

@@ -1,0 +1,9 @@
+[build]
+target = "xtensa-esp32s3-none-elf"
+
+[unstable]
+build-std = ["core"]
+
+[target.xtensa-esp32s3-none-elf]
+runner = "espflash flash --port COM7 --before usb-reset --after hard-reset"
+rustflags = ["-C", "link-arg=-Tlinkall.x"]
