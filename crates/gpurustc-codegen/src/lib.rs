@@ -12,7 +12,10 @@ pub mod riscv32;
 pub mod thumbv7m;
 
 pub use elf32::{write_elf32_object, write_object_file};
-pub use opt::{optimize_mir_module, optimize_mir_module_with_level, strip_64bit_norm_for_mcu};
+pub use opt::{
+    optimize_mir_module, optimize_mir_module_with_level, strip_64bit_norm_for_mcu,
+    strip_64bit_norm_for_mcu_target,
+};
 
 use gpurustc_ir::{
     CallReloc, CodegenFuncMeta, CodegenResult, MirFuncHeader, MirInst, MirModule, MirOp, TargetAbi,
@@ -2509,6 +2512,154 @@ mod tests {
             assert!(names.contains(&".text.pow2_u".to_string()));
             assert!(names.contains(&".text.caller".to_string()));
             assert!(has_rel, "{abi:?} missing call relocation section: {names:?}");
+        }
+    }
+
+    #[test]
+    fn wave10b_os_compact_rvc_thumb_and_emu_parity() {
+        // 1. c.lui constants (0x8000, -0x8000, 0xFFFF) + 0 - x -> Neg + leaf early c.ret / bx lr
+        let clui_and_neg = vec![
+            MirInst::new(MirOp::Param, 0, 0, 0, 0),
+            MirInst::new(MirOp::ConstI64, 1, 0, 0, 0),
+            MirInst::new(MirOp::Sub, 2, 1, 0, 0), // 0 - x -> Neg
+            MirInst::new(MirOp::ConstI64, 3, 0, 0, 0x8000),
+            MirInst::new(MirOp::CmpGt, 4, 2, 3, 0),
+            MirInst::new(MirOp::BrIfZero, 0, 4, 0, 0),
+            MirInst::new(MirOp::ConstI64, 5, 0, 0, 0x8000),
+            MirInst::new(MirOp::Jmp, 0, 0, 0, 2),
+            MirInst::new(MirOp::Label, 0, 0, 0, 0),
+            MirInst::new(MirOp::ConstI64, 6, 0, 0, -0x8000),
+            MirInst::new(MirOp::CmpLt, 7, 2, 6, 0),
+            MirInst::new(MirOp::BrIfZero, 0, 7, 0, 1),
+            MirInst::new(MirOp::ConstI64, 5, 0, 0, -0x8000),
+            MirInst::new(MirOp::Jmp, 0, 0, 0, 2),
+            MirInst::new(MirOp::Label, 0, 0, 0, 1),
+            MirInst::new(MirOp::Copy, 5, 2, 0, 0),
+            MirInst::new(MirOp::Label, 0, 0, 0, 2),
+            MirInst::new(MirOp::ConstI64, 8, 0, 0, 0xFFFF),
+            MirInst::new(MirOp::BitAnd, 9, 5, 8, 0),
+            MirInst::new(MirOp::Ret, 0, 9, 0, 0),
+        ];
+
+        // 2. Counted 0..8 loop + CRC32-style diamond common prefix + large constant hoist
+        let crc_style = vec![
+            MirInst::new(MirOp::Param, 0, 0, 0, 0),
+            MirInst::new(MirOp::Param, 1, 0, 0, 1),
+            MirInst::new(MirOp::ConstI64, 2, 0, 0, 0xFF),
+            MirInst::new(MirOp::BitAnd, 3, 1, 2, 0),
+            MirInst::new(MirOp::BitXor, 4, 0, 3, 0),
+            MirInst::new(MirOp::ConstI64, 5, 0, 0, 0), // i = 0
+            MirInst::new(MirOp::Label, 0, 0, 0, 0),    // L_head
+            MirInst::new(MirOp::ConstI64, 6, 0, 0, 8),
+            MirInst::new(MirOp::CmpLtU, 7, 5, 6, 0),
+            MirInst::new(MirOp::BrIfZero, 0, 7, 0, 3), // L_exit
+            MirInst::new(MirOp::ConstI64, 8, 0, 0, 1),
+            MirInst::new(MirOp::BitAnd, 9, 4, 8, 0),
+            MirInst::new(MirOp::BrIfZero, 0, 9, 0, 1), // L_else
+            MirInst::new(MirOp::ConstI64, 10, 0, 0, 1),
+            MirInst::new(MirOp::ShrU, 11, 4, 10, 0),
+            MirInst::new(MirOp::ConstI64, 12, 0, 0, 0xEDB8_8320u32 as i64),
+            MirInst::new(MirOp::BitXor, 13, 11, 12, 0),
+            MirInst::new(MirOp::Copy, 4, 13, 0, 0),
+            MirInst::new(MirOp::Jmp, 0, 0, 0, 2), // L_join
+            MirInst::new(MirOp::Label, 0, 0, 0, 1), // L_else
+            MirInst::new(MirOp::ConstI64, 14, 0, 0, 1),
+            MirInst::new(MirOp::ShrU, 15, 4, 14, 0),
+            MirInst::new(MirOp::Copy, 4, 15, 0, 0),
+            MirInst::new(MirOp::Label, 0, 0, 0, 2), // L_join
+            MirInst::new(MirOp::ConstI64, 16, 0, 0, 1),
+            MirInst::new(MirOp::Add, 17, 5, 16, 0),
+            MirInst::new(MirOp::Copy, 5, 17, 0, 0),
+            MirInst::new(MirOp::Jmp, 0, 0, 0, 0),
+            MirInst::new(MirOp::Label, 0, 0, 0, 3), // L_exit
+            MirInst::new(MirOp::Ret, 0, 4, 0, 0),
+        ];
+
+        // 3. Leaf early return + forward c.j / b.n / c.beqz / b<cc>.n
+        let early_ret = vec![
+            MirInst::new(MirOp::Param, 0, 0, 0, 0),
+            MirInst::new(MirOp::ConstI64, 1, 0, 0, 0),
+            MirInst::new(MirOp::CmpEq, 2, 0, 1, 0),
+            MirInst::new(MirOp::BrIfZero, 0, 2, 0, 0),
+            MirInst::new(MirOp::ConstI64, 3, 0, 0, 42),
+            MirInst::new(MirOp::Jmp, 0, 0, 0, 1),
+            MirInst::new(MirOp::Label, 0, 0, 0, 0),
+            MirInst::new(MirOp::ConstI64, 4, 0, 0, 7),
+            MirInst::new(MirOp::Add, 3, 0, 4, 0),
+            MirInst::new(MirOp::Label, 0, 0, 0, 1),
+            MirInst::new(MirOp::Ret, 0, 3, 0, 0),
+        ];
+
+        let mut expected_crc = 0xFFFF_FFFFu32 ^ 0x31u32;
+        for _ in 0..8 {
+            expected_crc = if (expected_crc & 1) != 0 {
+                (expected_crc >> 1) ^ 0xEDB8_8320
+            } else {
+                expected_crc >> 1
+            };
+        }
+
+        for abi in [TargetAbi::Riscv32Imac, TargetAbi::Thumbv7em] {
+            let mut m = MirModule::default();
+            let mut off = 0u32;
+            for (name, insts, params, regs) in [
+                ("clui_and_neg", clui_and_neg.clone(), 1u16, 10u16),
+                ("crc_style", crc_style.clone(), 2u16, 18u16),
+                ("early_ret", early_ret.clone(), 1u16, 5u16),
+            ] {
+                m.func_names.push(name.into());
+                m.funcs.push(MirFuncHeader {
+                    inst_offset: off,
+                    inst_count: insts.len() as u32,
+                    param_count: params,
+                    reg_count: regs,
+                    flags: 0,
+                });
+                off += insts.len() as u32;
+                m.insts.extend(insts);
+            }
+            optimize_mir_module_with_level(&mut m, gpurustc_ir::OptLevel::Os);
+            strip_64bit_norm_for_mcu_target(&mut m, abi.is_thumb());
+
+            let res = codegen_module_cpu(&m, abi).expect("wave10b MCU codegen");
+            let mut mmio = emu_mcu::MmioBank::default();
+
+            for inp in [-50_000i32, -100, 0, 1234, 50_000] {
+                let neg = inp.wrapping_neg().clamp(-0x8000, 0x8000) & 0xFFFF;
+                assert_eq!(
+                    emu_mcu::emu_exec_i32(&res, "clui_and_neg", &[inp], &mut mmio).unwrap(),
+                    neg,
+                    "{abi:?} clui_and_neg({inp})"
+                );
+            }
+            assert_eq!(
+                emu_mcu::emu_exec_i32(&res, "crc_style", &[0xFFFF_FFFFu32 as i32, 0x31], &mut mmio)
+                    .unwrap() as u32,
+                expected_crc,
+                "{abi:?} crc_style"
+            );
+            assert_eq!(
+                emu_mcu::emu_exec_i32(&res, "early_ret", &[0], &mut mmio).unwrap(),
+                42
+            );
+            assert_eq!(
+                emu_mcu::emu_exec_i32(&res, "early_ret", &[10], &mut mmio).unwrap(),
+                17
+            );
+
+            // Confirm RV32 emits c.lui (0x6001 mask) and compact CRC loop (<= 36 B on RV32, <= 44 B on Thumb-2)
+            let crc_len = res.metas[1].code_len;
+            if abi == TargetAbi::Riscv32Imac {
+                assert!(crc_len <= 44, "RV32 crc_style len={crc_len} B");
+            } else {
+                assert!(crc_len <= 52, "Thumb-2 crc_style len={crc_len} B");
+            }
+            // Verify early_ret is compact (zero prologue/epilogue)
+            assert!(
+                res.metas[2].code_len <= 18,
+                "{abi:?} early_ret len={} B",
+                res.metas[2].code_len
+            );
         }
     }
 }

@@ -254,6 +254,15 @@ fn exec_rv32(code: &[u8], entry_pc: u32, args: &[i32], mmio: &mut MmioBank) -> R
                 let imm = sext(imm10 as u32, 10);
                 x[2] = x[2].wrapping_add(imm as u32);
                 pc = next_pc;
+            } else if (hw & 0xE003) == 0x6001 {
+                // c.lui rd, imm6 (rd != 0, rd != 2)
+                let rd = ((hw >> 7) & 31) as usize;
+                let imm6 = (((hw >> 12) & 1) << 5) | ((hw >> 2) & 0x1F);
+                let imm = sext(imm6 as u32, 6);
+                if rd != 0 && rd != 2 {
+                    x[rd] = (imm as u32).wrapping_shl(12);
+                }
+                pc = next_pc;
             } else if (hw & 0xE003) == 0x0002 {
                 // c.slli rd, shamt
                 let rd = ((hw >> 7) & 31) as usize;

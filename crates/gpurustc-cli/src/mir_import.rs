@@ -8953,7 +8953,7 @@ pub fn then_some_and_ord(a: u64, b: u64, flag: bool) -> u64 {
                 &mut module,
                 gpurustc_ir::OptLevel::O2,
             );
-            gpurustc_codegen::strip_64bit_norm_for_mcu(&mut module);
+            gpurustc_codegen::strip_64bit_norm_for_mcu_target(&mut module, abi.is_thumb());
             let res = codegen_module_cpu(&module, abi).expect("mcu codegen");
             let mut mmio = gpurustc_codegen::emu_mcu::MmioBank::default();
 

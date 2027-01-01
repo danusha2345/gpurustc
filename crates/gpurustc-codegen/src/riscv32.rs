@@ -78,6 +78,17 @@ fn emit_s(buf: &mut Vec<u8>, f3: u32, rs1: u8, rs2: u8, imm: i32) {
 
 #[inline]
 fn emit_lui(buf: &mut Vec<u8>, rd: u8, imm20: u32) {
+    if rd != 0 && rd != 2 && ((1..=31).contains(&imm20) || (0xFFFE0..=0xFFFFF).contains(&imm20)) {
+        let nz = imm20 & 0x3F;
+        emit_u16(
+            buf,
+            0x6001
+                | ((((nz >> 5) & 1) as u16) << 12)
+                | ((rd as u16) << 7)
+                | (((nz & 0x1F) as u16) << 2),
+        );
+        return;
+    }
     emit_u32(buf, (imm20 << 12) | ((rd as u32 & 31) << 7) | 0x37);
 }
 
@@ -326,9 +337,24 @@ fn is_foldable_const_rv(insts: &[MirInst], k: usize, reg_uses: &[u16; MCU_MAX_RE
         3 | 8 | 9 | 10 => (-2048..=2047).contains(&cur.imm),
         4 => (-2047..=2048).contains(&cur.imm),
         11 | 12 | 40 => (0..=31).contains(&cur.imm),
-        14 | 15 => cur.imm == 0,
+        14..=19 | 46..=49 => cur.imm == 0,
         _ => false,
     }
+}
+
+#[inline]
+fn is_fused_cmp_br_rv(insts: &[MirInst], k: usize, reg_uses: &[u16; MCU_MAX_REGS]) -> bool {
+    if k + 1 >= insts.len() {
+        return false;
+    }
+    let cur = insts[k];
+    let is_cmp = (cur.op >= MirOp::CmpEq as u16 && cur.op <= MirOp::CmpGe as u16)
+        || (cur.op >= MirOp::CmpLtU as u16 && cur.op <= MirOp::CmpGeU as u16);
+    is_cmp
+        && (cur.dst as usize) < MCU_MAX_REGS
+        && reg_uses[cur.dst as usize] == 2
+        && insts[k + 1].op == MirOp::BrIfZero as u16
+        && insts[k + 1].lhs == cur.dst
 }
 
 struct RvRegAlloc {
@@ -408,11 +434,13 @@ impl RvRegAlloc {
             }
         }
 
-        // Exclude single-use foldable constants from wasting physical registers!
+        // Exclude single-use foldable constants and fused Cmp*+BrIfZero temps from wasting physical registers!
         let mut skip_reg = [false; MCU_MAX_REGS];
         let mut used_vregs = 0usize;
         for k in 0..insts.len() {
-            if is_foldable_const_rv(insts, k, &reg_uses) {
+            if is_foldable_const_rv(insts, k, &reg_uses)
+                || is_fused_cmp_br_rv(insts, k, &reg_uses)
+            {
                 skip_reg[insts[k].dst as usize] = true;
             }
         }
@@ -615,10 +643,19 @@ pub fn emit_function_riscv32_with_relocs(
         }
     }
 
+    let mut label_inst = [u32::MAX; MAX_LABELS];
+    for (idx, ii) in insts.iter().enumerate() {
+        if ii.op == MirOp::Label as u16 && (0..MAX_LABELS as i64).contains(&ii.imm) {
+            label_inst[ii.imm as usize] = idx as u32;
+        }
+    }
+
     let mut label_pos = [0usize; MAX_LABELS];
     let mut label_seen = [false; MAX_LABELS];
     let mut b_fixups: Vec<(usize, usize, u32, u8, u8)> = Vec::new();
     let mut j_fixups: Vec<(usize, usize)> = Vec::new();
+    let mut cj_fixups: Vec<(usize, usize)> = Vec::new();
+    let mut cb_fixups: Vec<(usize, usize, bool, u8)> = Vec::new();
     let mut call_relocs: Vec<CallReloc> = Vec::new();
     let mut has_folded_imm = false;
     let mut folded_imm = 0i64;
@@ -667,6 +704,16 @@ pub fn emit_function_riscv32_with_relocs(
                 ra.store_from(&mut out, inst.dst, 10); // a0
             }
             x if x == MirOp::ConstI64 as u16 => {
+                if ra.frame_size == 0
+                    && k + 1 < insts.len()
+                    && insts[k + 1].op == MirOp::Ret as u16
+                    && insts[k + 1].lhs == inst.dst
+                {
+                    emit_li32(&mut out, 10, inst.imm as u32);
+                    emit_u16(&mut out, 0x8082);
+                    k += 2;
+                    continue;
+                }
                 let d = ra.dst_reg(inst.dst);
                 emit_li32(&mut out, d, inst.imm as u32);
                 if ra.phys(inst.dst) < 0 {
@@ -674,6 +721,16 @@ pub fn emit_function_riscv32_with_relocs(
                 }
             }
             x if x == MirOp::Copy as u16 => {
+                if ra.frame_size == 0
+                    && k + 1 < insts.len()
+                    && insts[k + 1].op == MirOp::Ret as u16
+                    && insts[k + 1].lhs == inst.dst
+                {
+                    ra.load_into(&mut out, 10, inst.lhs);
+                    emit_u16(&mut out, 0x8082);
+                    k += 2;
+                    continue;
+                }
                 if inst.dst != inst.lhs {
                     let pd = ra.phys(inst.dst);
                     if pd >= 0 {
@@ -821,6 +878,14 @@ pub fn emit_function_riscv32_with_relocs(
                 let l = ra.resolve_read(&mut out, X_T0, inst.lhs);
                 if sh == 0 {
                     emit_mv(&mut out, d, l);
+                } else if d == l && is_rvc_reg(d) {
+                    // srli t1, d, sh (4B) + c.slli d, 32-sh (2B) + or d, d, t1 (4B) = 10B
+                    emit_u32(
+                        &mut out,
+                        (sh << 20) | ((d as u32) << 15) | (5 << 12) | ((X_T1 as u32) << 7) | 0x13,
+                    );
+                    emit_u16(&mut out, 0x0002 | ((d as u16) << 7) | (((32 - sh) as u16) << 2));
+                    emit_r(&mut out, 0, X_T1, d, 6, d);
                 } else {
                     // t1 = l >>u sh; t2 = l << (32 - sh); d = t1 | t2
                     emit_u32(
@@ -896,12 +961,12 @@ pub fn emit_function_riscv32_with_relocs(
                 || (x >= MirOp::CmpLtU as u16 && x <= MirOp::CmpGeU as u16) =>
             {
                 let l = ra.resolve_read(&mut out, X_T0, inst.lhs);
-                let r = if use_imm && (x == MirOp::CmpEq as u16 || x == MirOp::CmpNe as u16) {
+                let r = if use_imm {
                     X_ZERO
                 } else {
                     ra.resolve_read(&mut out, X_T1, inst.rhs)
                 };
-                // Fuse Cmp* + BrIfZero -> single inverted RV32 branch (or backward c.beqz/c.bnez)!
+                // Fuse Cmp* + BrIfZero -> single inverted RV32 branch (or short c.beqz/c.bnez)!
                 if k + 1 < insts.len()
                     && insts[k + 1].op == MirOp::BrIfZero as u16
                     && insts[k + 1].lhs == inst.dst
@@ -921,10 +986,21 @@ pub fn emit_function_riscv32_with_relocs(
                         o if o == MirOp::CmpGtU as u16 => (7u32, r, l), // bgeu r, l
                         _ => (6u32, l, r),                              // bltu (CmpGeU)
                     };
-                    if (f3 == 0 || f3 == 1) && rs2 == X_ZERO && is_rvc_reg(rs1) && lbl < MAX_LABELS && label_seen[lbl] {
-                        let rel = (label_pos[lbl] as i64) - (out.len() as i64);
-                        if (-256..=254).contains(&rel) && (rel & 1) == 0 {
-                            emit_u16(&mut out, encode_c_b(f3 == 1, rs1, rel as i32));
+                    if (f3 == 0 || f3 == 1) && rs2 == X_ZERO && is_rvc_reg(rs1) && lbl < MAX_LABELS {
+                        if label_seen[lbl] {
+                            let rel = (label_pos[lbl] as i64) - (out.len() as i64);
+                            if (-256..=254).contains(&rel) && (rel & 1) == 0 {
+                                emit_u16(&mut out, encode_c_b(f3 == 1, rs1, rel as i32));
+                                k += 2;
+                                continue;
+                            }
+                        } else if label_inst[lbl] != u32::MAX
+                            && ra.frame_size <= 252
+                            && (label_inst[lbl] as usize) > k
+                            && (label_inst[lbl] as usize) - k <= 18
+                        {
+                            cb_fixups.push((out.len(), lbl, f3 == 1, rs1));
+                            emit_u16(&mut out, encode_c_b(f3 == 1, rs1, 0));
                             k += 2;
                             continue;
                         }
@@ -989,10 +1065,31 @@ pub fn emit_function_riscv32_with_relocs(
             }
             x if x == MirOp::Jmp as u16 => {
                 let lbl = inst.imm as usize;
-                if lbl < MAX_LABELS && label_seen[lbl] {
-                    let rel = (label_pos[lbl] as i64) - (out.len() as i64);
-                    if (-2048..=2046).contains(&rel) && (rel & 1) == 0 {
-                        emit_u16(&mut out, encode_c_j(rel as i32));
+                // Leaf early c.ret when jumping to a label immediately followed by Ret.
+                if ra.frame_size == 0 && lbl < MAX_LABELS && label_inst[lbl] != u32::MAX {
+                    let nk = label_inst[lbl] as usize + 1;
+                    if nk < insts.len() && insts[nk].op == MirOp::Ret as u16 {
+                        ra.load_into(&mut out, 10, insts[nk].lhs);
+                        emit_u16(&mut out, 0x8082);
+                        k += 1;
+                        continue;
+                    }
+                }
+                if lbl < MAX_LABELS {
+                    if label_seen[lbl] {
+                        let rel = (label_pos[lbl] as i64) - (out.len() as i64);
+                        if (-2048..=2046).contains(&rel) && (rel & 1) == 0 {
+                            emit_u16(&mut out, encode_c_j(rel as i32));
+                            k += 1;
+                            continue;
+                        }
+                    } else if label_inst[lbl] != u32::MAX
+                        && ra.frame_size <= 252
+                        && (label_inst[lbl] as usize) > k
+                        && (label_inst[lbl] as usize) - k <= 100
+                    {
+                        cj_fixups.push((out.len(), lbl));
+                        emit_u16(&mut out, 0xA001);
                         k += 1;
                         continue;
                     }
@@ -1004,10 +1101,21 @@ pub fn emit_function_riscv32_with_relocs(
             x if x == MirOp::BrIfZero as u16 => {
                 let lbl = inst.imm as usize;
                 let l = ra.resolve_read(&mut out, X_T0, inst.lhs);
-                if is_rvc_reg(l) && lbl < MAX_LABELS && label_seen[lbl] {
-                    let rel = (label_pos[lbl] as i64) - (out.len() as i64);
-                    if (-256..=254).contains(&rel) && (rel & 1) == 0 {
-                        emit_u16(&mut out, encode_c_b(false, l, rel as i32));
+                if is_rvc_reg(l) && lbl < MAX_LABELS {
+                    if label_seen[lbl] {
+                        let rel = (label_pos[lbl] as i64) - (out.len() as i64);
+                        if (-256..=254).contains(&rel) && (rel & 1) == 0 {
+                            emit_u16(&mut out, encode_c_b(false, l, rel as i32));
+                            k += 1;
+                            continue;
+                        }
+                    } else if label_inst[lbl] != u32::MAX
+                        && ra.frame_size <= 252
+                        && (label_inst[lbl] as usize) > k
+                        && (label_inst[lbl] as usize) - k <= 18
+                    {
+                        cb_fixups.push((out.len(), lbl, false, l));
+                        emit_u16(&mut out, encode_c_b(false, l, 0));
                         k += 1;
                         continue;
                     }
@@ -1033,6 +1141,22 @@ pub fn emit_function_riscv32_with_relocs(
         k += 1;
     }
 
+    for (patch, lbl) in cj_fixups {
+        let rel = (label_pos[lbl] as i64) - (patch as i64);
+        if !(-2048..=2046).contains(&rel) || (rel & 1) != 0 {
+            return Err((5, format!("RV32 c.j offset out of range: {rel}")));
+        }
+        let insn = encode_c_j(rel as i32);
+        out[patch..patch + 2].copy_from_slice(&insn.to_le_bytes());
+    }
+    for (patch, lbl, is_bnez, rs1) in cb_fixups {
+        let rel = (label_pos[lbl] as i64) - (patch as i64);
+        if !(-256..=254).contains(&rel) || (rel & 1) != 0 {
+            return Err((5, format!("RV32 c.b offset out of range: {rel}")));
+        }
+        let insn = encode_c_b(is_bnez, rs1, rel as i32);
+        out[patch..patch + 2].copy_from_slice(&insn.to_le_bytes());
+    }
     for (patch, lbl, f3, rs1, rs2) in b_fixups {
         let rel = (label_pos[lbl] as i64) - (patch as i64);
         if !(-4096..=4094).contains(&rel) || (rel & 1) != 0 {

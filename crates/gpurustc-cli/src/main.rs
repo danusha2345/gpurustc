@@ -6,7 +6,8 @@ mod wrapper;
 use std::path::{Path, PathBuf};
 use std::time::Instant;
 use gpurustc_codegen::{
-    codegen_module_cpu, optimize_mir_module_with_level, strip_64bit_norm_for_mcu, write_object_file,
+    codegen_module_cpu, optimize_mir_module_with_level, strip_64bit_norm_for_mcu_target,
+    write_object_file,
 };
 use gpurustc_cuda::{ActiveGpuBackend, GpuBackend, GpuCompilerPool};
 use gpurustc_frontend::Parser;
@@ -1961,7 +1962,7 @@ fn main() {
             });
             optimize_mir_module_with_level(&mut module, opt_level);
             if abi.is_mcu() && opt_level != OptLevel::O0 {
-                strip_64bit_norm_for_mcu(&mut module);
+                strip_64bit_norm_for_mcu_target(&mut module, abi.is_thumb());
             }
             let parse_ms = t_parse.elapsed().as_secs_f64() * 1000.0;
 

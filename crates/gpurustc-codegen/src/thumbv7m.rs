@@ -406,6 +406,21 @@ fn is_foldable_const_thumb(insts: &[MirInst], k: usize, reg_uses: &[u16; MCU_MAX
     }
 }
 
+#[inline]
+fn is_fused_cmp_br_thumb(insts: &[MirInst], k: usize, reg_uses: &[u16; MCU_MAX_REGS]) -> bool {
+    if k + 1 >= insts.len() {
+        return false;
+    }
+    let cur = insts[k];
+    let is_cmp = (cur.op >= MirOp::CmpEq as u16 && cur.op <= MirOp::CmpGe as u16)
+        || (cur.op >= MirOp::CmpLtU as u16 && cur.op <= MirOp::CmpGeU as u16);
+    is_cmp
+        && (cur.dst as usize) < MCU_MAX_REGS
+        && reg_uses[cur.dst as usize] == 2
+        && insts[k + 1].op == MirOp::BrIfZero as u16
+        && insts[k + 1].lhs == cur.dst
+}
+
 struct ThumbRegAlloc {
     reg_uses: [u16; MCU_MAX_REGS],
     vreg_phys: [i8; MCU_MAX_REGS],
@@ -484,11 +499,13 @@ impl ThumbRegAlloc {
             }
         }
 
-        // Skip single-use foldable constants so they don't trigger unnecessary push/pop!
+        // Skip single-use foldable constants and fused Cmp*+BrIfZero temps so they don't trigger push/pop!
         let mut skip_reg = [false; MCU_MAX_REGS];
         let mut used_vregs = 0usize;
         for k in 0..insts.len() {
-            if is_foldable_const_thumb(insts, k, &reg_uses) {
+            if is_foldable_const_thumb(insts, k, &reg_uses)
+                || is_fused_cmp_br_thumb(insts, k, &reg_uses)
+            {
                 skip_reg[insts[k].dst as usize] = true;
             }
         }
@@ -736,10 +753,19 @@ pub fn emit_function_thumbv7m_with_relocs(
         }
     }
 
+    let mut label_inst = [u32::MAX; MAX_LABELS];
+    for (idx, ii) in insts.iter().enumerate() {
+        if ii.op == MirOp::Label as u16 && (0..MAX_LABELS as i64).contains(&ii.imm) {
+            label_inst[ii.imm as usize] = idx as u32;
+        }
+    }
+
     let mut label_pos = [0usize; MAX_LABELS];
     let mut label_seen = [false; MAX_LABELS];
     let mut cond_fixups: Vec<(usize, usize, u8)> = Vec::new();
     let mut b_fixups: Vec<(usize, usize)> = Vec::new();
+    let mut bcn_fixups: Vec<(usize, usize, u8)> = Vec::new();
+    let mut bn_fixups: Vec<(usize, usize)> = Vec::new();
     let mut call_relocs: Vec<CallReloc> = Vec::new();
     let mut has_folded_imm = false;
     let mut folded_imm = 0i64;
@@ -798,6 +824,17 @@ pub fn emit_function_thumbv7m_with_relocs(
                 ra.store_from(&mut out, inst.dst, R0);
             }
             x if x == MirOp::ConstI64 as u16 => {
+                if ra.n_saved == 0
+                    && ra.spill_bytes == 0
+                    && k + 1 < insts.len()
+                    && insts[k + 1].op == MirOp::Ret as u16
+                    && insts[k + 1].lhs == inst.dst
+                {
+                    emit_li32(&mut out, R0, inst.imm as u32);
+                    emit_u16(&mut out, 0x4770);
+                    k += 2;
+                    continue;
+                }
                 let d = ra.dst_reg(inst.dst);
                 emit_li32(&mut out, d, inst.imm as u32);
                 if ra.phys(inst.dst) < 0 {
@@ -805,6 +842,17 @@ pub fn emit_function_thumbv7m_with_relocs(
                 }
             }
             x if x == MirOp::Copy as u16 => {
+                if ra.n_saved == 0
+                    && ra.spill_bytes == 0
+                    && k + 1 < insts.len()
+                    && insts[k + 1].op == MirOp::Ret as u16
+                    && insts[k + 1].lhs == inst.dst
+                {
+                    ra.load_into(&mut out, R0, inst.lhs);
+                    emit_u16(&mut out, 0x4770);
+                    k += 2;
+                    continue;
+                }
                 if inst.dst != inst.lhs {
                     let pd = ra.phys(inst.dst);
                     if pd >= 0 {
@@ -1008,7 +1056,7 @@ pub fn emit_function_thumbv7m_with_relocs(
                     o if o == MirOp::CmpGtU as u16 => CC_HI,
                     _ => CC_HS, // CmpGeU
                 };
-                // Fuse Cmp* + BrIfZero -> cmp + b<inv>.n (backward) or b<inv>.w
+                // Fuse Cmp* + BrIfZero -> cmp + b<inv>.n (short) or b<inv>.w
                 if k + 1 < insts.len()
                     && insts[k + 1].op == MirOp::BrIfZero as u16
                     && insts[k + 1].lhs == inst.dst
@@ -1017,10 +1065,21 @@ pub fn emit_function_thumbv7m_with_relocs(
                 {
                     let inv_cc = cc ^ 1;
                     let lbl = insts[k + 1].imm as usize;
-                    if lbl < MAX_LABELS && label_seen[lbl] {
-                        let rel = (label_pos[lbl] as i64) - (out.len() as i64 + 4);
-                        if (-256..=254).contains(&rel) && (rel & 1) == 0 {
-                            emit_u16(&mut out, 0xD000 | ((inv_cc as u16) << 8) | (((rel >> 1) as u16) & 0xFF));
+                    if lbl < MAX_LABELS {
+                        if label_seen[lbl] {
+                            let rel = (label_pos[lbl] as i64) - (out.len() as i64 + 4);
+                            if (-256..=254).contains(&rel) && (rel & 1) == 0 {
+                                emit_u16(&mut out, 0xD000 | ((inv_cc as u16) << 8) | (((rel >> 1) as u16) & 0xFF));
+                                k += 2;
+                                continue;
+                            }
+                        } else if label_inst[lbl] != u32::MAX
+                            && ra.spill_bytes <= 508
+                            && (label_inst[lbl] as usize) > k
+                            && (label_inst[lbl] as usize) - k <= 18
+                        {
+                            bcn_fixups.push((out.len(), lbl, inv_cc));
+                            emit_u16(&mut out, 0xD000 | ((inv_cc as u16) << 8));
                             k += 2;
                             continue;
                         }
@@ -1052,10 +1111,35 @@ pub fn emit_function_thumbv7m_with_relocs(
             }
             x if x == MirOp::Jmp as u16 => {
                 let lbl = inst.imm as usize;
-                if lbl < MAX_LABELS && label_seen[lbl] {
-                    let rel = (label_pos[lbl] as i64) - (out.len() as i64 + 4);
-                    if (-2048..=2046).contains(&rel) && (rel & 1) == 0 {
-                        emit_u16(&mut out, 0xE000 | (((rel >> 1) as u16) & 0x7FF));
+                // Leaf early bx lr when jumping to a label immediately followed by Ret.
+                if ra.n_saved == 0
+                    && ra.spill_bytes == 0
+                    && lbl < MAX_LABELS
+                    && label_inst[lbl] != u32::MAX
+                {
+                    let nk = label_inst[lbl] as usize + 1;
+                    if nk < insts.len() && insts[nk].op == MirOp::Ret as u16 {
+                        ra.load_into(&mut out, R0, insts[nk].lhs);
+                        emit_u16(&mut out, 0x4770);
+                        k += 1;
+                        continue;
+                    }
+                }
+                if lbl < MAX_LABELS {
+                    if label_seen[lbl] {
+                        let rel = (label_pos[lbl] as i64) - (out.len() as i64 + 4);
+                        if (-2048..=2046).contains(&rel) && (rel & 1) == 0 {
+                            emit_u16(&mut out, 0xE000 | (((rel >> 1) as u16) & 0x7FF));
+                            k += 1;
+                            continue;
+                        }
+                    } else if label_inst[lbl] != u32::MAX
+                        && ra.spill_bytes <= 508
+                        && (label_inst[lbl] as usize) > k
+                        && (label_inst[lbl] as usize) - k <= 100
+                    {
+                        bn_fixups.push((out.len(), lbl));
+                        emit_u16(&mut out, 0xE000);
                         k += 1;
                         continue;
                     }
@@ -1069,10 +1153,21 @@ pub fn emit_function_thumbv7m_with_relocs(
                 let lbl = inst.imm as usize;
                 let l = ra.resolve_read(&mut out, R0, inst.lhs);
                 emit_cmp_imm8(&mut out, l, 0);
-                if lbl < MAX_LABELS && label_seen[lbl] {
-                    let rel = (label_pos[lbl] as i64) - (out.len() as i64 + 4);
-                    if (-256..=254).contains(&rel) && (rel & 1) == 0 {
-                        emit_u16(&mut out, 0xD000 | ((CC_EQ as u16) << 8) | (((rel >> 1) as u16) & 0xFF));
+                if lbl < MAX_LABELS {
+                    if label_seen[lbl] {
+                        let rel = (label_pos[lbl] as i64) - (out.len() as i64 + 4);
+                        if (-256..=254).contains(&rel) && (rel & 1) == 0 {
+                            emit_u16(&mut out, 0xD000 | ((CC_EQ as u16) << 8) | (((rel >> 1) as u16) & 0xFF));
+                            k += 1;
+                            continue;
+                        }
+                    } else if label_inst[lbl] != u32::MAX
+                        && ra.spill_bytes <= 508
+                        && (label_inst[lbl] as usize) > k
+                        && (label_inst[lbl] as usize) - k <= 18
+                    {
+                        bcn_fixups.push((out.len(), lbl, CC_EQ));
+                        emit_u16(&mut out, 0xD000 | ((CC_EQ as u16) << 8));
                         k += 1;
                         continue;
                     }
@@ -1120,6 +1215,22 @@ pub fn emit_function_thumbv7m_with_relocs(
         k += 1;
     }
 
+    for (patch, lbl, cc) in bcn_fixups {
+        let rel = (label_pos[lbl] as i64) - (patch as i64 + 4);
+        if !(-256..=254).contains(&rel) || (rel & 1) != 0 {
+            return Err((5, format!("Thumb-2 B<c>.N offset out of range: {rel}")));
+        }
+        let hw = 0xD000 | ((cc as u16) << 8) | (((rel >> 1) as u16) & 0xFF);
+        out[patch..patch + 2].copy_from_slice(&hw.to_le_bytes());
+    }
+    for (patch, lbl) in bn_fixups {
+        let rel = (label_pos[lbl] as i64) - (patch as i64 + 4);
+        if !(-2048..=2046).contains(&rel) || (rel & 1) != 0 {
+            return Err((5, format!("Thumb-2 B.N offset out of range: {rel}")));
+        }
+        let hw = 0xE000 | (((rel >> 1) as u16) & 0x7FF);
+        out[patch..patch + 2].copy_from_slice(&hw.to_le_bytes());
+    }
     for (patch, lbl, cond) in cond_fixups {
         let rel = (label_pos[lbl] as i64) - (patch as i64 + 4);
         if !(-1_048_576..=1_048_574).contains(&rel) || (rel & 1) != 0 {

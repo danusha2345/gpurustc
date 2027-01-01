@@ -33,7 +33,38 @@ End-to-end compile throughput (`gpurustc bench`, 9 LOC/function synthetic crate,
 | **Wave 6 + Wave 7** (`682bb3d`) | **`125.07M LOC/s`** (**`2,277.2 MB/s`**) | `1M` funcs / `9.0M LOC`: x86-64 **`71.96 ms`** (`125.1M`) / RV32IMAC **`84.61 ms`** (`106.4M`) / Thumb-2 **`88.34 ms`** (`101.9M`) on 2× 3090 | `-O2`-tier MIR optimizer (leaf inlining, pow2 `Div`/`Rem`, `Rotr32`, CSE/GVN, CFG simplify, MMIO-safe LICM), leaf FP omission + 3-op `LEA` (`1M` output `96 → 80 MB`, **`+13.6%`** vs W5B), `1.51×–3.50×` faster runtime vs `rustc -O0`; embedded **RISC-V `RV32IMAC` & ARM Cortex-M `Thumb-2`** GPU kernels + ELF32 `.o` (`rust-lld` `EXIT=0`) + MCU emulator (`81/81` tests) |
 | **Wave 8** (`291a4b1`) | **`120.40M LOC/s`** (**`119.56M`** RV32 / **`111.73M`** Thumb-2) | `1M` funcs / `9.0M LOC`: x86-64 **`74.75 ms`** / RV32 **`75.28 ms`** (`32 MB`, **`2.50×↓`**) / Thumb-2 **`80.55 ms`** (`47.2 MB`, **`2.03×↓`**) on 2× 3090 | Compact `-Os` (`OptLevel::Os`, no LICM, `≤ 4`-inst inline), expanded RVC + Thumb-1, zero-spill leaf regalloc, `DivU`/`RemU`/`Cmp*U`/`Fence`, `compact_vregs` + `MCU_MAX_REGS=64`, `.text.<fn>` + real ELF32 call relocs (`rust-lld --gc-sections`: **`−94.2%..−99.84%`**), **`100%`** GPU↔CPU parity on `hyb_1000` (`1,001` funcs) + `mcu_fw` + `10K` (`82/82` tests) |
 | **Wave 9A + 9B** (`874999b`) | **Live `ESP32-C6` HIL (`5/5 PASS`, `~16 FPS`)** | `examples/mcu_firmware.rs`: **Thumb-2 `164 B` (`< rustc -Os 174 B`!)**, **RV32 `144 B`** (`11.3×↓` vs `-O0`) | Loop-safe `last_use` live-range vreg reuse + `coalesce_dead_copies` (`opt.rs`), fixed `c.srli`/`c.srai` mask + `c.sub/xor/or/and` `<< 2` + GPU `extra_spills` (`> 64` vregs); `hyb_1000` `.o` `−23.7%` RV32 / `−34.0%` Thumb-2; live `160 MHz ESP32-C6FH4` `plasma55k` **`1.91×` faster** (`29.6` vs `28.9 ms` `rustc -Os`), lean zero-`core::fmt` firmware **`31.2 KB`** payload (`−44.9%`, `.rodata −89.9%`) |
-| **Wave 10A** (`main`) | **Live `ESP32-C6` Wi-Fi 6 + RTOS + 9 GPU Kernels (`9/9 PASS`)** | `gpu_kernels.o`: **`662 B`** (`rssi_bar` `46<54 B`, `pipeline 3×JAL` **`84<104 B`**) | Full `esp-radio 1.0.0-rc.0` + `esp-rtos 0.5.0` + `esp-alloc 0.12.0` + I²C probe + ST7789 spectrum/horizon UI (`489,920 B` / `5.89%` of 8 MB Flash, `.text_gap` `1,524 B`); **`9/9` on-chip parity** incl. `3× R_RISCV_JAL` calls, live 2.4 GHz AP scans (`481–514 ms`, `0–4 APs`), `RUSTC_WRAPPER` offloads **`567` unique funcs across `23` crates** (`403` RV32 + `164` Win64 host) |
+| **Wave 10A** (`a546506`) | **Live `ESP32-C6` Wi-Fi 6 + RTOS + 9 GPU Kernels (`9/9 PASS`)** | `gpu_kernels.o`: **`662 B`** (`rssi_bar` `46<54 B`, `pipeline 3×JAL` **`84<104 B`**) | Full `esp-radio 1.0.0-rc.0` + `esp-rtos 0.5.0` + `esp-alloc 0.12.0` + I²C probe + ST7789 spectrum/horizon UI (`489,920 B` / `5.89%` of 8 MB Flash, `.text_gap` `1,524 B`); **`9/9` on-chip parity** incl. `3× R_RISCV_JAL` calls, live 2.4 GHz AP scans (`481–514 ms`, `0–4 APs`), `RUSTC_WRAPPER` offloads **`567` unique funcs across `23` crates** (`403` RV32 + `164` Win64 host) |
+| **Wave 10B** (`main`) | **BEATS `rustc -Os` on size & `ESP32-C6` speed (`9/9 PASS`)** | `mcu_fw`: RV32 **`122<128 B`**, Thumb-2 **`132 B` (`128<134 B` raw)**; 9 Wi-Fi/IMU: **`484<494 B`** (`476 B` raw) | Universal `-Os` passes (`0-x→Neg`, multi-read copy coalesce, countdown loops, diamond prefix hoist, `Rotr32`, range-check folding, leaf tail/direct-`a0`/`r0` returns, loop large-const hoist, `c.lui`, forward `c.j`/`c.beqz`/`c.bnez`/`b.n`/`b<cc>.n`); rebuilt `fatbin` (`21,424,744 B`); `hyb_1000` `.o`: RV32 **`124,680 B`**, Thumb-2 **`116,632 B`** (`−40.2%` vs W8); on-chip `chacha4k` **`6,818<6,855 µs`**, `pipe2k(3xJAL)` **`3,955<4,054 µs`**; CI targets fixed (`83/83` tests) |
+
+### Wave 10B — Universal MCU `-Os` Size & Speed Parity (Beating `rustc -Os` on Both Size & Hardware)
+
+100% universal compiler passes in `opt.rs` (`strip_64bit_norm_for_mcu_target`), `riscv32.rs`, `thumbv7m.rs`, `emu_mcu.rs`, and mirrored byte-for-byte in `cuda/gpurustc_kernels.cu` (`fatbin` `21,424,744 B`, `ptx` `5,256,921 B`, `nvcc` 0 warnings). Every suite below passed `--opt-level s --backend verify` on **`2× NVIDIA GeForce RTX 3090`** (`CUDA_CACHE_DISABLE=1`, `LOCK_RELEASED=OK`):
+
+- **Passes added:** `0 - x -> Neg`; same-block multi-read `coalesce_dead_copies`; ascending `0..N` → countdown `N..0` loop normalization; diamond common-prefix hoisting (hoists CRC32 `crc >> 1`); 32-bit MCU `Rotr32` idiom recognition; signed range-check folding `(x >= lo && x <= hi) -> (u32)(x - lo) <= (hi - lo)`; loop large-constant hoisting (hoists `0xEDB88320` out of CRC32 loop); leaf tail-return & direct-`a0`/`r0` `ConstI64`/`Copy`+`Ret`; target-aware foldable `ConstI64` pinning, commutative `rhs` reuse, and return-register (`color 0`) hinting; `c.lui` (2 B), `is_fused_cmp_br` skip mask, `imm==0` folding for all `Cmp*`, compact 10 B `Rotr32`, leaf early `c.ret`/`bx lr`, and forward short `c.j`/`c.beqz`/`c.bnez`/`b.n`/`b<cc>.n`.
+- **`examples/mcu_firmware.rs` (5 `#![no_std]` funcs, `llvm-nm -nS`):**
+  - **RV32IMAC:** `W7 518 B` → `W8 174 B` → `W9B 144 B` → **`W10B 122 B` (`120 B` raw vs `rustc -Os` `128 B`, `−6 B`!)** (`adc 22<26`, `crc32 32<34`, `fib 26<30`, `gpio 16==16`, `pid 24/22`).
+  - **Thumb-2:** `W7 592 B` → `W8 312 B` → `W9B 164 B` → **`W10B 132 B` (`128 B` raw vs `rustc -Os` `134 B` raw, `−6 B`!)** (`adc 20<22`, `crc32 36<38`, `fib 28<34`, `pid 18<22`, `gpio 26/18`).
+- **`hyb_1000` (`1,001` funcs, `2× RTX 3090 --backend verify EXIT=0`):**
+  - **RV32IMAC `.o`:** `168,700 B` (W8) → `128,680 B` (W9B) → **`124,680 B` (`−26.1%` vs W8)** (`mir_parse=56.14 ms`, `codegen=18.29 ms`).
+  - **Thumb-2 `.o`:** `194,936 B` (W8) → `128,632 B` (W9B) → **`116,632 B` (`−40.2%` vs W8)** (`mir_parse=56.92 ms`, `codegen=18.87 ms`).
+- **9 Wi-Fi/IMU RV32IMAC kernels (`examples/esp32c6_wifi_imu_demo`, `2× RTX 3090 --backend verify EXIT=0`, live on `160 MHz ESP32-C6FH4`):**
+
+| Kernel / Metric | Wave 10A | **Wave 10B (`2× RTX 3090`)** | `rustc -Os` | Delta vs `rustc -Os` |
+| --- | ---: | ---: | ---: | ---: |
+| `gpu_biquad_iir_q12` | `28 B` | **`24 B`** | `22 B` | `+2 B` |
+| `gpu_chacha_mix` | `66 B` | **`46 B`** (`−20 B`) | `42 B` | `+4 B` |
+| `gpu_crc32_step` (`lui+addi` hoisted, 14 B loop) | `50 B` | **`32 B`** (`−18 B`) | `34 B` | **`−2 B`** |
+| `gpu_imu_fuse_q16` | `56 B` | **`40 B`** (`−16 B`) | `38 B` | `+2 B` |
+| `gpu_rssi_to_bar_px` | `46 B` | **`44 B`** | `54 B` | **`−10 B`** |
+| `gpu_rssi_to_rgb565` | `68 B` | **`54 B`** (`−14 B`) | `50 B` | `+4 B` |
+| `gpu_spectrum_pixel_rgb565` | `78 B` | **`60 B`** (`−18 B`) | `62 B` | **`−2 B`** |
+| `gpu_telemetry_pipeline` (`3× R_RISCV_JAL`) | `84 B` | **`84 B`** | `104 B` | **`−20 B`** |
+| `gpu_tilt_horizon_rgb565` | `186 B` | **`96 B`** (`−90 B`, `−48.4%`) | `88 B` | `+8 B` |
+| **Total `.text` (raw sym sum)** | `662 B` | **`484 B` (`476 B` raw)** | `494 B` | **`−10 B` (`−18 B` raw!)** |
+| **On-chip `chacha4k` (`4,000×`)** | `8,518 µs` | **`6,818 µs`** (`1.25×` vs W10A) | `6,855 µs` | **`−37 µs` faster!** |
+| **On-chip `pipe2k(3xJAL)` (`2,000×`)** | `4,821 µs` | **`3,955 µs`** (`1.22×` vs W10A) | `4,054 µs` | **`−99 µs` faster!** |
+| **ESP32-C6 full app image (`.text`)** | `489,920 B` (`361,240 B`) | **`489,744 B` (`361,052 B`, `5.88%`)** | — | **`−176 B` (`−188 B`)** |
+| **On-chip parity / live Wi-Fi** | `9/9 PASS` | **`9/9 PASS`**, `scan#0..#14+` (`1–4 APs`, `492–513 ms`, prior run `1,472+` scans!) | reference | — |
 
 ### Wave 10A — Wi-Fi 6 + RTOS + I²C IMU Probe + 9 Cross-Calling GPU Kernels (`ESP32-C6-LCD-1.47`)
 
