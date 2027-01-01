@@ -5,6 +5,7 @@
 //! `cuda/gpurustc_kernels.cu` byte-for-byte so GPU-compiled functions can be
 //! cross-checked directly against this CPU oracle.
 
+pub mod aarch64;
 pub mod elf32;
 pub mod emu_mcu;
 pub mod opt;
@@ -1527,6 +1528,9 @@ pub fn codegen_module_cpu(module: &MirModule, abi: TargetAbi) -> Result<CodegenR
     if abi.is_mcu() {
         return codegen_module_mcu_cpu(module, abi);
     }
+    if abi.is_aarch64() {
+        return codegen_module_aarch64_cpu(module, abi);
+    }
     let mut code = Vec::with_capacity(module.insts.len() * 24 + module.funcs.len() * 64);
     let mut metas = Vec::with_capacity(module.funcs.len());
     let mut all_relocs: Vec<CallReloc> = Vec::new();
@@ -1564,6 +1568,63 @@ pub fn codegen_module_cpu(module: &MirModule, abi: TargetAbi) -> Result<CodegenR
         let patch_pos = r.patch_offset as usize;
         let rel = (target_off - (patch_pos as i64 + 4)) as i32;
         code[patch_pos..patch_pos + 4].copy_from_slice(&rel.to_le_bytes());
+    }
+
+    Ok(CodegenResult {
+        abi,
+        func_names: module.func_names.clone(),
+        metas,
+        code,
+    })
+}
+
+fn codegen_module_aarch64_cpu(module: &MirModule, abi: TargetAbi) -> Result<CodegenResult, String> {
+    let mut code = Vec::with_capacity(module.insts.len() * 8 + module.funcs.len() * 32);
+    let mut metas = Vec::with_capacity(module.funcs.len());
+    let mut all_relocs: Vec<CallReloc> = Vec::new();
+
+    for f in &module.funcs {
+        while (code.len() & 3) != 0 {
+            code.push(0);
+        }
+        let start = code.len() as u32;
+        let slice = &module.insts[f.inst_offset as usize..(f.inst_offset + f.inst_count) as usize];
+        match aarch64::emit_function_aarch64_with_relocs(f, slice) {
+            Ok((bytes, relocs)) => {
+                let len = bytes.len() as u32;
+                code.extend_from_slice(&bytes);
+                metas.push(CodegenFuncMeta {
+                    code_offset: start,
+                    code_len: len,
+                    status: 0,
+                    reserved: 0,
+                });
+                for r in relocs {
+                    all_relocs.push(CallReloc {
+                        patch_offset: start + r.patch_offset,
+                        target_func: r.target_func,
+                    });
+                }
+            }
+            Err((status, _msg)) if status == gpurustc_ir::CODEGEN_STATUS_UNSUPPORTED_64BIT_ON_MCU => {
+                metas.push(CodegenFuncMeta {
+                    code_offset: start,
+                    code_len: 0,
+                    status,
+                    reserved: 0,
+                });
+            }
+            Err((_, msg)) => return Err(msg),
+        }
+    }
+
+    for r in all_relocs {
+        let target_idx = r.target_func as usize;
+        if target_idx >= metas.len() {
+            return Err(format!("call target func index {target_idx} out of bounds"));
+        }
+        let target_off = metas[target_idx].code_offset as usize;
+        aarch64::patch_aarch64_bl(&mut code, r.patch_offset as usize, target_off)?;
     }
 
     Ok(CodegenResult {
@@ -1782,7 +1843,8 @@ pub fn write_elf64_x86_64(res: &CodegenResult) -> Vec<u8> {
         0, 0, 0, 0, 0, 0, 0, 0, // EI_PAD
     ]);
     out.extend_from_slice(&1u16.to_le_bytes());       // e_type = ET_REL
-    out.extend_from_slice(&62u16.to_le_bytes());      // e_machine = EM_X86_64
+    let e_machine: u16 = if res.abi == TargetAbi::Aarch64 { 183 } else { 62 };
+    out.extend_from_slice(&e_machine.to_le_bytes()); // e_machine = EM_X86_64 (62) or EM_AARCH64 (183)
     out.extend_from_slice(&1u32.to_le_bytes());       // e_version = EV_CURRENT
     out.extend_from_slice(&0u64.to_le_bytes());       // e_entry
     out.extend_from_slice(&0u64.to_le_bytes());       // e_phoff
@@ -3940,5 +4002,85 @@ mod tests {
         let m3 = make_single("xt_fpu_div_guard", div_insts, 2, 3);
         let res3 = codegen_module_cpu(&m3, TargetAbi::XtensaEsp32s3).expect("xtensa fdiv guard");
         assert_eq!(res3.metas[0].status, gpurustc_ir::CODEGEN_STATUS_UNSUPPORTED_64BIT_ON_MCU);
+    }
+
+    #[test]
+    fn wave23_aarch64_cpu_elf64_and_emu_parity() {
+        let mut m = MirModule::default();
+
+        // Func 0: aa_arith(a, b, c) -> ((a + b) * c) ^ rotr32(a, 7) ^ umulh(a, b) + sdiv/srem/udiv/urem
+        let f0_off = m.insts.len() as u32;
+        m.insts.extend_from_slice(&[
+            MirInst::new(MirOp::Param, 0, 0, 0, 0),
+            MirInst::new(MirOp::Param, 1, 0, 0, 1),
+            MirInst::new(MirOp::Param, 2, 0, 0, 2),
+            MirInst::new(MirOp::Add, 3, 0, 1, 0),
+            MirInst::new(MirOp::Mul, 4, 3, 2, 0),
+            MirInst::new(MirOp::Rotr32, 5, 0, 0, 7),
+            MirInst::new(MirOp::MulHiU, 6, 0, 1, 0),
+            MirInst::new(MirOp::Div, 7, 0, 2, 0),
+            MirInst::new(MirOp::Rem, 8, 0, 2, 0),
+            MirInst::new(MirOp::BitXor, 9, 4, 5, 0),
+            MirInst::new(MirOp::BitXor, 10, 9, 6, 0),
+            MirInst::new(MirOp::Add, 11, 10, 7, 0),
+            MirInst::new(MirOp::Add, 12, 11, 8, 0),
+            MirInst::new(MirOp::Ret, 0, 12, 0, 0),
+        ]);
+        m.func_names.push("aa_arith".into());
+        m.funcs.push(MirFuncHeader {
+            inst_offset: f0_off,
+            inst_count: (m.insts.len() as u32) - f0_off,
+            param_count: 3,
+            reg_count: 13,
+            flags: 0,
+        });
+
+        // Func 1: aa_fib_rec(n) -> recursive bl call test
+        let f1_off = m.insts.len() as u32;
+        m.insts.extend_from_slice(&[
+            MirInst::new(MirOp::Param, 0, 0, 0, 0),
+            MirInst::new(MirOp::ConstI64, 1, 0, 0, 1),
+            MirInst::new(MirOp::CmpLe, 2, 0, 1, 0),
+            MirInst::new(MirOp::BrIfZero, 0, 2, 0, 0),
+            MirInst::new(MirOp::Ret, 0, 0, 0, 0),
+            MirInst::new(MirOp::Label, 0, 0, 0, 0),
+            MirInst::new(MirOp::Sub, 3, 0, 1, 0),
+            MirInst::new(MirOp::Arg, 0, 3, 0, 0),
+            MirInst::new(MirOp::Call, 4, 0, 0, 1),
+            MirInst::new(MirOp::ConstI64, 5, 0, 0, 2),
+            MirInst::new(MirOp::Sub, 6, 0, 5, 0),
+            MirInst::new(MirOp::Arg, 0, 6, 0, 0),
+            MirInst::new(MirOp::Call, 7, 0, 0, 1),
+            MirInst::new(MirOp::Add, 8, 4, 7, 0),
+            MirInst::new(MirOp::Ret, 0, 8, 0, 0),
+        ]);
+        m.func_names.push("aa_fib_rec".into());
+        m.funcs.push(MirFuncHeader {
+            inst_offset: f1_off,
+            inst_count: (m.insts.len() as u32) - f1_off,
+            param_count: 1,
+            reg_count: 9,
+            flags: 0,
+        });
+
+        let res = codegen_module_cpu(&m, TargetAbi::Aarch64).expect("AArch64 codegen");
+        let elf = write_object_file(&res).expect("AArch64 ELF64 .o");
+        assert_eq!(&elf[0..4], b"\x7fELF");
+        assert_eq!(elf[4], 2, "ELFCLASS64");
+        assert_eq!(u16::from_le_bytes([elf[18], elf[19]]), 183, "EM_AARCH64 == 183");
+
+        let (a, b, c) = (0x1234_5678_9ABC_DEF0u64 as i64, -77i64, 13i64);
+        let exp = ((a.wrapping_add(b)).wrapping_mul(c) as u64
+            ^ ((a as u32).rotate_right(7) as u64)
+            ^ ((((a as u64 as u128) * (b as u64 as u128)) >> 64) as u64))
+            .wrapping_add(a.wrapping_div(c) as u64)
+            .wrapping_add(a.wrapping_rem(c) as u64) as i64;
+        assert_eq!(
+            aarch64::emu_exec_aarch64_i64(&res, "aa_arith", &[a, b, c]).unwrap(),
+            exp
+        );
+        assert_eq!(aarch64::emu_exec_aarch64_i64(&res, "aa_fib_rec", &[0]).unwrap(), 0);
+        assert_eq!(aarch64::emu_exec_aarch64_i64(&res, "aa_fib_rec", &[10]).unwrap(), 55);
+        assert_eq!(aarch64::emu_exec_aarch64_i64(&res, "aa_fib_rec", &[15]).unwrap(), 610);
     }
 }

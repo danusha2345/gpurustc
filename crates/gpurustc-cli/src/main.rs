@@ -1385,6 +1385,7 @@ fn main() {
                     "thumb" | "thumbv7m" | "thumbv7em" | "cortex-m" => TargetAbi::Thumbv7em,
                     "thumbv6m" | "thumb1" | "cortex-m0" | "armv6m" => TargetAbi::Thumbv6m,
                     "xtensa" | "esp32s3" | "xtensa-esp32s3" | "xtensa-esp32s3-none-elf" | "lx7" => TargetAbi::XtensaEsp32s3,
+                    "aarch64" | "arm64" | "aarch64-linux" => TargetAbi::Aarch64,
                     other => {
                         eprintln!("ERROR: unsupported --emit format '{other}' (expected 'coff', 'elf', 'riscv32imac', 'thumbv7em', 'thumbv6m', or 'xtensa-esp32s3')");
                         std::process::exit(1);
@@ -2029,6 +2030,7 @@ fn main() {
                     "thumb" | "thumbv7m" | "thumbv7em" | "cortex-m" => TargetAbi::Thumbv7em,
                     "thumbv6m" | "thumb1" | "cortex-m0" | "armv6m" => TargetAbi::Thumbv6m,
                     "xtensa" | "esp32s3" | "xtensa-esp32s3" | "xtensa-esp32s3-none-elf" | "lx7" => TargetAbi::XtensaEsp32s3,
+                    "aarch64" | "arm64" | "aarch64-linux" => TargetAbi::Aarch64,
                     other => {
                         eprintln!("ERROR: unsupported --emit format '{other}' (expected 'coff', 'elf', 'riscv32imac', 'thumbv7em', 'thumbv6m', or 'xtensa-esp32s3')");
                         std::process::exit(1);

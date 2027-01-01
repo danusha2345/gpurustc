@@ -1128,6 +1128,7 @@ pub struct GpuCompilerContext {
     k_mir_riscv32: Option<CuFunction>,
     k_mir_thumbv7m: Option<CuFunction>,
     k_mir_xtensa: Option<CuFunction>,
+    k_mir_aarch64: Option<CuFunction>,
     pub backend: ActiveGpuBackend,
     pub device_index: i32,
     pub device_name: String,
@@ -1404,6 +1405,7 @@ impl GpuCompilerContext {
                 get_fn("k_mir_to_riscv32").ok(),
                 get_fn("k_mir_to_thumbv7m").ok(),
                 get_fn("k_mir_to_xtensa").ok(),
+                get_fn("k_mir_to_aarch64").ok(),
             ))
         })();
 
@@ -1431,6 +1433,7 @@ impl GpuCompilerContext {
                 k_mir_riscv32,
                 k_mir_thumbv7m,
                 k_mir_xtensa,
+                k_mir_aarch64,
             )) => {
                 let backend = api.active_backend();
                 let stream0 = unsafe { api.stream_create() };
@@ -1460,6 +1463,7 @@ impl GpuCompilerContext {
                     k_mir_riscv32,
                     k_mir_thumbv7m,
                     k_mir_xtensa,
+                k_mir_aarch64,
                     backend,
                     api,
                     ctx,
@@ -2255,6 +2259,10 @@ impl GpuCompilerContext {
                 self.k_mir_xtensa.ok_or_else(|| "k_mir_to_xtensa missing from GPU kernel binary".to_string())?,
                 "k_mir_to_xtensa",
             ),
+            TargetAbi::Aarch64 => (
+                self.k_mir_aarch64.ok_or_else(|| "k_mir_to_aarch64 missing from GPU kernel binary".to_string())?,
+                "k_mir_to_aarch64",
+            ),
             _ if use_small_kernel => (self.k_mir_x86_small, "k_mir_to_x86_64_small"),
             _ => (self.k_mir_x86, "k_mir_to_x86_64"),
         };
@@ -2903,6 +2911,10 @@ impl GpuCompilerContext {
             },
             TargetAbi::XtensaEsp32s3 => match self.k_mir_xtensa {
                 Some(k) => (k, "k_mir_to_xtensa"),
+                None => return Ok(None),
+            },
+            TargetAbi::Aarch64 => match self.k_mir_aarch64 {
+                Some(k) => (k, "k_mir_to_aarch64"),
                 None => return Ok(None),
             },
             _ => (self.k_mir_x86_small, "k_mir_to_x86_64_small"),

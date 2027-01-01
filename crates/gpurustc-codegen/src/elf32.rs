@@ -586,7 +586,7 @@ fn write_elf32_single_text(
 pub fn write_object_file(res: &CodegenResult) -> Result<Vec<u8>, String> {
     match res.abi {
         TargetAbi::Win64 => Ok(write_coff_x64(res)),
-        TargetAbi::SysV => Ok(write_elf64_x86_64(res)),
+        TargetAbi::SysV | TargetAbi::Aarch64 => Ok(write_elf64_x86_64(res)),
         TargetAbi::Riscv32Imac
         | TargetAbi::Thumbv7em
         | TargetAbi::Thumbv6m

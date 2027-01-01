@@ -278,6 +278,7 @@ pub enum TargetAbi {
     Thumbv7em = 3,
     Thumbv6m = 4,
     XtensaEsp32s3 = 5,
+    Aarch64 = 6,
 }
 
 impl TargetAbi {
@@ -296,6 +297,7 @@ impl TargetAbi {
             3 => Some(Self::Thumbv7em),
             4 => Some(Self::Thumbv6m),
             5 => Some(Self::XtensaEsp32s3),
+            6 => Some(Self::Aarch64),
             _ => None,
         }
     }
@@ -327,6 +329,10 @@ impl TargetAbi {
         matches!(self, Self::XtensaEsp32s3)
     }
 
+    pub const fn is_aarch64(self) -> bool {
+        matches!(self, Self::Aarch64)
+    }
+
     pub const fn object_extension(self) -> &'static str {
         match self {
             Self::Win64 => ".obj",
@@ -334,14 +340,19 @@ impl TargetAbi {
             | Self::Riscv32Imac
             | Self::Thumbv7em
             | Self::Thumbv6m
-            | Self::XtensaEsp32s3 => ".o",
+            | Self::XtensaEsp32s3
+            | Self::Aarch64 => ".o",
         }
     }
 
     pub const fn code_alignment(self) -> usize {
         match self {
             Self::Win64 | Self::SysV => 16,
-            Self::Riscv32Imac | Self::Thumbv7em | Self::Thumbv6m | Self::XtensaEsp32s3 => 4,
+            Self::Riscv32Imac
+            | Self::Thumbv7em
+            | Self::Thumbv6m
+            | Self::XtensaEsp32s3
+            | Self::Aarch64 => 4,
         }
     }
 
@@ -353,12 +364,15 @@ impl TargetAbi {
             Self::Thumbv7em => "thumbv7em",
             Self::Thumbv6m => "thumbv6m",
             Self::XtensaEsp32s3 => "xtensa-esp32s3",
+            Self::Aarch64 => "aarch64",
         }
     }
 
     pub fn from_target_triple(triple: &str) -> Option<Self> {
         let t = triple.trim().to_ascii_lowercase();
-        if t.starts_with("xtensa") || t == "esp32s3" || t == "lx7" {
+        if t.starts_with("aarch64") || t == "arm64" {
+            Some(Self::Aarch64)
+        } else if t.starts_with("xtensa") || t == "esp32s3" || t == "lx7" {
             Some(Self::XtensaEsp32s3)
         } else if t.starts_with("riscv32") || t == "rv32imac" || t == "rv32im" || t == "rv32" {
             Some(Self::Riscv32Imac)

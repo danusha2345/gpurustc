@@ -57,6 +57,7 @@ pub fn run_doctor() -> i32 {
         TargetAbi::Thumbv7em => "ARM Cortex-M Thumb-2 (ELF32 .o)",
         TargetAbi::Thumbv6m => "ARM Cortex-M0 Thumb-1 (ELF32 .o)",
         TargetAbi::XtensaEsp32s3 => "Xtensa LX7 ESP32-S3 (ELF32 .o)",
+        TargetAbi::Aarch64 => "ARM64 AArch64 (ELF64 .o)",
     };
 
     println!("gpurustc doctor (v{version})");
@@ -257,7 +258,8 @@ pub fn run_doctor() -> i32 {
         TargetAbi::Riscv32Imac
         | TargetAbi::Thumbv7em
         | TargetAbi::Thumbv6m
-        | TargetAbi::XtensaEsp32s3 => {}
+        | TargetAbi::XtensaEsp32s3
+        | TargetAbi::Aarch64 => {}
     }
 
     for pool in &active_pools {
