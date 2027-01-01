@@ -221,9 +221,9 @@ fn emit_add_rr(buf: &mut Vec<u8>, rd: u8, rs1: u8, rs2: u8) {
 #[inline]
 fn emit_rvc_alu_or_r(buf: &mut Vec<u8>, f7: u32, f3: u32, subop: u16, comm: bool, rd: u8, rs1: u8, rs2: u8) {
     if is_rvc_reg(rd) && rd == rs1 && is_rvc_reg(rs2) {
-        emit_u16(buf, 0x8C01 | (subop << 5) | (((rd - 8) as u16) << 7) | ((rs2 - 8) as u16));
+        emit_u16(buf, 0x8C01 | (subop << 5) | (((rd - 8) as u16) << 7) | (((rs2 - 8) as u16) << 2));
     } else if comm && is_rvc_reg(rd) && rd == rs2 && is_rvc_reg(rs1) {
-        emit_u16(buf, 0x8C01 | (subop << 5) | (((rd - 8) as u16) << 7) | ((rs1 - 8) as u16));
+        emit_u16(buf, 0x8C01 | (subop << 5) | (((rd - 8) as u16) << 7) | (((rs1 - 8) as u16) << 2));
     } else {
         emit_r(buf, f7, rs2, rs1, f3, rd);
     }

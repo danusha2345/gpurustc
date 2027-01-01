@@ -31,7 +31,37 @@ End-to-end compile throughput (`gpurustc bench`, 9 LOC/function synthetic crate,
 | **Wave 5A** (`00b43d4`) | **`111.68M LOC/s`** (**`2,033.2 MB/s`**) | `1M` funcs / `9.0M LOC` (**`80.59 ms`** on 2× 3090) / `500K` (**`46.30 ms`** 2×, **`53.76 ms`** 1×) | Adaptive host RAM budget (`ram_budget.rs`), `+12.5%` VRAM scratch headroom, `12 MiB` CUDA auto-chunking (`> 24 MiB`, keeps L2/TLB & driver DMA ring hot), parallel 16-thread direct-buffer corpus loader (`ruff` CLI **`-19.3%..-20.5%`**), opt-in `HostRegister` & 2-stream pipeline (`8/8 PASS`) |
 | **Wave 5B** (`a1f23cd`) | **`110.07M LOC/s`** (**`2,003.9 MB/s`**) | `100K` (**`12.98 ms`** 2×, **`17.57 ms`** 1×) / `500K` (**`45.55 ms`** 2×) / `12-crate` wrap (**`2.41 s`** vs `3.41 s`) | Warm persistent GPU daemon (`gpurustc daemon start\|status\|stop`, detached Windows `CreateProcessW` `bInheritHandles=FALSE`), adaptive LRU RAM codegen cache (`min(10% free RAM, 2 GiB)`), tiny-crate CPU router, **`5.9×` smaller `.gpurustc.obj`**, exact single-shot alloc fix (`100K` regression removed), **`1,200/1,200` COFF symbol byte parity** |
 | **Wave 6 + Wave 7** (`682bb3d`) | **`125.07M LOC/s`** (**`2,277.2 MB/s`**) | `1M` funcs / `9.0M LOC`: x86-64 **`71.96 ms`** (`125.1M`) / RV32IMAC **`84.61 ms`** (`106.4M`) / Thumb-2 **`88.34 ms`** (`101.9M`) on 2× 3090 | `-O2`-tier MIR optimizer (leaf inlining, pow2 `Div`/`Rem`, `Rotr32`, CSE/GVN, CFG simplify, MMIO-safe LICM), leaf FP omission + 3-op `LEA` (`1M` output `96 → 80 MB`, **`+13.6%`** vs W5B), `1.51×–3.50×` faster runtime vs `rustc -O0`; embedded **RISC-V `RV32IMAC` & ARM Cortex-M `Thumb-2`** GPU kernels + ELF32 `.o` (`rust-lld` `EXIT=0`) + MCU emulator (`81/81` tests) |
-| **Wave 8** (`main`) | **`120.40M LOC/s`** (**`119.56M`** RV32 / **`111.73M`** Thumb-2) | `1M` funcs / `9.0M LOC`: x86-64 **`74.75 ms`** / RV32 **`75.28 ms`** (`32 MB`, **`2.50×↓`**) / Thumb-2 **`80.55 ms`** (`47.2 MB`, **`2.03×↓`**) on 2× 3090 | Compact `-Os` (`OptLevel::Os`, no LICM, `≤ 4`-inst inline), expanded RVC + Thumb-1, zero-spill leaf regalloc, `DivU`/`RemU`/`Cmp*U`/`Fence`, `compact_vregs` + `MCU_MAX_REGS=64`, `.text.<fn>` + real ELF32 call relocs (`rust-lld --gc-sections`: **`−94.2%..−99.84%`**), **`100%`** GPU↔CPU parity on `hyb_1000` (`1,001` funcs) + `mcu_fw` + `10K` (`82/82` tests) |
+| **Wave 8** (`291a4b1`) | **`120.40M LOC/s`** (**`119.56M`** RV32 / **`111.73M`** Thumb-2) | `1M` funcs / `9.0M LOC`: x86-64 **`74.75 ms`** / RV32 **`75.28 ms`** (`32 MB`, **`2.50×↓`**) / Thumb-2 **`80.55 ms`** (`47.2 MB`, **`2.03×↓`**) on 2× 3090 | Compact `-Os` (`OptLevel::Os`, no LICM, `≤ 4`-inst inline), expanded RVC + Thumb-1, zero-spill leaf regalloc, `DivU`/`RemU`/`Cmp*U`/`Fence`, `compact_vregs` + `MCU_MAX_REGS=64`, `.text.<fn>` + real ELF32 call relocs (`rust-lld --gc-sections`: **`−94.2%..−99.84%`**), **`100%`** GPU↔CPU parity on `hyb_1000` (`1,001` funcs) + `mcu_fw` + `10K` (`82/82` tests) |
+| **Wave 9A + 9B** (`main`) | **Live `ESP32-C6` HIL (`5/5 PASS`, `~16 FPS`)** | `examples/mcu_firmware.rs`: **Thumb-2 `164 B` (`< rustc -Os 174 B`!)**, **RV32 `144 B`** (`11.3×↓` vs `-O0`) | Loop-safe `last_use` live-range vreg reuse + `coalesce_dead_copies` (`opt.rs`), fixed `c.srli`/`c.srai` mask + `c.sub/xor/or/and` `<< 2` + GPU `extra_spills` (`> 64` vregs); `hyb_1000` `.o` `−23.7%` RV32 / `−34.0%` Thumb-2; live `160 MHz ESP32-C6FH4` `plasma55k` **`1.91×` faster** (`29.6` vs `28.9 ms` `rustc -Os`), lean zero-`core::fmt` firmware **`31.2 KB`** payload (`−44.9%`, `.rodata −89.9%`) |
+
+### Wave 9A + 9B — `last_use` Live-Range Reuse & Live `ESP32-C6-LCD-1.47` Hardware-in-the-Loop
+
+Verified live on a physical **Waveshare `ESP32-C6-LCD-1.47`** (`ESP32-C6FH4` v0.2, single-core RISC-V `RV32IMAC` 160 MHz, 8 MB Flash, ST7789 172×320 SPI LCD; zero-button `usb-reset` flashing on `COM20` + continuous UART0 telemetry on `COM5`) linking `2× RTX 3090`-compiled [`gpu_kernels.o`](../examples/esp32c6_lcd_demo/build_gpu_kernels.ps1) directly into `esp-hal 1.3.0`.
+
+- **Bugs found & fixed in Wave 9B:**
+  1. `cuda/gpurustc_kernels.cu` (`k_mir_to_riscv32` / `k_mir_to_thumbv7m`): added missing `extra_spills` to `frame_sz` / `spill_b` for functions with `> 64` vregs (caught by `--backend verify` on the first 103-vreg shader!).
+  2. `crates/gpurustc-codegen/src/riscv32.rs` + `cuda/gpurustc_kernels.cu`: added missing `<< 2` shift on `rs2'`/`rs1'` in `c.sub`/`c.xor`/`c.or`/`c.and` (`0x8C01`).
+  3. `crates/gpurustc-codegen/src/emu_mcu.rs`: fixed `c.srli`/`c.srai` decode mask (`0xEC03 → 0xE803`).
+- **Compiler code-size progression (`examples/mcu_firmware.rs`, 5 `#![no_std]` funcs, raw `.text`):**
+  - **ARM Cortex-M `Thumb-2`:** `rustc -O0` `1,578 B` → W7 `592 B` → W8 `-Os` `312 B` → **W9B `-Os` `164 B` (`pid_step_q8` `22 B`, `crc32_step` `54 B`, `gpio_set_mask` `26 B`, `adc_clamp_scale` `32 B`, `fib_mcu` `30 B` — `10 B` smaller than `rustc -Os` `174 B`!)**.
+  - **RISC-V `RV32IMAC`:** `rustc -O0` `1,630 B` → W7 `518 B` → W8 `-Os` `174 B` → **W9B `-Os` `144 B` (`pid_step_q8` `24 B`, `crc32_step` `50 B`, `gpio_set_mask` `16 B`, `adc_clamp_scale` `28 B`, `fib_mcu` `26 B < 30 B` vs `rustc -Os` `128 B`)**.
+  - **`hyb_1000` (`1,001` funcs, `2× RTX 3090 --backend verify EXIT=0`):** RV32 `.o` `168,700 → 128,680 B` (`−23.7%`), Thumb-2 `.o` `194,936 → 128,632 B` (`−34.0%`).
+
+#### Live `ESP32-C6FH4` (160 MHz) On-Chip Benchmarks (`gpu_*` from `2× RTX 3090` vs `rustc -Os`)
+
+| Metric | Wave 9A (`esp-println` + no `last_use`) | **Wave 9B (zero-`core::fmt` + `last_use`)** | `rustc -Os` (on-chip `ref_*`) |
+| --- | ---: | ---: | ---: |
+| **5 GPU kernels raw `.text`** | `322 B` (`plasma` `170 B`) | **`204 B`** (`plasma` **`76 B`**, `−55%`) | `182 B` (`plasma` `70 B`) |
+| **On-chip parity** | **`5/5 PASS`** | **`5/5 PASS`** (`crc=0x29058C73`, `fib(30)=832040`, `sum=0x73BEE720`) | reference |
+| **`pid10k`** (`10,000×`) | `3,515 µs` | **`3,637 µs`** (`1.00×` parity) | `3,630 µs` (`W9A: 3,511 µs`) |
+| **`crc4k`** (`4,096×`) | `5,898 µs` (`1.47×`) | **`5,222 µs`** (`1.18×`, `−11.5%`) | `4,407 µs` (`W9A: 4,007 µs`) |
+| **`plasma55k`** (`55,040 px`) | `56,735 µs` (`2.06×`) | **`29,629 µs`** (**`1.02×`**, **`1.91×` faster vs W9A!**) | `28,936 µs` (`W9A: 27,554 µs`) |
+| **Live ST7789 LCD frame** | `86,426 µs` (`~11 FPS`) | **`61,228 µs` (`~16 FPS`, `+45%`)** | — |
+| **Firmware `.rodata` / `.text`** | `11,528 B` / `40,898 B` | **`1,164 B` (`−89.9%`)** / **`26,356 B` (`−35.6%`)** | — |
+| **Real flash payload (excl. 64 KB MMU gap)** | `56,682 B` | **`31,220 B` (`−44.9%`)** | — |
+| **`espflash` app image** | `106,512 B` (`1.28%` of 8 MB) | **`91,968 B` (`1.10%` of 8 MB)**\* | — |
+
+_\*ESP32-C6 hardware MMU mandates 64 KB page alignment between `.rodata` (`0x42000020`) and `.text` (`0x42010020`), so shrinking `.rodata` to `1,164 B` moves saved bytes into the `60,648 B` zero-padded `.text_gap` segment while real code+data dropped to `31,220 B`._
 
 ### Wave 8 — Compact (`-Os`) MCU Firmware, `--gc-sections` & Stock `rustc` Hybrid Benchmarks (`2× RTX 3090`, `CUDA_CACHE_DISABLE=1`)
 
@@ -54,7 +84,7 @@ Also verified **`--opt-level s --backend verify` `EXIT=0`** on `epyc-windows` (`
 | **`riscv32imac`** | `1,630 B` | `1,144 B` | `518 B` | **`174 B` (`182 B`, `2.98×↓` vs W7, `9.37×↓` vs `-O0`)** | `128 B` | `pid_step_q8` `34 B`, `crc32_step` `58 B`, `gpio_set_mask` `22 B`, `adc_clamp_scale` `30 B`, `fib_mcu` `30 B` |
 | **`thumbv7em`** | `1,578 B` | `1,230 B` | `592 B` | **`312 B` (`316 B`, `1.90×↓` vs W7, `5.06×↓` vs `-O0`)** | `174 B` | `pid_step_q8` `86 B`, `crc32_step` `104 B`, `gpio_set_mask` `32 B`, `adc_clamp_scale` `58 B`, `fib_mcu` `32 B`\* |
 
-_\*Thumb-2 gap: `pid_step_q8`, `crc32_step`, and `adc_clamp_scale` exceed `used_vregs <= 8` without `last_use` linear-scan register reuse, falling out of `leaf_low_mode` into `push {r4..r11}` + stack spills. Adding `last_use` live-range reuse in a follow-up wave is expected to bring Thumb-2 from `312 B` down to `~130–160 B`._
+_\*Resolved in **Wave 9B** (above): `last_use` live-range reuse + copy-coalescing dropped Thumb-2 from `312 B → 164 B` (`10 B` smaller than `rustc -Os` `174 B`) and RV32 from `174 B → 144 B`._
 
 #### Real HAL `rust-lld --gc-sections` Reduction (`GPURUSTC_OPT_LEVEL=s`, `.text.<fn>` + ELF32 Call Relocs)
 

@@ -263,6 +263,8 @@ pub fn strip_64bit_norm_for_mcu(module: &mut MirModule) {
         // Propagate copies, re-fold, and DCE away dead Shl(_, 32) / ConstI64(32|0xFFFFFFFF).
         fi = opt_local_pass(&fi, &mut next_reg, true);
         eliminate_dead_code(&mut fi, next_reg);
+        coalesce_dead_copies(&mut fi, next_reg);
+        reuse_dead_vregs(&mut fi, &mut next_reg);
         compact_vregs(&mut fi, &mut next_reg);
 
         let new_off = new_insts.len() as u32;
@@ -1570,6 +1572,287 @@ fn eliminate_dead_code(func_insts: &mut [MirInst], next_reg: usize) {
             break;
         }
     }
+}
+
+/// Fold adjacent `op t, ...; copy x, t` where `t` has a single def and single
+/// read into `op x, ...`, eliminating redundant temp moves (unlocks 2-byte RVC /
+/// Thumb-1 2-address ops like `c.addi a3, 1`).
+fn coalesce_dead_copies(func_insts: &mut Vec<MirInst>, next_reg: usize) {
+    func_insts.retain(|i| i.op != MirOp::Nop as u16);
+    if func_insts.len() < 2 {
+        return;
+    }
+    let max_r = max_reg_in(func_insts, 0).max(next_reg);
+    if max_r == 0 || max_r >= u16::MAX as usize {
+        return;
+    }
+    let mut def_count = vec![0u32; max_r];
+    let mut read_count = vec![0u32; max_r];
+    for inst in func_insts.iter() {
+        for_each_read_reg(inst, |r| {
+            let idx = r as usize;
+            if idx < max_r {
+                read_count[idx] = read_count[idx].saturating_add(1);
+            }
+        });
+        if writes_dst(inst.op) && (inst.dst as usize) < max_r {
+            def_count[inst.dst as usize] = def_count[inst.dst as usize].saturating_add(1);
+        }
+    }
+
+    let mut k = 0usize;
+    while k + 1 < func_insts.len() {
+        let cur = func_insts[k];
+        let nxt = func_insts[k + 1];
+        if writes_dst(cur.op)
+            && cur.op != MirOp::Param as u16
+            && cur.op != MirOp::ConstI64 as u16
+            && nxt.op == MirOp::Copy as u16
+        {
+            let t = cur.dst as usize;
+            let x = nxt.dst;
+            if t < max_r && def_count[t] == 1 && read_count[t] == 1 && nxt.lhs == cur.dst && x != cur.dst {
+                func_insts[k].dst = x;
+                func_insts[k + 1] = MirInst::new(MirOp::Nop, 0, 0, 0, 0);
+                k += 2;
+                continue;
+            }
+        }
+        k += 1;
+    }
+    func_insts.retain(|i| i.op != MirOp::Nop as u16);
+}
+
+/// Loop-safe greedy linear-scan live-range coloring that reuses dead virtual
+/// register slots while pinning adjacent foldable `ConstI64` and fusable
+/// `Cmp* + BrIfZero` single-use temps so MCU `leaf_rvc_mode` / `leaf_low_mode`
+/// stay active without pushing callee-saved registers or spilling to stack.
+fn reuse_dead_vregs(func_insts: &mut Vec<MirInst>, next_reg: &mut usize) {
+    func_insts.retain(|i| i.op != MirOp::Nop as u16);
+    if func_insts.is_empty() {
+        *next_reg = 0;
+        return;
+    }
+    let max_r = max_reg_in(func_insts, 0).max(*next_reg);
+    if max_r == 0 || max_r >= u16::MAX as usize {
+        return;
+    }
+
+    let mut def_count = vec![0u32; max_r];
+    let mut read_count = vec![0u32; max_r];
+    let mut first_def = vec![usize::MAX; max_r];
+    let mut live_start = vec![usize::MAX; max_r];
+    let mut live_end = vec![0usize; max_r];
+
+    let mut label_idx = [usize::MAX; MAX_LABELS];
+    for (k, inst) in func_insts.iter().enumerate() {
+        if inst.op == MirOp::Label as u16 && (0..MAX_LABELS as i64).contains(&inst.imm) {
+            label_idx[inst.imm as usize] = k;
+        }
+        for_each_read_reg(inst, |r| {
+            let idx = r as usize;
+            if idx < max_r {
+                read_count[idx] = read_count[idx].saturating_add(1);
+                if live_start[idx] == usize::MAX {
+                    live_start[idx] = k;
+                }
+                live_end[idx] = k;
+            }
+        });
+        if writes_dst(inst.op) {
+            let idx = inst.dst as usize;
+            if idx < max_r {
+                def_count[idx] = def_count[idx].saturating_add(1);
+                if first_def[idx] == usize::MAX {
+                    first_def[idx] = k;
+                }
+                if inst.op == MirOp::Param as u16 {
+                    // Entry incoming ABI registers are live from instruction 0.
+                    live_start[idx] = 0;
+                } else if live_start[idx] == usize::MAX {
+                    live_start[idx] = k;
+                }
+                live_end[idx] = k;
+            }
+        }
+    }
+
+    // Collect every backward edge (target_label_idx, jump_idx).
+    let mut loops: Vec<(usize, usize)> = Vec::new();
+    for (k, inst) in func_insts.iter().enumerate() {
+        if (inst.op == MirOp::Jmp as u16 || inst.op == MirOp::BrIfZero as u16)
+            && (0..MAX_LABELS as i64).contains(&inst.imm)
+        {
+            let tgt = label_idx[inst.imm as usize];
+            if tgt != usize::MAX && tgt < k {
+                loops.push((tgt, k));
+            }
+        }
+    }
+
+    // Fixed-point loop liveness extension (handles nested loops & loop-carried values).
+    if !loops.is_empty() {
+        let mut seen_def_gen = vec![0u32; max_r];
+        let mut rbd_gen = vec![0u32; max_r];
+        let mut epoch = 0u32;
+        for _ in 0..8 {
+            let mut changed = false;
+            for &(s, e) in &loops {
+                epoch = epoch.wrapping_add(1);
+                if epoch == 0 {
+                    seen_def_gen.fill(0);
+                    rbd_gen.fill(0);
+                    epoch = 1;
+                }
+                for k in s..=e {
+                    let inst = &func_insts[k];
+                    for_each_read_reg(inst, |r| {
+                        let idx = r as usize;
+                        if idx < max_r && seen_def_gen[idx] != epoch {
+                            rbd_gen[idx] = epoch;
+                        }
+                    });
+                    if writes_dst(inst.op) {
+                        let idx = inst.dst as usize;
+                        if idx < max_r {
+                            seen_def_gen[idx] = epoch;
+                        }
+                    }
+                }
+                for r in 0..max_r {
+                    if live_start[r] == usize::MAX {
+                        continue;
+                    }
+                    let crosses_entry = live_start[r] < s && live_end[r] >= s;
+                    let loop_carried = rbd_gen[r] == epoch;
+                    if crosses_entry || loop_carried {
+                        if live_start[r] > s {
+                            live_start[r] = s;
+                            changed = true;
+                        }
+                        if live_end[r] < e {
+                            live_end[r] = e;
+                            changed = true;
+                        }
+                    }
+                }
+            }
+            if !changed {
+                break;
+            }
+        }
+    }
+
+    // Pin single-use temps that fold into k+1 (ConstI64) or fuse with BrIfZero (Cmp*).
+    let mut pinned = vec![false; max_r];
+    for r in 0..max_r {
+        if def_count[r] != 1 || read_count[r] != 1 {
+            continue;
+        }
+        let k = first_def[r];
+        if k == usize::MAX || k + 1 >= func_insts.len() {
+            continue;
+        }
+        let def_op = func_insts[k].op;
+        let nxt = &func_insts[k + 1];
+        if def_op == MirOp::ConstI64 as u16 {
+            let mut read_at_nxt = false;
+            for_each_read_reg(nxt, |rr| {
+                if rr as usize == r {
+                    read_at_nxt = true;
+                }
+            });
+            if read_at_nxt {
+                pinned[r] = true;
+            }
+        } else if ((def_op >= MirOp::CmpEq as u16 && def_op <= MirOp::CmpGe as u16)
+            || (def_op >= MirOp::CmpLtU as u16 && def_op <= MirOp::CmpGeU as u16))
+            && nxt.op == MirOp::BrIfZero as u16
+            && nxt.lhs as usize == r
+        {
+            pinned[r] = true;
+        }
+    }
+
+    // Greedy linear-scan coloring over non-pinned live ranges [live_start, live_end).
+    let mut order: Vec<usize> = (0..max_r)
+        .filter(|&r| live_start[r] != usize::MAX && !pinned[r])
+        .collect();
+    order.sort_by_key(|&r| (live_start[r], r));
+
+    let mut color = vec![u16::MAX; max_r];
+    let mut slot_end: Vec<usize> = Vec::new();
+    let mut next_color: usize = 0;
+
+    for r in order {
+        let s = live_start[r];
+        let e = live_end[r].max(s + 1);
+        let mut chosen: Option<usize> = None;
+
+        // Prefer reusing `lhs`'s color if `lhs` dies right at this def (2-addr RVC/Thumb-1 win).
+        if first_def[r] == s {
+            let inst = &func_insts[s];
+            let lhs = inst.lhs as usize;
+            let reads_lhs = inst.op != MirOp::Param as u16
+                && inst.op != MirOp::ConstI64 as u16
+                && inst.op != MirOp::Call as u16;
+            if reads_lhs && lhs < max_r && !pinned[lhs] && live_end[lhs] == s && color[lhs] != u16::MAX {
+                let c = color[lhs] as usize;
+                if slot_end[c] <= s {
+                    chosen = Some(c);
+                }
+            }
+        }
+
+        if chosen.is_none() {
+            for (c, &se) in slot_end.iter().enumerate() {
+                if se <= s {
+                    chosen = Some(c);
+                    break;
+                }
+            }
+        }
+
+        let c = match chosen {
+            Some(c) => {
+                slot_end[c] = e;
+                c
+            }
+            None => {
+                let c = next_color;
+                next_color += 1;
+                slot_end.push(e);
+                c
+            }
+        };
+        color[r] = c as u16;
+    }
+
+    // Give each pinned single-use temp a dedicated unshared slot.
+    for r in 0..max_r {
+        if live_start[r] != usize::MAX && pinned[r] {
+            color[r] = next_color as u16;
+            next_color += 1;
+        }
+    }
+
+    if next_color >= u16::MAX as usize {
+        return;
+    }
+
+    for inst in func_insts.iter_mut() {
+        remap_read_regs(inst, |r| {
+            let idx = r as usize;
+            if idx < max_r && color[idx] != u16::MAX { color[idx] } else { r }
+        });
+        if writes_dst(inst.op) {
+            let idx = inst.dst as usize;
+            if idx < max_r && color[idx] != u16::MAX {
+                inst.dst = color[idx];
+            }
+        }
+    }
+    *next_reg = next_color;
 }
 
 /// Remap sparse virtual register IDs left behind by DCE/inlining/strength-reduction

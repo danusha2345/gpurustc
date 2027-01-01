@@ -1,4 +1,5 @@
 /target
+examples/esp32c6_lcd_demo/target/
 **/*.rs.bk
 *.pdb
 *.obj

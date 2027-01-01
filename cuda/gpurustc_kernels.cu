@@ -3826,9 +3826,9 @@ static __device__ __forceinline__ void rv_add_rr(uint8_t *b, uint32_t &p, uint32
 
 static __device__ __forceinline__ void rv_rvc_alu_or_r(uint8_t *b, uint32_t &p, uint32_t c, uint32_t f7, uint32_t f3, uint16_t subop, bool comm, uint8_t rd, uint8_t rs1, uint8_t rs2, uint32_t &e) {
     if (rv_is_rvc(rd) && rd == rs1 && rv_is_rvc(rs2)) {
-        emit_u16_le(b, p, c, (uint16_t)(0x8C01u | (subop << 5) | (((uint16_t)(rd - 8u)) << 7) | (uint16_t)(rs2 - 8u)), e);
+        emit_u16_le(b, p, c, (uint16_t)(0x8C01u | (subop << 5) | (((uint16_t)(rd - 8u)) << 7) | (((uint16_t)(rs2 - 8u)) << 2)), e);
     } else if (comm && rv_is_rvc(rd) && rd == rs2 && rv_is_rvc(rs1)) {
-        emit_u16_le(b, p, c, (uint16_t)(0x8C01u | (subop << 5) | (((uint16_t)(rd - 8u)) << 7) | (uint16_t)(rs1 - 8u)), e);
+        emit_u16_le(b, p, c, (uint16_t)(0x8C01u | (subop << 5) | (((uint16_t)(rd - 8u)) << 7) | (((uint16_t)(rs1 - 8u)) << 2)), e);
     } else {
         rv_r(b, p, c, f7, rs2, rs1, f3, rd, e);
     }
@@ -4019,7 +4019,8 @@ __global__ GPURUSTC_LAUNCH_BOUNDS_64 void k_mir_to_riscv32(
             vreg_spill[r] = (int16_t)(n_spills++);
         }
     }
-    int32_t raw_b = ((int32_t)n_saved + n_spills) * 4;
+    int32_t extra_spills = (fn.reg_count > 64u) ? ((int32_t)fn.reg_count - 64) : 0;
+    int32_t raw_b = ((int32_t)n_saved + n_spills + extra_spills) * 4;
     int32_t frame_sz = (raw_b == 0) ? 0 : ((raw_b + 15) & ~15);
 
     auto phys = [&](uint16_t r) -> int8_t { return (r < 64u) ? vreg_phys[r] : (int8_t)-1; };
@@ -4601,7 +4602,9 @@ __global__ GPURUSTC_LAUNCH_BOUNDS_64 void k_mir_to_thumbv7m(
             vreg_spill[r] = (int16_t)(n_spills++);
         }
     }
-    int32_t spill_b = (!has_call && n_spills == 0) ? 0 : ((((int32_t)n_saved + n_spills) * 4 + 7) & ~7) - (int32_t)n_saved * 4;
+    int32_t extra_spills = (fn.reg_count > 64u) ? ((int32_t)fn.reg_count - 64) : 0;
+    int32_t n_spills_tot = n_spills + extra_spills;
+    int32_t spill_b = (!has_call && n_spills_tot == 0) ? 0 : ((((int32_t)n_saved + n_spills_tot) * 4 + 7) & ~7) - (int32_t)n_saved * 4;
 
     auto phys = [&](uint16_t r) -> int8_t { return (r < 64u) ? vreg_phys[r] : (int8_t)-1; };
     auto sdisp = [&](uint16_t r) -> int32_t { return ((r < 64u) ? (int32_t)vreg_spill[r] : (n_spills + ((int32_t)r - 64))) * 4; };

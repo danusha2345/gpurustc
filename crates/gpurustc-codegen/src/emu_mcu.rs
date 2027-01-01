@@ -290,7 +290,7 @@ fn exec_rv32(code: &[u8], entry_pc: u32, args: &[i32], mmio: &mut MmioBank) -> R
                 let off = (((hw >> 5) & 1) << 6) | (((hw >> 10) & 7) << 3) | (((hw >> 6) & 1) << 2);
                 mem.store_u32(x[rs1].wrapping_add(off as u32), x[rs2]);
                 pc = next_pc;
-            } else if (hw & 0xEC03) == 0x8001 {
+            } else if (hw & 0xE803) == 0x8001 {
                 // c.srli / c.srai rd', shamt
                 let rd = (((hw >> 7) & 7) + 8) as usize;
                 let sh = ((hw >> 2) & 31) as u32;
