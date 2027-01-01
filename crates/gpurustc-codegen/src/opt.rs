@@ -218,7 +218,7 @@ pub fn optimize_mir_module_for_abi(module: &mut MirModule, level: OptLevel, abi:
     if level == OptLevel::O0 {
         return;
     }
-    optimize_mir_module_with_level(module, level);
+    optimize_mir_module_impl(module, level, abi.is_mcu());
     if abi.is_mcu() {
         strip_64bit_norm_for_mcu_abi(module, abi);
     } else {
@@ -247,7 +247,7 @@ pub fn finalize_x86_64_vreg_opt(module: &mut MirModule, level: OptLevel) {
             fold_bool_norm_branches(&mut fi, next_reg);
             simplify_cfg(&mut fi);
             fold_branchless_abs(&mut fi, &mut next_reg, 63);
-            fi = opt_local_pass(&fi, &mut next_reg, true);
+            fi = opt_local_pass(&fi, &mut next_reg, true, false);
             simplify_cfg(&mut fi);
         }
         if level == OptLevel::O2 || level == OptLevel::Os {
@@ -409,7 +409,7 @@ pub fn strip_64bit_norm_for_mcu_abi(module: &mut MirModule, abi: TargetAbi) {
         }
 
         // Propagate copies, re-fold, and run universal MCU size/register passes.
-        fi = opt_local_pass(&fi, &mut next_reg, true);
+        fi = opt_local_pass(&fi, &mut next_reg, true, true);
         fold_bool_norm_branches(&mut fi, next_reg);
         simplify_mcu_known_bits(&mut fi, next_reg, func.param_count, func.flags);
         eliminate_dead_code(&mut fi, next_reg);
@@ -463,6 +463,10 @@ pub fn strip_64bit_norm_for_mcu_abi(module: &mut MirModule, abi: TargetAbi) {
 /// - `Os`: size-driven (tiny leaf-inlining `<= 4` insts, NO LICM to minimize reg pressure/spills,
 ///   full const/copy/CSE/CFG/DCE/rotr32)
 pub fn optimize_mir_module_with_level(module: &mut MirModule, level: OptLevel) {
+    optimize_mir_module_impl(module, level, false);
+}
+
+fn optimize_mir_module_impl(module: &mut MirModule, level: OptLevel, is_mcu_32bit: bool) {
     if level == OptLevel::O0 {
         return;
     }
@@ -494,24 +498,24 @@ pub fn optimize_mir_module_with_level(module: &mut MirModule, level: OptLevel) {
 
         if level == OptLevel::O2 || level == OptLevel::Os {
             // Pass A: CFG cleanup + local opts + CSE + rotate recognition
-            func_insts = opt_local_pass(&func_insts, &mut next_reg, true);
+            func_insts = opt_local_pass(&func_insts, &mut next_reg, true, is_mcu_32bit);
             fold_bool_norm_branches(&mut func_insts, next_reg);
             simplify_cfg(&mut func_insts);
             recognize_rotr32(&mut func_insts);
             elide_redundant_u32_masks(&mut func_insts, &mut next_reg);
-            func_insts = opt_local_pass(&func_insts, &mut next_reg, true);
+            func_insts = opt_local_pass(&func_insts, &mut next_reg, true, is_mcu_32bit);
             if level == OptLevel::O2 {
                 // Pass B: LICM only at -O2 (skip at -Os to avoid extra live regs / stack spills)
                 hoist_loop_invariants(&mut func_insts, next_reg);
                 simplify_cfg(&mut func_insts);
-                func_insts = opt_local_pass(&func_insts, &mut next_reg, true);
+                func_insts = opt_local_pass(&func_insts, &mut next_reg, true, is_mcu_32bit);
             } else {
                 simplify_cfg(&mut func_insts);
             }
             eliminate_dead_code(&mut func_insts, next_reg);
             compact_vregs(&mut func_insts, &mut next_reg);
         } else {
-            func_insts = opt_local_pass(&func_insts, &mut next_reg, false);
+            func_insts = opt_local_pass(&func_insts, &mut next_reg, false, is_mcu_32bit);
             fold_bool_norm_branches(&mut func_insts, next_reg);
             eliminate_dead_code(&mut func_insts, next_reg);
             compact_vregs(&mut func_insts, &mut next_reg);
@@ -738,7 +742,12 @@ struct CseEntry {
     dst: u16,
 }
 
-fn opt_local_pass(src_slice: &[MirInst], next_reg: &mut usize, enable_o2: bool) -> Vec<MirInst> {
+fn opt_local_pass(
+    src_slice: &[MirInst],
+    next_reg: &mut usize,
+    enable_o2: bool,
+    is_mcu_32bit: bool,
+) -> Vec<MirInst> {
     let mut max_reg = *next_reg;
     let mut const_val: Vec<Option<i64>> = vec![None; max_reg];
     let mut copy_of: Vec<Option<u16>> = vec![None; max_reg];
@@ -789,11 +798,19 @@ fn opt_local_pass(src_slice: &[MirInst], next_reg: &mut usize, enable_o2: bool) 
         if idx < cv.len() { cv[idx] } else { None }
     };
 
+    let is_non_neg_const = |v: i64| -> bool {
+        if is_mcu_32bit {
+            (v as i32) >= 0
+        } else {
+            v >= 0
+        }
+    };
+
     let is_non_neg = |r: u16, cv: &[Option<i64>], nn: &[bool]| -> bool {
         let idx = r as usize;
         if idx < cv.len() {
             if let Some(v) = cv[idx] {
-                return v >= 0;
+                return is_non_neg_const(v);
             }
             nn[idx]
         } else {
@@ -854,12 +871,10 @@ fn opt_local_pass(src_slice: &[MirInst], next_reg: &mut usize, enable_o2: bool) 
             || op == MirOp::Load32 as u16
         {
             invalidate_reg(inst.dst, &mut const_val, &mut copy_of, &mut non_neg, &mut cse);
-            if matches!(
-                op,
-                x if x == MirOp::Load8 as u16
-                    || x == MirOp::Load16 as u16
-                    || x == MirOp::Load32 as u16
-            ) && (inst.dst as usize) < non_neg.len()
+            if (op == MirOp::Load8 as u16
+                || op == MirOp::Load16 as u16
+                || (!is_mcu_32bit && op == MirOp::Load32 as u16))
+                && (inst.dst as usize) < non_neg.len()
             {
                 non_neg[inst.dst as usize] = true;
             }
@@ -899,7 +914,7 @@ fn opt_local_pass(src_slice: &[MirInst], next_reg: &mut usize, enable_o2: bool) 
             }
             x if x == MirOp::Rotr32 as u16 => {
                 let sh = (inst.imm as u32) & 31;
-                result_non_neg = true;
+                result_non_neg = !is_mcu_32bit;
                 if let Some(a) = cl {
                     folded_const = Some((a as u32).rotate_right(sh) as u64 as i64);
                 } else if sh == 0 && lhs_nn {
@@ -971,6 +986,7 @@ fn opt_local_pass(src_slice: &[MirInst], next_reg: &mut usize, enable_o2: bool) 
                     if enable_o2
                         && lhs_nn
                         && c > 1
+                        && (!is_mcu_32bit || c <= 0x4000_0000)
                         && (c as u64).is_power_of_two()
                         && max_reg < MAX_TRACKED_REGS =>
                 {
@@ -988,6 +1004,7 @@ fn opt_local_pass(src_slice: &[MirInst], next_reg: &mut usize, enable_o2: bool) 
                     if enable_o2
                         && lhs_nn
                         && c > 1
+                        && (!is_mcu_32bit || c <= 0x4000_0000)
                         && (c as u64).is_power_of_two()
                         && max_reg < MAX_TRACKED_REGS =>
                 {
@@ -998,12 +1015,12 @@ fn opt_local_pass(src_slice: &[MirInst], next_reg: &mut usize, enable_o2: bool) 
             },
             x if x == MirOp::BitAnd as u16 => {
                 if let (Some(a), _) = (cl, cr) {
-                    if a >= 0 {
+                    if is_non_neg_const(a) {
                         result_non_neg = true;
                     }
                 }
                 if let (_, Some(b)) = (cl, cr) {
-                    if b >= 0 {
+                    if is_non_neg_const(b) {
                         result_non_neg = true;
                     }
                 }
@@ -1402,7 +1419,8 @@ fn compute_u32_clean_regs(insts: &[MirInst]) -> Vec<bool> {
             clean[r] = false;
         }
     }
-    for _ in 0..8 {
+    let mut converged = false;
+    for _ in 0..32 {
         let mut changed = false;
         for inst in insts {
             if inst.op == MirOp::Nop as u16 || !writes_dst(inst.op) {
@@ -1455,8 +1473,12 @@ fn compute_u32_clean_regs(insts: &[MirInst]) -> Vec<bool> {
             }
         }
         if !changed {
+            converged = true;
             break;
         }
+    }
+    if !converged {
+        clean.fill(false);
     }
     clean
 }
@@ -2732,7 +2754,7 @@ fn hoist_diamond_common_prefix(insts: &mut Vec<MirInst>) {
                     d_written = true;
                 }
             }
-            if t_used_outside || d_read_before_write {
+            if t_used_outside || d_read_before_write || !d_written {
                 br += 1;
                 continue;
             }
@@ -3584,7 +3606,8 @@ fn simplify_mcu_known_bits(
 
     // Fixed-point union of possible 1-bits (bit == 0 => provably always 0 on 32-bit MCU).
     let mut cval = vec![None::<i64>; max_r];
-    for _ in 0..8 {
+    let mut converged = false;
+    for _ in 0..32 {
         let mut changed = false;
         cval.fill(None);
         for (i, inst) in insts.iter().enumerate() {
@@ -3717,8 +3740,12 @@ fn simplify_mcu_known_bits(
             }
         }
         if !changed {
+            converged = true;
             break;
         }
+    }
+    if !converged {
+        return;
     }
 
     // Rewrite redundant `BitAnd` instructions whose mask preserves all possibly-set bits.
@@ -3881,6 +3908,19 @@ fn fold_mcu_signbit_mul(insts: &mut [MirInst], next_reg: usize) {
         }
     }
 
+    // Disqualify any pair of candidate signbit masks multiplied together (`Mul(d1, d2)`):
+    // converting both would turn `1 * 1 = 1` into `(-1) & (-1) = 0xFFFF_FFFF`.
+    for inst in insts.iter() {
+        if inst.op == MirOp::Mul as u16 && inst.lhs != inst.rhs {
+            let l = inst.lhs as usize;
+            let r = inst.rhs as usize;
+            if l < max_r && r < max_r && shru31_def[l].is_some() && shru31_def[r].is_some() {
+                shru31_def[l] = None;
+                shru31_def[r] = None;
+            }
+        }
+    }
+
     // Rewrite every qualifying single-def `ShrU(_, 31)` -> `Shr(_, 31)` and all its `Mul` consumers -> `BitAnd`.
     let mut converted = vec![false; max_r];
     for d in 0..max_r {
@@ -3894,7 +3934,7 @@ fn fold_mcu_signbit_mul(insts: &mut [MirInst], next_reg: usize) {
             if inst.op == MirOp::Mul as u16 && inst.lhs != inst.rhs {
                 let l_hit = (inst.lhs as usize) < max_r && converted[inst.lhs as usize];
                 let r_hit = (inst.rhs as usize) < max_r && converted[inst.rhs as usize];
-                if l_hit || r_hit {
+                if l_hit ^ r_hit {
                     inst.op = MirOp::BitAnd as u16;
                 }
             }
@@ -3990,6 +4030,19 @@ fn fold_mcu_lsb_mul(insts: &mut Vec<MirInst>, next_reg: &mut usize) {
         }
     }
 
+    // Disqualify any pair of candidate LSB masks multiplied together (`Mul(d1, d2)`):
+    // converting both would turn `1 * 1 = 1` into `(-1) & (-1) = 0xFFFF_FFFF`.
+    for inst in insts.iter() {
+        if inst.op == MirOp::Mul as u16 && inst.lhs != inst.rhs {
+            let l = inst.lhs as usize;
+            let r = inst.rhs as usize;
+            if l < max_r && r < max_r && lsb_src[l].is_some() && lsb_src[r].is_some() {
+                lsb_src[l] = None;
+                lsb_src[r] = None;
+            }
+        }
+    }
+
     if !lsb_src.iter().any(|o| o.is_some()) {
         return;
     }
@@ -4025,7 +4078,7 @@ fn fold_mcu_lsb_mul(insts: &mut Vec<MirInst>, next_reg: &mut usize) {
             let l_hit = (inst.lhs as usize) < max_r && converted[inst.lhs as usize];
             let r_hit = (inst.rhs as usize) < max_r && converted[inst.rhs as usize];
             let mut ni = inst;
-            if l_hit || r_hit {
+            if l_hit ^ r_hit {
                 ni.op = MirOp::BitAnd as u16;
             }
             rebuilt.push(ni);

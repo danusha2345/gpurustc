@@ -430,6 +430,10 @@ fn emit_rsb_zero(buf: &mut Vec<u8>, rd: u8, rn: u8) {
 #[inline]
 fn emit_ldr_sp(buf: &mut Vec<u8>, rt: u8, off: i32, is_v6m: bool) {
     if is_v6m {
+        debug_assert!(
+            (0..=1020).contains(&off) && (off & 3) == 0,
+            "Thumb-1 ldr [sp, #{off}] out of range 0..=1020"
+        );
         emit_u16(buf, 0x9800 | ((rt as u16) << 8) | ((off >> 2) as u16 & 0xFF));
         return;
     }
@@ -445,6 +449,10 @@ fn emit_ldr_sp(buf: &mut Vec<u8>, rt: u8, off: i32, is_v6m: bool) {
 #[inline]
 fn emit_str_sp(buf: &mut Vec<u8>, rt: u8, off: i32, is_v6m: bool) {
     if is_v6m {
+        debug_assert!(
+            (0..=1020).contains(&off) && (off & 3) == 0,
+            "Thumb-1 str [sp, #{off}] out of range 0..=1020"
+        );
         emit_u16(buf, 0x9000 | ((rt as u16) << 8) | ((off >> 2) as u16 & 0xFF));
         return;
     }
@@ -984,10 +992,14 @@ pub fn emit_function_thumb_with_relocs(
     }
 
     let ra = ThumbRegAlloc::build(func, insts, is_v6m);
-    if is_v6m && ra.spill_bytes > 1020 {
+    let v6m_call_shift = if is_v6m && ra.has_call { 28 } else { 0 };
+    if is_v6m && ra.spill_bytes + v6m_call_shift > 1020 {
         return Err((
-            CODEGEN_STATUS_UNSUPPORTED_64BIT_ON_MCU,
-            format!("Thumb-1 spill frame {} exceeds 1020 B", ra.spill_bytes),
+            5,
+            format!(
+                "Thumb-1 spill frame {} (+{} call shift) exceeds 1020 B",
+                ra.spill_bytes, v6m_call_shift
+            ),
         ));
     }
     let mut out = Vec::with_capacity(insts.len() * 4 + 16);
@@ -1033,6 +1045,9 @@ pub fn emit_function_thumb_with_relocs(
                 }
                 if inst.imm >= 4 {
                     let off = caller_arg_base + (inst.imm as i32 - 4) * 4;
+                    if is_v6m && (!(0..=1020).contains(&off) || (off & 3) != 0) {
+                        return Err((5, format!("Thumb-1 stack param offset {off} exceeds 1020 B")));
+                    }
                     let pd = ra.phys(inst.dst);
                     if pd >= 0 && pd < 8 {
                         emit_ldr_sp(&mut out, pd as u8, off, is_v6m);

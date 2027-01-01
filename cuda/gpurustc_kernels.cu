@@ -5005,7 +5005,11 @@ static __device__ __forceinline__ void th_shift_imm(uint8_t *b, uint32_t &p, uin
 }
 
 static __device__ __forceinline__ void th_ldr_sp(uint8_t *b, uint32_t &p, uint32_t c, uint8_t rt, int32_t off, bool is_v6m, uint32_t &e) {
-    if (is_v6m) { emit_u16_le(b, p, c, (uint16_t)(0x9800u | ((uint16_t)rt << 8) | ((uint16_t)(off >> 2) & 0xFFu)), e); return; }
+    if (is_v6m) {
+        if (off < 0 || off > 1020 || (off & 3) != 0) { e = 5u; return; }
+        emit_u16_le(b, p, c, (uint16_t)(0x9800u | ((uint16_t)rt << 8) | ((uint16_t)(off >> 2) & 0xFFu)), e);
+        return;
+    }
     if (off >= 0 && off <= 4095) th_t32(b, p, c, 0xF8DDu, (uint16_t)(((uint16_t)rt << 12) | (uint16_t)off), e);
     else {
         th_li32(b, p, c, 12u, (uint32_t)off, e);
@@ -5015,7 +5019,11 @@ static __device__ __forceinline__ void th_ldr_sp(uint8_t *b, uint32_t &p, uint32
 }
 
 static __device__ __forceinline__ void th_str_sp(uint8_t *b, uint32_t &p, uint32_t c, uint8_t rt, int32_t off, bool is_v6m, uint32_t &e) {
-    if (is_v6m) { emit_u16_le(b, p, c, (uint16_t)(0x9000u | ((uint16_t)rt << 8) | ((uint16_t)(off >> 2) & 0xFFu)), e); return; }
+    if (is_v6m) {
+        if (off < 0 || off > 1020 || (off & 3) != 0) { e = 5u; return; }
+        emit_u16_le(b, p, c, (uint16_t)(0x9000u | ((uint16_t)rt << 8) | ((uint16_t)(off >> 2) & 0xFFu)), e);
+        return;
+    }
     if (off >= 0 && off <= 4095) th_t32(b, p, c, 0xF8CDu, (uint16_t)(((uint16_t)rt << 12) | (uint16_t)off), e);
     else {
         th_li32(b, p, c, 12u, (uint32_t)off, e);
@@ -5996,12 +6004,12 @@ static __device__ __forceinline__ bool xt_can_inline_imm(int32_t v) {
     if (v >= -2048 && v <= 2047) return true;
     uint32_t u = (uint32_t)v;
     if (u != 0u && (u & (u - 1u)) == 0u) return true;
-    int32_t hi = (v + 128) >> 8;
-    if (hi >= -128 && hi <= 127) {
-        int32_t lo = v - (hi << 8);
-        return lo >= -2048 && lo <= 2047;
-    }
-    return false;
+    int64_t v64 = (int64_t)v;
+    int64_t hi = (v64 + 128LL) >> 8;
+    if (hi < -128LL) hi = -128LL;
+    if (hi > 127LL) hi = 127LL;
+    int64_t lo = v64 - (hi << 8);
+    return lo >= -2048LL && lo <= 2047LL;
 }
 
 static __device__ __forceinline__ bool xt_is_pow2_mask(int64_t imm) {
@@ -6173,7 +6181,8 @@ static __device__ __forceinline__ void xt_movi(uint8_t *buf, uint32_t &pos, uint
 }
 
 static __device__ __forceinline__ void xt_l32i(uint8_t *buf, uint32_t &pos, uint32_t stride, uint8_t t, uint8_t s, int32_t off, uint32_t &err) {
-    if (off >= 0 && off <= 60 && (off & 3) == 0) {
+    if (off < 0 || off > 1020 || (off & 3) != 0) { err = 5u; return; }
+    if (off <= 60) {
         emit_u16_le(buf, pos, stride, (uint16_t)(0x0008u | ((uint16_t)(off >> 2) << 12) | ((uint16_t)s << 8) | ((uint16_t)t << 4)), err);
     } else {
         emit_u24_le(buf, pos, stride, 0x002002u | ((uint32_t)t << 4) | ((uint32_t)s << 8) | ((((uint32_t)(off >> 2)) & 0xFFu) << 16), err);
@@ -6181,7 +6190,8 @@ static __device__ __forceinline__ void xt_l32i(uint8_t *buf, uint32_t &pos, uint
 }
 
 static __device__ __forceinline__ void xt_s32i(uint8_t *buf, uint32_t &pos, uint32_t stride, uint8_t t, uint8_t s, int32_t off, uint32_t &err) {
-    if (off >= 0 && off <= 60 && (off & 3) == 0) {
+    if (off < 0 || off > 1020 || (off & 3) != 0) { err = 5u; return; }
+    if (off <= 60) {
         emit_u16_le(buf, pos, stride, (uint16_t)(0x0009u | ((uint16_t)(off >> 2) << 12) | ((uint16_t)s << 8) | ((uint16_t)t << 4)), err);
     } else {
         emit_u24_le(buf, pos, stride, 0x006002u | ((uint32_t)t << 4) | ((uint32_t)s << 8) | ((((uint32_t)(off >> 2)) & 0xFFu) << 16), err);
@@ -6350,9 +6360,20 @@ __global__ GPURUSTC_LAUNCH_BOUNDS_64 void k_mir_to_xtensa(
         if (reg_uses[r] > 0u && (((skip_mask >> r) & 1ull) == 0ull)) used_vregs++;
     }
 
+    bool needs_scratch = false;
+    for (uint32_t k = 0u; k < fn.inst_count; ++k) {
+        uint16_t op = insts[fn.inst_offset + k].op;
+        uint32_t t_op, i_op; bool sw;
+        if (op == 51u || op == 27u || op == 28u || op == 52u
+            || (xt_cmp_subop(op, t_op, sw, i_op) && !xt_fused_cmp_br(insts, fn.inst_offset, fn.inst_count, k, reg_uses))) {
+            needs_scratch = true;
+            break;
+        }
+    }
+
     uint8_t s0 = has_call ? 8u : 14u;
     uint8_t s1 = has_call ? 9u : 15u;
-    uint8_t pool_max = (!has_call && used_vregs <= 14u && fn.reg_count <= 64u) ? 15u : (!has_call ? 13u : 7u);
+    uint8_t pool_max = (!has_call && !needs_scratch && used_vregs <= 14u && fn.reg_count <= 64u) ? 15u : (!has_call ? 13u : 7u);
     uint16_t phys_taken_mask = 0u;
 
     for (uint32_t k = 0u; k < fn.inst_count; ++k) {
@@ -6460,10 +6481,13 @@ __global__ GPURUSTC_LAUNCH_BOUNDS_64 void k_mir_to_xtensa(
             return;
         }
         if (xt_can_inline_imm(s)) {
-            int32_t hi = (s + 128) >> 8;
-            int32_t lo = s - (hi << 8);
+            int64_t s64 = (int64_t)s;
+            int64_t hi = (s64 + 128LL) >> 8;
+            if (hi < -128LL) hi = -128LL;
+            if (hi > 127LL) hi = 127LL;
+            int32_t lo = (int32_t)(s64 - (hi << 8));
             xt_movi(buf, pos, stride_bytes, t, lo, err);
-            if (hi != 0) xt_addmi(buf, pos, stride_bytes, t, t, hi, err);
+            if (hi != 0LL) xt_addmi(buf, pos, stride_bytes, t, t, (int32_t)hi, err);
             return;
         }
         for (uint32_t i = 0u; i < n_lits; ++i) {
@@ -6785,9 +6809,7 @@ __global__ GPURUSTC_LAUNCH_BOUNDS_64 void k_mir_to_xtensa(
                 uint8_t r = rread(s1, in.rhs);
                 if (swap_lr) { uint8_t tmp = l; l = r; r = tmp; }
                 if (d == l || d == r) {
-                    uint8_t tmp = s0;
-                    if (tmp == l || tmp == r) tmp = s1;
-                    if (tmp == l || tmp == r) tmp = 0u;
+                    uint8_t tmp = (s0 != l && s0 != r) ? s0 : s1;
                     emit_u24_le(buf, pos, stride_bytes, xt_enc_bcc(true_op, l, r, 4), err);
                     xt_movi(buf, pos, stride_bytes, tmp, 0, err);
                     emit_u24_le(buf, pos, stride_bytes, xt_enc_j(1), err);

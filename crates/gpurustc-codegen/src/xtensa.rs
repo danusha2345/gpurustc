@@ -142,12 +142,11 @@ fn can_inline_imm(v: i32) -> bool {
         return true;
     }
     // movi lo (-2048..=2047) + addmi hi (-128..=127) << 8 covers -34816..=34559.
-    let hi = (v + 128) >> 8;
-    if (-128..=127).contains(&hi) {
-        let lo = v - (hi << 8);
-        return (-2048..=2047).contains(&lo);
-    }
-    false
+    // Compute in i64 to avoid signed i32 overflow for v in [0x7FFF_FF80, 0x7FFF_FFFF].
+    let v64 = v as i64;
+    let hi = ((v64 + 128) >> 8).clamp(-128, 127);
+    let lo = v64 - (hi << 8);
+    (-2048..=2047).contains(&lo)
 }
 
 #[inline]
@@ -172,11 +171,12 @@ fn emit_li32(buf: &mut Vec<u8>, t: u8, val: u32, lits: &[u32], lit_base: usize) 
         return Ok(());
     }
     if can_inline_imm(s) {
-        let hi = (s + 128) >> 8;
-        let lo = s - (hi << 8);
+        let s64 = s as i64;
+        let hi = ((s64 + 128) >> 8).clamp(-128, 127);
+        let lo = (s64 - (hi << 8)) as i32;
         emit_movi(buf, t, lo);
         if hi != 0 {
-            emit_addmi(buf, t, t, hi);
+            emit_addmi(buf, t, t, hi as i32);
         }
         return Ok(());
     }
@@ -292,6 +292,10 @@ fn emit_memw(buf: &mut Vec<u8>) {
 
 #[inline]
 fn emit_l32i(buf: &mut Vec<u8>, t: u8, s: u8, off: i32) {
+    debug_assert!(
+        (0..=1020).contains(&off) && (off & 3) == 0,
+        "Xtensa l32i offset {off} out of range 0..=1020"
+    );
     if (0..=60).contains(&off) && (off & 3) == 0 {
         emit_u16(buf, 0x0008 | (((off >> 2) as u16) << 12) | ((s as u16) << 8) | ((t as u16) << 4));
     } else {
@@ -304,6 +308,10 @@ fn emit_l32i(buf: &mut Vec<u8>, t: u8, s: u8, off: i32) {
 
 #[inline]
 fn emit_s32i(buf: &mut Vec<u8>, t: u8, s: u8, off: i32) {
+    debug_assert!(
+        (0..=1020).contains(&off) && (off & 3) == 0,
+        "Xtensa s32i offset {off} out of range 0..=1020"
+    );
     if (0..=60).contains(&off) && (off & 3) == 0 {
         emit_u16(buf, 0x0009 | (((off >> 2) as u16) << 12) | ((s as u16) << 8) | ((t as u16) << 4));
     } else {
@@ -596,7 +604,7 @@ impl XtRegAlloc {
         let mut skip_reg = [false; MCU_MAX_REGS];
         let mut has_call = false;
         let mut loop_depth = 0u32;
-        let mut loop_end = [usize::MAX; MAX_LABELS];
+        let mut loop_end = vec![usize::MAX; insts.len()];
         let mut label_idx = [usize::MAX; MAX_LABELS];
 
         for (k, inst) in insts.iter().enumerate() {
@@ -688,10 +696,30 @@ impl XtRegAlloc {
             }
         }
 
+        let mut needs_scratch = false;
+        for (k, inst) in insts.iter().enumerate() {
+            let op = inst.op;
+            if op == MirOp::BitClear as u16
+                || op == MirOp::Load64 as u16
+                || op == MirOp::Store64 as u16
+                || op == MirOp::Ret2 as u16
+                || (cmp_subop_and_swap(op).is_some() && !is_fused_cmp_br_xtensa(insts, k, &reg_uses))
+            {
+                needs_scratch = true;
+                break;
+            }
+        }
+
         let mut phys_taken = [false; 16];
         // Windowed ABI: a2..a7 are incoming args (preserved across call8!).
+        // Reserve a14/a15 as scratch whenever any emitted op needs a temporary register
+        // so user vregs (and a0 return address) are never clobbered.
         let (s0, s1) = if has_call { (C_S0, C_S1) } else { (S0, S1) };
-        let pool_max: u8 = if !has_call && used_vregs <= 14 && (func.reg_count as usize) <= MCU_MAX_REGS {
+        let pool_max: u8 = if !has_call
+            && !needs_scratch
+            && used_vregs <= 14
+            && (func.reg_count as usize) <= MCU_MAX_REGS
+        {
             15
         } else if !has_call {
             13
@@ -899,6 +927,21 @@ pub fn emit_function_xtensa_with_relocs(
     }
 
     let ra = XtRegAlloc::build(func, insts);
+    let extra_spills = if (func.reg_count as usize) > MCU_MAX_REGS {
+        func.reg_count as i32 - MCU_MAX_REGS as i32
+    } else {
+        0
+    };
+    let total_spills = ra.n_spills_tracked + extra_spills;
+    if total_spills > 0 && ra.spill_base + (total_spills - 1) * 4 > 1020 {
+        return Err((
+            5,
+            format!(
+                "Xtensa spill offset {} exceeds l32i/s32i max 1020 B",
+                ra.spill_base + (total_spills - 1) * 4
+            ),
+        ));
+    }
     let has_spills = ra.frame_sz > if ra.has_call { 32 } else { 16 };
     let lits = collect_literals(insts, &ra.reg_uses);
 
@@ -936,6 +979,9 @@ pub fn emit_function_xtensa_with_relocs(
                 }
             } else if pass == 1 && inst.imm >= 6 {
                 let off = ra.frame_sz + (inst.imm as i32 - 6) * 4;
+                if !(0..=1020).contains(&off) || (off & 3) != 0 {
+                    return Err((5, format!("Xtensa stack param offset {off} exceeds 1020 B")));
+                }
                 let d = ra.dst_reg(inst.dst);
                 emit_l32i(&mut out, d, SP, off);
                 if ra.phys(inst.dst) < 0 {
@@ -1379,13 +1425,7 @@ pub fn emit_function_xtensa_with_relocs(
                         core::mem::swap(&mut l, &mut r);
                     }
                     if d == l || d == r {
-                        let mut tmp = ra.s0;
-                        if tmp == l || tmp == r {
-                            tmp = ra.s1;
-                        }
-                        if tmp == l || tmp == r {
-                            tmp = 0;
-                        }
+                        let tmp = if ra.s0 != l && ra.s0 != r { ra.s0 } else { ra.s1 };
                         emit_u24(&mut out, encode_bcc(true_op, l, r, 4)); // skip movi.n(2) + j(3)
                         emit_movi(&mut out, tmp, 0);
                         emit_u24(&mut out, encode_j(1)); // skip movi.n(2)

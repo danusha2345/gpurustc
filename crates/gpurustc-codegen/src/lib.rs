@@ -3438,4 +3438,402 @@ mod tests {
             let _ = std::fs::write(path, &elf);
         }
     }
+
+    #[test]
+    fn lean_report_01_all_10_regression_tests() {
+        let mut mmio = emu_mcu::MmioBank::default();
+
+        let make_single = |name: &str, insts: Vec<MirInst>, params: u16, regs: u16| -> MirModule {
+            let mut m = MirModule::default();
+            m.func_names.push(name.into());
+            m.funcs.push(MirFuncHeader {
+                inst_offset: 0,
+                inst_count: insts.len() as u32,
+                param_count: params,
+                reg_count: regs,
+                flags: 0,
+            });
+            m.insts = insts;
+            m
+        };
+
+        // Bug 1: fold_mcu_signbit_mul — two distinct ShrU(_, 31) operands into Mul(d1, d2)
+        // Counterexample: x = 0x8000_0000, z = 0x8000_0000 => 1 * 1 == 1 (NOT -1).
+        {
+            let insts = vec![
+                MirInst::new(MirOp::Param, 0, 0, 0, 0),
+                MirInst::new(MirOp::Param, 1, 0, 0, 1),
+                MirInst::new(MirOp::ConstI64, 2, 0, 0, 31),
+                MirInst::new(MirOp::ShrU, 3, 0, 2, 0),
+                MirInst::new(MirOp::ShrU, 4, 1, 2, 0),
+                MirInst::new(MirOp::Mul, 5, 3, 4, 0),
+                MirInst::new(MirOp::Ret, 0, 5, 0, 0),
+            ];
+            for abi in [TargetAbi::Riscv32Imac, TargetAbi::Thumbv6m, TargetAbi::XtensaEsp32s3] {
+                let mut m = make_single("bug1_signbit_mul", insts.clone(), 2, 6);
+                optimize_mir_module_for_abi(&mut m, gpurustc_ir::OptLevel::Os, abi);
+                let res = codegen_module_cpu(&m, abi).expect("bug1 codegen");
+                assert_eq!(
+                    emu_mcu::emu_exec_i32(
+                        &res,
+                        "bug1_signbit_mul",
+                        &[0x8000_0000u32 as i32, 0x8000_0000u32 as i32],
+                        &mut mmio,
+                    )
+                    .unwrap(),
+                    1,
+                    "Bug 1 failed on {abi:?}"
+                );
+                assert_eq!(
+                    emu_mcu::emu_exec_i32(&res, "bug1_signbit_mul", &[0x8000_0000u32 as i32, 0], &mut mmio)
+                        .unwrap(),
+                    0
+                );
+            }
+        }
+
+        // Bug 2: fold_mcu_lsb_mul — two distinct (x & 1) operands into Mul(d1, d2)
+        // Counterexample: x = 1, z = 1 => 1 * 1 == 1 (NOT -1).
+        {
+            let insts = vec![
+                MirInst::new(MirOp::Param, 0, 0, 0, 0),
+                MirInst::new(MirOp::Param, 1, 0, 0, 1),
+                MirInst::new(MirOp::ConstI64, 2, 0, 0, 1),
+                MirInst::new(MirOp::BitAnd, 3, 0, 2, 0),
+                MirInst::new(MirOp::BitAnd, 4, 1, 2, 0),
+                MirInst::new(MirOp::Mul, 5, 3, 4, 0),
+                MirInst::new(MirOp::Ret, 0, 5, 0, 0),
+            ];
+            for abi in [TargetAbi::Riscv32Imac, TargetAbi::Thumbv6m, TargetAbi::XtensaEsp32s3] {
+                let mut m = make_single("bug2_lsb_mul", insts.clone(), 2, 6);
+                optimize_mir_module_for_abi(&mut m, gpurustc_ir::OptLevel::Os, abi);
+                let res = codegen_module_cpu(&m, abi).expect("bug2 codegen");
+                assert_eq!(
+                    emu_mcu::emu_exec_i32(&res, "bug2_lsb_mul", &[1, 1], &mut mmio).unwrap(),
+                    1,
+                    "Bug 2 failed on {abi:?}"
+                );
+                assert_eq!(
+                    emu_mcu::emu_exec_i32(&res, "bug2_lsb_mul", &[2, 5], &mut mmio).unwrap(),
+                    0
+                );
+            }
+        }
+
+        // Bug 3: opt_local_pass non_neg on 32-bit MCU (Load32, Rotr32, BitAnd 0x8000_0000)
+        {
+            let load_div4 = vec![
+                MirInst::new(MirOp::Param, 0, 0, 0, 0),
+                MirInst::new(MirOp::Load32, 1, 0, 0, 0),
+                MirInst::new(MirOp::ConstI64, 2, 0, 0, 4),
+                MirInst::new(MirOp::Div, 3, 1, 2, 0),
+                MirInst::new(MirOp::Ret, 0, 3, 0, 0),
+            ];
+            let load_rem4 = vec![
+                MirInst::new(MirOp::Param, 0, 0, 0, 0),
+                MirInst::new(MirOp::Load32, 1, 0, 0, 0),
+                MirInst::new(MirOp::ConstI64, 2, 0, 0, 4),
+                MirInst::new(MirOp::Rem, 3, 1, 2, 0),
+                MirInst::new(MirOp::Ret, 0, 3, 0, 0),
+            ];
+            let rotr_div2 = vec![
+                MirInst::new(MirOp::Param, 0, 0, 0, 0),
+                MirInst::new(MirOp::Rotr32, 1, 0, 0, 1),
+                MirInst::new(MirOp::ConstI64, 2, 0, 0, 2),
+                MirInst::new(MirOp::Div, 3, 1, 2, 0),
+                MirInst::new(MirOp::Ret, 0, 3, 0, 0),
+            ];
+            let and_sign_div2 = vec![
+                MirInst::new(MirOp::Param, 0, 0, 0, 0),
+                MirInst::new(MirOp::ConstI64, 1, 0, 0, 0x8000_0000u32 as i64),
+                MirInst::new(MirOp::BitAnd, 2, 0, 1, 0),
+                MirInst::new(MirOp::ConstI64, 3, 0, 0, 2),
+                MirInst::new(MirOp::Div, 4, 2, 3, 0),
+                MirInst::new(MirOp::Ret, 0, 4, 0, 0),
+            ];
+            mmio.regs.insert(0x6000_0010, (-4i32) as u32);
+            mmio.regs.insert(0x6000_0014, (-1i32) as u32);
+            for abi in [TargetAbi::Riscv32Imac, TargetAbi::XtensaEsp32s3] {
+                let mut m = MirModule::default();
+                let mut off = 0u32;
+                for (name, insts, regs) in [
+                    ("load_div4", load_div4.clone(), 4u16),
+                    ("load_rem4", load_rem4.clone(), 4u16),
+                    ("rotr_div2", rotr_div2.clone(), 4u16),
+                    ("and_sign_div2", and_sign_div2.clone(), 5u16),
+                ] {
+                    m.func_names.push(name.into());
+                    m.funcs.push(MirFuncHeader {
+                        inst_offset: off,
+                        inst_count: insts.len() as u32,
+                        param_count: 1,
+                        reg_count: regs,
+                        flags: 0,
+                    });
+                    off += insts.len() as u32;
+                    m.insts.extend(insts);
+                }
+                optimize_mir_module_for_abi(&mut m, gpurustc_ir::OptLevel::O2, abi);
+                let res = codegen_module_cpu(&m, abi).expect("bug3 codegen");
+                assert_eq!(
+                    emu_mcu::emu_exec_i32(&res, "load_div4", &[0x6000_0010], &mut mmio).unwrap(),
+                    -1,
+                    "Bug 3 load_div4 on {abi:?}"
+                );
+                assert_eq!(
+                    emu_mcu::emu_exec_i32(&res, "load_rem4", &[0x6000_0014], &mut mmio).unwrap(),
+                    -1,
+                    "Bug 3 load_rem4 on {abi:?}"
+                );
+                assert_eq!(
+                    emu_mcu::emu_exec_i32(&res, "rotr_div2", &[1], &mut mmio).unwrap(),
+                    0xC000_0000u32 as i32,
+                    "Bug 3 rotr_div2 on {abi:?}"
+                );
+                assert_eq!(
+                    emu_mcu::emu_exec_i32(&res, "and_sign_div2", &[0x8000_0000u32 as i32], &mut mmio)
+                        .unwrap(),
+                    0xC000_0000u32 as i32,
+                    "Bug 3 and_sign_div2 on {abi:?}"
+                );
+            }
+        }
+
+        // Bug 4: hoist_diamond_common_prefix when t != d and then-branch does not write d
+        // Counterexample: cond = 1, a = 8, d_init = 99 => must return 99 (NOT 4).
+        {
+            let insts = vec![
+                MirInst::new(MirOp::Param, 0, 0, 0, 0),
+                MirInst::new(MirOp::Param, 1, 0, 0, 1),
+                MirInst::new(MirOp::ConstI64, 2, 0, 0, 99),
+                MirInst::new(MirOp::BrIfZero, 0, 0, 0, 0), // L_else
+                MirInst::new(MirOp::ConstI64, 3, 0, 0, 1),
+                MirInst::new(MirOp::ShrU, 4, 1, 3, 0),     // t = r4 != d (r2), r2 untouched!
+                MirInst::new(MirOp::Jmp, 0, 0, 0, 1),      // L_join
+                MirInst::new(MirOp::Label, 0, 0, 0, 0),    // L_else
+                MirInst::new(MirOp::ConstI64, 5, 0, 0, 1),
+                MirInst::new(MirOp::ShrU, 2, 1, 5, 0),     // d = r2
+                MirInst::new(MirOp::Label, 0, 0, 0, 1),    // L_join
+                MirInst::new(MirOp::Ret, 0, 2, 0, 0),
+            ];
+            for abi in [TargetAbi::Riscv32Imac, TargetAbi::XtensaEsp32s3] {
+                let mut m = make_single("bug4_diamond_hoist", insts.clone(), 2, 6);
+                optimize_mir_module_for_abi(&mut m, gpurustc_ir::OptLevel::Os, abi);
+                let res = codegen_module_cpu(&m, abi).expect("bug4 codegen");
+                assert_eq!(
+                    emu_mcu::emu_exec_i32(&res, "bug4_diamond_hoist", &[1, 8], &mut mmio).unwrap(),
+                    99,
+                    "Bug 4 then-branch clobbered live d on {abi:?}"
+                );
+                assert_eq!(
+                    emu_mcu::emu_exec_i32(&res, "bug4_diamond_hoist", &[0, 8], &mut mmio).unwrap(),
+                    4,
+                    "Bug 4 else-branch on {abi:?}"
+                );
+            }
+        }
+
+        // Bug 5: Xtensa leaf function with 14 live vregs + unfused CmpLt & BitClear
+        // Must reserve a14/a15 scratch (pool_max <= 13) and never clobber a0.
+        {
+            let mut insts = vec![
+                MirInst::new(MirOp::Param, 0, 0, 0, 0),
+                MirInst::new(MirOp::Param, 1, 0, 0, 1),
+                MirInst::new(MirOp::Param, 2, 0, 0, 2),
+                MirInst::new(MirOp::Param, 3, 0, 0, 3),
+            ];
+            for r in 4u16..14u16 {
+                insts.push(MirInst::new(MirOp::Add, r, r - 1, r % 4, 0));
+            }
+            // Unfused CmpLt + BitClear while all 14 vregs r0..r13 are still live
+            insts.push(MirInst::new(MirOp::CmpLt, 14, 0, 1, 0));
+            insts.push(MirInst::new(MirOp::BitClear, 15, 2, 3, 0));
+            insts.push(MirInst::new(MirOp::Add, 16, 14, 15, 0));
+            for r in 0u16..14u16 {
+                insts.push(MirInst::new(MirOp::Add, 16, 16, r, 0));
+            }
+            insts.push(MirInst::new(MirOp::Ret, 0, 16, 0, 0));
+
+            let m = make_single("bug5_xtensa_14live_cmp", insts, 4, 17);
+            let res = codegen_module_cpu(&m, TargetAbi::XtensaEsp32s3).expect("bug5 codegen");
+            assert_eq!(res.metas[0].status, 0);
+            let mut v = [0i32; 14];
+            v[0] = 3;
+            v[1] = 10;
+            v[2] = 0x55;
+            v[3] = 0x0F;
+            for r in 4..14 {
+                v[r] = v[r - 1].wrapping_add(v[r % 4]);
+            }
+            let exp: i32 = (if v[0] < v[1] { 1 } else { 0 })
+                + (v[2] & !v[3])
+                + v.iter().fold(0i32, |a, &b| a.wrapping_add(b));
+            assert_eq!(
+                emu_mcu::emu_exec_i32(&res, "bug5_xtensa_14live_cmp", &[3, 10, 0x55, 0x0F], &mut mmio)
+                    .unwrap(),
+                exp,
+                "Bug 5 Xtensa scratch/a0 clobber"
+            );
+        }
+
+        // Bug 6 & Bug 7: Xtensa & Thumb-1 stack spill offset >= 1024 must return Err(status=5)
+        {
+            let mut insts = vec![MirInst::new(MirOp::Param, 0, 0, 0, 0)];
+            for r in 1u16..270u16 {
+                insts.push(MirInst::new(MirOp::Add, r, r - 1, 0, 0));
+            }
+            insts.push(MirInst::new(MirOp::Copy, 270, 0, 0, 0));
+            for r in 1u16..270u16 {
+                insts.push(MirInst::new(MirOp::Add, 270, 270, r, 0));
+            }
+            insts.push(MirInst::new(MirOp::Ret, 0, 270, 0, 0));
+
+            let m_xt = make_single("bug6_xtensa_spill_ovf", insts.clone(), 1, 271);
+            let res_xt = codegen_module_cpu(&m_xt, TargetAbi::XtensaEsp32s3);
+            assert!(
+                res_xt.is_err(),
+                "Bug 6: Xtensa spill offset >= 1024 must fail cleanly (got Ok)"
+            );
+
+            let m_th = make_single("bug7_thumb1_spill_ovf", insts, 1, 271);
+            let res_th = codegen_module_cpu(&m_th, TargetAbi::Thumbv6m);
+            assert!(
+                res_th.is_err(),
+                "Bug 7: Thumb-1 spill offset >= 1024 must fail cleanly (got Ok)"
+            );
+        }
+
+        // Bug 8: simplify_mcu_known_bits fixed-point cap on 10-reg & 36-reg reverse copy chain
+        for chain_len in [10u16, 36u16] {
+            let mut insts = Vec::new();
+            let c_zero = chain_len + 1;
+            let c_lim = chain_len + 2;
+            let c_one = chain_len + 3;
+            let c_256 = chain_len + 4;
+            let c_ff = chain_len + 5;
+            let cnt = chain_len + 6;
+            let cmp = chain_len + 7;
+            let out = chain_len + 8;
+
+            insts.push(MirInst::new(MirOp::ConstI64, c_zero, 0, 0, 0));
+            insts.push(MirInst::new(MirOp::ConstI64, c_lim, 0, 0, (chain_len + 2) as i64));
+            insts.push(MirInst::new(MirOp::ConstI64, c_one, 0, 0, 1));
+            insts.push(MirInst::new(MirOp::ConstI64, c_256, 0, 0, 0x100));
+            insts.push(MirInst::new(MirOp::ConstI64, c_ff, 0, 0, 0xFF));
+            for r in 0u16..chain_len {
+                insts.push(MirInst::new(MirOp::Copy, r, c_zero, 0, 0));
+            }
+            insts.push(MirInst::new(MirOp::Copy, cnt, c_zero, 0, 0));
+            insts.push(MirInst::new(MirOp::Label, 0, 0, 0, 0));
+            insts.push(MirInst::new(MirOp::CmpLtU, cmp, cnt, c_lim, 0));
+            insts.push(MirInst::new(MirOp::BrIfZero, 0, cmp, 0, 1));
+            for r in 0u16..(chain_len - 1) {
+                insts.push(MirInst::new(MirOp::Copy, r, r + 1, 0, 0));
+            }
+            insts.push(MirInst::new(MirOp::Copy, chain_len - 1, c_256, 0, 0));
+            insts.push(MirInst::new(MirOp::Add, cnt, cnt, c_one, 0));
+            insts.push(MirInst::new(MirOp::Jmp, 0, 0, 0, 0));
+            insts.push(MirInst::new(MirOp::Label, 0, 0, 0, 1));
+            insts.push(MirInst::new(MirOp::BitAnd, out, 0, c_ff, 0));
+            insts.push(MirInst::new(MirOp::Ret, 0, out, 0, 0));
+
+            let mut m = make_single("bug8_known_bits_chain", insts, 0, out + 1);
+            optimize_mir_module_for_abi(&mut m, gpurustc_ir::OptLevel::Os, TargetAbi::Riscv32Imac);
+            let res = codegen_module_cpu(&m, TargetAbi::Riscv32Imac).expect("bug8 codegen");
+            assert_eq!(
+                emu_mcu::emu_exec_i32(&res, "bug8_known_bits_chain", &[], &mut mmio).unwrap(),
+                0,
+                "Bug 8: chain_len={chain_len} must keep & 0xFF (0x100 & 0xFF == 0)"
+            );
+        }
+
+        // Bug 9: compute_u32_clean_regs fixed-point cap on 10-reg & 36-reg reverse copy chain (x86-64)
+        #[cfg(any(windows, all(unix, target_arch = "x86_64")))]
+        for chain_len in [10u16, 36u16] {
+            let mut insts = Vec::new();
+            let p0 = 0u16;
+            let base = 1u16; // chain regs: 1..=chain_len
+            let c_zero = chain_len + 1;
+            let c_lim = chain_len + 2;
+            let c_one = chain_len + 3;
+            let c_mask = chain_len + 4;
+            let cnt = chain_len + 5;
+            let cmp = chain_len + 6;
+            let out = chain_len + 7;
+
+            insts.push(MirInst::new(MirOp::Param, p0, 0, 0, 0));
+            insts.push(MirInst::new(MirOp::ConstI64, c_zero, 0, 0, 0));
+            insts.push(MirInst::new(MirOp::ConstI64, c_lim, 0, 0, (chain_len + 2) as i64));
+            insts.push(MirInst::new(MirOp::ConstI64, c_one, 0, 0, 1));
+            insts.push(MirInst::new(MirOp::ConstI64, c_mask, 0, 0, 0xFFFF_FFFFu32 as i64));
+            for r in base..(base + chain_len) {
+                insts.push(MirInst::new(MirOp::Copy, r, c_zero, 0, 0));
+            }
+            insts.push(MirInst::new(MirOp::Copy, cnt, c_zero, 0, 0));
+            insts.push(MirInst::new(MirOp::Label, 0, 0, 0, 0));
+            insts.push(MirInst::new(MirOp::CmpLtU, cmp, cnt, c_lim, 0));
+            insts.push(MirInst::new(MirOp::BrIfZero, 0, cmp, 0, 1));
+            for r in base..(base + chain_len - 1) {
+                insts.push(MirInst::new(MirOp::Copy, r, r + 1, 0, 0));
+            }
+            insts.push(MirInst::new(MirOp::Copy, base + chain_len - 1, p0, 0, 0));
+            insts.push(MirInst::new(MirOp::Add, cnt, cnt, c_one, 0));
+            insts.push(MirInst::new(MirOp::Jmp, 0, 0, 0, 0));
+            insts.push(MirInst::new(MirOp::Label, 0, 0, 0, 1));
+            insts.push(MirInst::new(MirOp::BitAnd, out, base, c_mask, 0));
+            insts.push(MirInst::new(MirOp::Ret, 0, out, 0, 0));
+
+            let mut m = make_single("bug9_u32_clean_chain", insts, 1, out + 1);
+            optimize_mir_module_with_level(&mut m, gpurustc_ir::OptLevel::O2);
+            let res = codegen_module_cpu(&m, TargetAbi::host_default()).expect("bug9 codegen");
+            assert_eq!(
+                jit_exec_i64(&res, "bug9_u32_clean_chain", &[0x1_0000_0005i64]).unwrap(),
+                5,
+                "Bug 9: chain_len={chain_len} must keep & 0xFFFF_FFFF on dirty 64-bit Param"
+            );
+        }
+
+        // Bug 10: Xtensa can_inline_imm / emit_li32 signed i32 overflow (0x7FFF_FF80..=0x7FFF_FFFF)
+        // and covered inline gap (32640..=34559).
+        {
+            let insts = vec![
+                MirInst::new(MirOp::ConstI64, 0, 0, 0, 0x7FFF_FF80),
+                MirInst::new(MirOp::ConstI64, 1, 0, 0, 0x7FFF_FFFF),
+                MirInst::new(MirOp::BitXor, 2, 0, 1, 0), // 0x7F
+                MirInst::new(MirOp::ConstI64, 3, 0, 0, 32640),
+                MirInst::new(MirOp::ConstI64, 4, 0, 0, 34559),
+                MirInst::new(MirOp::Add, 5, 3, 4, 0),
+                MirInst::new(MirOp::BitXor, 6, 2, 5, 0),
+                MirInst::new(MirOp::Ret, 0, 6, 0, 0),
+            ];
+            let m = make_single("bug10_xtensa_imm_edge", insts, 0, 7);
+            let res = codegen_module_cpu(&m, TargetAbi::XtensaEsp32s3).expect("bug10 codegen");
+            let exp = (0x7FFF_FF80i32 ^ 0x7FFF_FFFFi32) ^ (32640 + 34559);
+            assert_eq!(
+                emu_mcu::emu_exec_i32(&res, "bug10_xtensa_imm_edge", &[], &mut mmio).unwrap(),
+                exp,
+                "Bug 10: Xtensa edge immediates"
+            );
+            // Verify 34559 inlines without a literal pool (entry + movi + addmi + retw.n <= 12 B)
+            let m_gap = make_single(
+                "bug10_gap_inline",
+                vec![
+                    MirInst::new(MirOp::ConstI64, 0, 0, 0, 34559),
+                    MirInst::new(MirOp::Ret, 0, 0, 0, 0),
+                ],
+                0,
+                1,
+            );
+            let res_gap = codegen_module_cpu(&m_gap, TargetAbi::XtensaEsp32s3).expect("bug10 gap");
+            assert_eq!(
+                emu_mcu::emu_exec_i32(&res_gap, "bug10_gap_inline", &[], &mut mmio).unwrap(),
+                34559
+            );
+            assert!(
+                res_gap.metas[0].code_len <= 12,
+                "Bug 10: 34559 should inline via movi+addmi (<=12B), got {}B",
+                res_gap.metas[0].code_len
+            );
+        }
+    }
 }
