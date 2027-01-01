@@ -240,7 +240,10 @@ cargo check
 | `GPURUSTC_HIP_KERNEL_PATH` | `/path/to/gpurustc_kernels.hsaco` | Override AMD HIP `.hsaco` path |
 | `GPURUSTC_KERNEL_PATH` | `/path/to/gpurustc_kernels.fatbin` | Override NVIDIA CUDA `.fatbin`/`.ptx` path |
 | `GPURUSTC_GPUS` | `auto`, `all`, `0`, `0,1` | Select GPU device indices |
-| `GPURUSTC_CHUNK_MB` | `24` (HIP default), `0` (CUDA default) | Function-boundary chunk size in MiB for VRAM scratch reuse |
-| `GPURUSTC_PINNED_HOST` | `1`/`0` (default `1` on HIP, `0` on CUDA) | Use cached `hipHostMalloc` pinned host staging (`>= 262,144 B`) |
+| `GPURUSTC_CHUNK_MB` | `24` (HIP default), `12` (CUDA `> 24 MiB`), `0` (CUDA `≤ 24 MiB`) | Function-boundary chunk size in MiB for VRAM scratch & L2/TLB reuse |
+| `GPURUSTC_RAM_BUDGET_MB` | `auto` (default) or integer MiB | Adaptive per-GPU pinned host RAM cap (`15%` of free RAM, up to `2 GiB` total / `1 GiB` per GPU) |
+| `GPURUSTC_PINNED_HOST` | `1`/`0` (default `1` on HIP, `0` on CUDA) | Use cached `hipHostMalloc` / `cuMemHostAlloc` pinned host staging |
+| `GPURUSTC_HOST_REGISTER` | `0` (default), `1` | Opt-in zero-copy `cuMemHostRegister_v2` / `hipHostRegister` (off by default due to Windows WDDM lock contention) |
+| `GPURUSTC_PIPELINE` | `0` (default), `1` | Opt-in 2-stream double-buffered chunk overlap (off by default on CUDA due to L2/queue contention) |
 | `GPURUSTC_PROFILE` | `0`, `1` | Print per-stage `alloc`/`h2d`/`lex_k`/`cg_k`/`d2h` timings |
 | `ROCM_PATH` / `HIP_PATH` | `/opt/rocm` | Optional custom ROCm/HIP install prefix |

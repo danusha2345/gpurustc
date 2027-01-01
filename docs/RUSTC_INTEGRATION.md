@@ -105,7 +105,7 @@ gpurustc doctor
 ```
 
 `gpurustc doctor` checks:
-- `gpurustc` version, host OS/architecture, and target ABI (`Win64 COFF` or `SysV ELF64`).
+- `gpurustc` version, host OS/architecture, target ABI (`Win64 COFF` or `SysV ELF64`), and live `Host RAM:` free/total + adaptive pinned DMA budget (`ram_budget.rs`).
 - Installed `rustc --version` and `cargo --version`.
 - Presence and size of NVIDIA CUDA (`gpurustc_kernels.fatbin` / `.ptx`) and AMD HIP (`gpurustc_kernels.hsaco`) kernel modules.
 - Dynamic NVIDIA CUDA (`nvcuda.dll` / `libcuda.so.1`) & AMD HIP/ROCm (`amdhip64*.dll` / `libamdhip64.so`) multi-GPU detection (or clear CPU fallback status).
@@ -157,8 +157,11 @@ gpurustc wrap rustc --crate-type lib src/lib.rs
 | `GPURUSTC_GPUS` | `auto`, `all`, `0`, `0,1` | Selects GPU devices for multi-GPU crate-hash routing and parallel compilation. |
 | `GPURUSTC_KERNEL_PATH` | Path to `.fatbin` or `.ptx` | Overrides NVIDIA CUDA kernel binary discovery when running outside the repo root. |
 | `GPURUSTC_HIP_KERNEL_PATH` | Path to `.hsaco` | Overrides AMD HIP/ROCm kernel binary discovery. |
-| `GPURUSTC_CHUNK_MB` | `24` (HIP default), `0` (CUDA default) | Function-boundary chunk size in MiB for VRAM scratch reuse. |
+| `GPURUSTC_CHUNK_MB` | `24` (HIP default), `12` (CUDA `> 24 MiB`), `0` (CUDA `≤ 24 MiB`) | Function-boundary chunk size in MiB for VRAM scratch & L2/TLB reuse. |
+| `GPURUSTC_RAM_BUDGET_MB` | `auto` (default) or integer MiB | Adaptive per-GPU pinned host RAM cap (`15%` of free RAM, up to `2 GiB` total / `1 GiB` per GPU). |
 | `GPURUSTC_PINNED_HOST` | `1` / `0` (default `1` on HIP, `0` on CUDA) | Enables cached pinned host staging (`hipHostMalloc` / `cuMemHostAlloc`). |
+| `GPURUSTC_HOST_REGISTER` | `0` (default), `1` | Opt-in zero-copy `cuMemHostRegister_v2` / `hipHostRegister`. |
+| `GPURUSTC_PIPELINE` | `0` (default), `1` | Opt-in 2-stream double-buffered chunk overlap. |
 | `GPURUSTC_PROFILE` | `0`, `1` | Prints per-stage `alloc`/`h2d`/`lex_k`/`cg_k`/`d2h` timings. |
 
 ---

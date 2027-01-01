@@ -62,6 +62,14 @@ pub fn run_doctor() -> i32 {
         std::env::consts::OS,
         std::env::consts::ARCH
     );
+    let ram_budget = gpurustc_cuda::ram_budget::current_ram_budget(1);
+    let avail_gb = ram_budget.avail_ram_bytes as f64 / (1024.0 * 1024.0 * 1024.0);
+    let total_gb = ram_budget.total_ram_bytes as f64 / (1024.0 * 1024.0 * 1024.0);
+    let budget_mb = ram_budget.pinned_budget_bytes / (1024 * 1024);
+    println!(
+        "Host RAM:      {avail_gb:.1} / {total_gb:.1} GiB free | Adaptive pinned budget: {budget_mb} MiB/GPU ({} stream slots, {})",
+        ram_budget.max_pipeline_slots, ram_budget.budget_source
+    );
     println!("rustc:         {}", probe_tool_version("rustc"));
     println!("cargo:         {}", probe_tool_version("cargo"));
 

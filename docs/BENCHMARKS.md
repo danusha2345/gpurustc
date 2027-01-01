@@ -28,6 +28,23 @@ End-to-end compile throughput (`gpurustc bench`, 9 LOC/function synthetic crate,
 | `v1.0.0` | **41.60M LOC/s** (`752.9 MB/s`) | 100K funcs (`21.64 ms`) / 20K funcs (`4.76 ms`, `37.81M LOC/s`) | 2-pass GPU VRAM code compaction (`k_compact_code_*`, 8.3× less PCIe D2H: `92.8 MB` → **`11.20 MB`**), zero-sized closure combinator inlining + `f32`, built-in `bench --compare-rustc` (**786.1×** vs `rustc -O3`, **1,821.3×** vs `rustc -O0`) |
 | `v1.1.0` | **60.32M LOC/s** (`1,091.8 MB/s`) | 100K funcs (`14.92 ms` on 2× GPU) / 500K funcs / 4.5M LOC (`77.48 ms`, `58.08M LOC/s`) | Multi-GPU `GpuCompilerPool` (`--gpus auto\|all\|0,1`), `--verify-exec` Win64 JIT runtime parity across all GPUs, crate-hash GPU routing in `RUSTC_WRAPPER`, **148.83M LOC/s** (`47.7×` vs Ryzen 9 7950X) on **3.34M LOC** 9-project mega-corpus |
 | `v1.2.0` | **76.09M LOC/s** (`1,384.5 MB/s`) | 100K funcs (`13.76 ms` PTX / `14.61 ms` fatbin on 2× 3090) / 500K funcs (`59.14 ms` PTX / `60.91 ms` fatbin) | **Dual NVIDIA CUDA + AMD HIP/ROCm backend**, native Linux SysV x86-64 W^X JIT, Wave 4 32-bit coalesced 64-bit DFA + fused corpus/brace kernels (`-50%` corpus VRAM), AMDGPU zero-scratch LDS MIR optimizer (`141 → 32 VGPR`), async streams + batched D2H overlapped with parallel CPU name extraction. Verified live on **5 GPUs** (RX 7800 XT, RX 9070 XT, RX 7900 XTX, RTX 5090 `949.8×` vs `-O3`, 2× RTX 3090) |
+| **Wave 5A** (`main`) | **`111.68M LOC/s`** (**`2,033.2 MB/s`**) | `1M` funcs / `9.0M LOC` (**`80.59 ms`** on 2× 3090) / `500K` (**`46.30 ms`** 2×, **`53.76 ms`** 1×) | Adaptive host RAM budget (`ram_budget.rs`), `+12.5%` VRAM scratch headroom, `12 MiB` CUDA auto-chunking (`> 24 MiB`, keeps L2/TLB & driver DMA ring hot), parallel 16-thread direct-buffer corpus loader (`ruff` CLI **`-19.3%..-20.5%`**), opt-in `HostRegister` & 2-stream pipeline (`8/8 PASS`) |
+
+### Wave 5A — 3-Round Alternating A/B Median (`v1.2.0` vs Wave 5A Defaults on `2× RTX 3090`, 191.5 GiB RAM)
+
+Measured in 3 alternating rounds (`BASE → W5A`, `W5A → BASE`, `BASE → W5A`, `CUDA_CACHE_DISABLE=1`, pure defaults with zero tuning env overrides, idle pre-check `47.4°C / 47.6°C @ 210 MHz`, locked via `C:\Temp\epyc_gpu_bench.lock`, **`8/8 PASS`**):
+
+| Workload | `v1.2.0` BASE (R1, R2, R3) | BASE Median | `Wave 5A` Defaults (R1, R2, R3) | W5A Median (Throughput) | Delta |
+| --- | --- | ---: | --- | ---: | ---: |
+| **`100K` (`1× 3090`)** | `17.58, 17.72, 17.49 ms` | `17.58 ms` (`51.19M`) | `18.47, 18.56, 18.39 ms` | `18.47 ms` (`48.74M`) | `0.95×` (`+0.89 ms`)\* |
+| **`100K` (`2× 3090`)** | `12.49, 12.95, 12.86 ms` | `12.86 ms` (`69.98M`) | `13.29, 13.26, 13.06 ms` | `13.26 ms` (`67.90M`) | `0.97×` (`+0.40 ms`)\* |
+| **`500K` (`1× 3090`)** | `79.29, 78.86, 80.21 ms` | `79.29 ms` (`56.75M`) | `53.76, 53.76, 54.12 ms` | **`53.76 ms` (`83.70M`, `1,523 MB/s`)** | **`1.47×` (`-32.2%`)** |
+| **`500K` (`2× 3090`)** | `55.37, 53.16, 53.16 ms` | `53.16 ms` (`84.65M`) | `45.35, 48.71, 46.30 ms` | **`46.30 ms` (`97.18M`, `1,768 MB/s`)** | **`1.15×` (`-12.9%`)** |
+| **`1M` (`2× 3090`, 9M LOC)** | `100.78, 100.72, 100.09 ms` | `100.72 ms` (`89.36M`) | `81.46, 80.59, 80.34 ms` | **`80.59 ms` (`111.68M`, `2,033 MB/s`)** | **`1.25×` (`-20.0%`)** |
+| **`ruff` corpus (`1× 3090`)** | GPU `3.87 ms` / wall `234.60 ms` | `234.60 ms` wall | GPU `3.97 ms` / `io_read 16.51 ms` | **`186.52 ms` wall** (`222.46M`) | **`-48.08 ms` (`-20.5%` wall)** |
+| **`ruff` corpus (`2× 3090`)** | GPU `2.90 ms` / wall `283.30 ms` | `283.30 ms` wall | GPU **`2.78 ms`** / `io_read 17.37 ms` | **`228.51 ms` wall** (**`317.42M`**) | **`-54.79 ms` (`-19.3%` wall)** |
+
+_\*On single-shot `≤ 24 MiB` (`100K`), `+12.5%` VRAM headroom + uninitialized D2H `Vec` (`set_len`, skipping pre-DMA page touch) trades `+0.40–0.89 ms` for zero realloc stalls and `-12.9%..-32.2%` faster `500K`/`1M` compilation. On Windows WDDM, `cuMemHostRegister_v2` (`GPURUSTC_HOST_REGISTER=1`) serialized multi-GPU threads (`1M`: `119.29 ms` vs `93.83 ms`) and 2-stream overlap (`GPURUSTC_PIPELINE=1`) lost `16–19 ms` to L2/queue contention (`500K 1G`: `74.19 ms` vs `57.36 ms`), so both remain opt-in._
 
 ### `v1.2.0` Wave 4 — Cross-Vendor 5-GPU Summary (AMD RDNA 3/4 + NVIDIA Ampere & Blackwell)
 

@@ -727,6 +727,294 @@ pub(crate) fn codegen_mir_module(
     Ok((res, label, cg_ms))
 }
 
+fn count_file_lines(data: &[u8]) -> usize {
+    let mut lines = data.iter().filter(|&&b| b == b'\n').count();
+    if !data.is_empty() && *data.last().unwrap() != b'\n' {
+        lines += 1;
+    }
+    lines
+}
+
+fn corpus_io_workers(file_count: usize) -> usize {
+    std::thread::available_parallelism()
+        .map(|n| n.get())
+        .unwrap_or(4)
+        .clamp(1, 16)
+        .min(file_count.max(1))
+}
+
+fn stat_files_parallel(rs_files: &[PathBuf]) -> Result<Vec<usize>, String> {
+    if rs_files.is_empty() {
+        return Ok(Vec::new());
+    }
+    let workers = corpus_io_workers(rs_files.len());
+    if workers <= 1 || rs_files.len() < 16 {
+        let mut sizes = Vec::with_capacity(rs_files.len());
+        for p in rs_files {
+            let len = std::fs::metadata(p)
+                .map_err(|e| format!("failed to stat {}: {e}", p.display()))?
+                .len();
+            sizes.push(usize::try_from(len).map_err(|_| format!("file too large: {}", p.display()))?);
+        }
+        return Ok(sizes);
+    }
+    let chunk = rs_files.len().div_ceil(workers);
+    let parts: Vec<Result<Vec<usize>, String>> = std::thread::scope(|s| {
+        let handles: Vec<_> = rs_files
+            .chunks(chunk)
+            .map(|paths| {
+                s.spawn(move || {
+                    let mut out = Vec::with_capacity(paths.len());
+                    for p in paths {
+                        let len = std::fs::metadata(p)
+                            .map_err(|e| format!("failed to stat {}: {e}", p.display()))?
+                            .len();
+                        out.push(
+                            usize::try_from(len)
+                                .map_err(|_| format!("file too large: {}", p.display()))?,
+                        );
+                    }
+                    Ok(out)
+                })
+            })
+            .collect();
+        handles
+            .into_iter()
+            .map(|h| h.join().unwrap_or_else(|_| Err("stat worker panicked".into())))
+            .collect()
+    });
+    let mut all = Vec::with_capacity(rs_files.len());
+    for part in parts {
+        all.extend(part?);
+    }
+    Ok(all)
+}
+
+/// Fill a single preallocated buffer directly from `(path, expected_len)` entries in parallel
+/// using disjoint `split_at_mut` slices. Returns `Ok(None)` if any file changed size on disk.
+fn read_entries_into_buf_parallel(
+    entries: &[(&Path, usize)],
+    workers: usize,
+) -> Result<Option<(Vec<u8>, usize)>, String> {
+    use std::io::Read;
+    if entries.is_empty() {
+        return Ok(Some((Vec::new(), 0)));
+    }
+    let mut total_bytes = 0usize;
+    let mut offsets: Vec<(usize, usize)> = Vec::with_capacity(entries.len());
+    for (idx, &(_, len)) in entries.iter().enumerate() {
+        if idx > 0 {
+            total_bytes = total_bytes.checked_add(1).ok_or("corpus size overflow")?;
+        }
+        let start = total_bytes;
+        total_bytes = total_bytes.checked_add(len).ok_or("corpus size overflow")?;
+        offsets.push((start, len));
+    }
+
+    let mut buf = Vec::with_capacity(total_bytes);
+    unsafe {
+        buf.set_len(total_bytes);
+    }
+
+    let use_workers = workers.clamp(1, 16).min(entries.len());
+    if use_workers <= 1 || entries.len() < 8 {
+        let mut lines = 0usize;
+        for (idx, (&(path, _), &(start, len))) in entries.iter().zip(offsets.iter()).enumerate() {
+            if idx > 0 {
+                buf[start - 1] = b'\n';
+            }
+            let mut f = std::fs::File::open(path)
+                .map_err(|e| format!("failed to read {}: {e}", path.display()))?;
+            let dst = &mut buf[start..start + len];
+            if f.read_exact(dst).is_err() {
+                return Ok(None);
+            }
+            let mut extra = [0u8; 1];
+            if f.read(&mut extra).unwrap_or(0) != 0 {
+                return Ok(None);
+            }
+            lines += count_file_lines(dst);
+        }
+        return Ok(Some((buf, lines)));
+    }
+
+    let chunk = entries.len().div_ceil(use_workers);
+    // Split `buf` into exact disjoint mutable byte ranges aligned to each worker's file chunk.
+    let mut slices: Vec<(&[(&Path, usize)], &[(usize, usize)], usize, &mut [u8])> =
+        Vec::with_capacity(use_workers);
+    let mut rem_buf = buf.as_mut_slice();
+    let mut consumed = 0usize;
+    let mut entry_pos = 0usize;
+    while entry_pos < entries.len() {
+        let end_pos = (entry_pos + chunk).min(entries.len());
+        let chunk_entries = &entries[entry_pos..end_pos];
+        let chunk_offsets = &offsets[entry_pos..end_pos];
+        let base = if entry_pos == 0 {
+            0
+        } else {
+            chunk_offsets[0].0 - 1 // include preceding '\n' separator
+        };
+        let last = chunk_offsets[chunk_offsets.len() - 1];
+        let chunk_end = last.0 + last.1;
+        debug_assert_eq!(base, consumed);
+        let seg_len = chunk_end - consumed;
+        let (head, tail) = rem_buf.split_at_mut(seg_len);
+        slices.push((chunk_entries, chunk_offsets, base, head));
+        rem_buf = tail;
+        consumed = chunk_end;
+        entry_pos = end_pos;
+    }
+
+    let results: Vec<Result<Option<usize>, String>> = std::thread::scope(|s| {
+        let handles: Vec<_> = slices
+            .into_iter()
+            .map(|(chunk_entries, chunk_offsets, base, dst_chunk)| {
+                s.spawn(move || {
+                    let mut local_lines = 0usize;
+                    for (&(path, _), &(abs_start, len)) in
+                        chunk_entries.iter().zip(chunk_offsets.iter())
+                    {
+                        let rel_start = abs_start - base;
+                        if rel_start > 0 {
+                            dst_chunk[rel_start - 1] = b'\n';
+                        }
+                        let mut f = std::fs::File::open(path)
+                            .map_err(|e| format!("failed to read {}: {e}", path.display()))?;
+                        let dst = &mut dst_chunk[rel_start..rel_start + len];
+                        if f.read_exact(dst).is_err() {
+                            return Ok(None);
+                        }
+                        let mut extra = [0u8; 1];
+                        if f.read(&mut extra).unwrap_or(0) != 0 {
+                            return Ok(None);
+                        }
+                        local_lines += count_file_lines(dst);
+                    }
+                    Ok(Some(local_lines))
+                })
+            })
+            .collect();
+        handles
+            .into_iter()
+            .map(|h| h.join().unwrap_or_else(|_| Err("corpus read worker panicked".into())))
+            .collect()
+    });
+
+    let mut total_lines = 0usize;
+    for r in results {
+        match r? {
+            Some(l) => total_lines += l,
+            None => return Ok(None),
+        }
+    }
+    Ok(Some((buf, total_lines)))
+}
+
+fn load_corpus_single_sequential(rs_files: &[PathBuf]) -> Result<(Vec<u8>, usize), String> {
+    let mut buf = Vec::new();
+    let mut total_lines = 0usize;
+    for (idx, path) in rs_files.iter().enumerate() {
+        let data = std::fs::read(path)
+            .map_err(|e| format!("failed to read {}: {e}", path.display()))?;
+        total_lines += count_file_lines(&data);
+        if idx > 0 {
+            buf.push(b'\n');
+        }
+        buf.extend_from_slice(&data);
+    }
+    Ok((buf, total_lines))
+}
+
+fn load_corpus_single_parallel(rs_files: &[PathBuf]) -> Result<(Vec<u8>, usize, f64, usize), String> {
+    let t0 = Instant::now();
+    let workers = corpus_io_workers(rs_files.len());
+    let sizes = stat_files_parallel(rs_files)?;
+    let entries: Vec<(&Path, usize)> = rs_files
+        .iter()
+        .zip(sizes.iter())
+        .map(|(p, &sz)| (p.as_path(), sz))
+        .collect();
+    if let Some((buf, lines)) = read_entries_into_buf_parallel(&entries, workers)? {
+        return Ok((buf, lines, t0.elapsed().as_secs_f64() * 1000.0, workers));
+    }
+    let (buf, lines) = load_corpus_single_sequential(rs_files)?;
+    Ok((buf, lines, t0.elapsed().as_secs_f64() * 1000.0, 1))
+}
+
+fn load_corpus_shards_parallel(
+    rs_files: &[PathBuf],
+    num_shards: usize,
+) -> Result<(Vec<Vec<u8>>, usize, f64, usize), String> {
+    let t0 = Instant::now();
+    let k = num_shards.max(1);
+    let workers = corpus_io_workers(rs_files.len());
+    let sizes = stat_files_parallel(rs_files)?;
+
+    // Largest-first greedy bin-pack on metadata BEFORE reading any file bytes.
+    let mut order: Vec<usize> = (0..rs_files.len()).collect();
+    order.sort_by(|&a, &b| sizes[b].cmp(&sizes[a]).then_with(|| a.cmp(&b)));
+    let mut shard_sizes = vec![0usize; k];
+    let mut shard_entries: Vec<Vec<(&Path, usize)>> = (0..k).map(|_| Vec::new()).collect();
+    for file_idx in order {
+        let sz = sizes[file_idx];
+        let mut best = 0usize;
+        for s in 1..k {
+            if shard_sizes[s] < shard_sizes[best] {
+                best = s;
+            }
+        }
+        if !shard_entries[best].is_empty() {
+            shard_sizes[best] += 1;
+        }
+        shard_entries[best].push((rs_files[file_idx].as_path(), sz));
+        shard_sizes[best] += sz;
+    }
+
+    let per_shard_workers = (workers / k).max(1);
+    let shard_results: Vec<Result<Option<(Vec<u8>, usize)>, String>> = std::thread::scope(|s| {
+        let handles: Vec<_> = shard_entries
+            .iter()
+            .map(|entries| s.spawn(move || read_entries_into_buf_parallel(entries, per_shard_workers)))
+            .collect();
+        handles
+            .into_iter()
+            .map(|h| h.join().unwrap_or_else(|_| Err("shard loader panicked".into())))
+            .collect()
+    });
+
+    let mut shards = Vec::with_capacity(k);
+    let mut total_lines = 0usize;
+    let mut need_fallback = false;
+    for r in shard_results {
+        match r? {
+            Some((buf, lines)) => {
+                total_lines += lines;
+                shards.push(buf);
+            }
+            None => {
+                need_fallback = true;
+                break;
+            }
+        }
+    }
+    if !need_fallback {
+        return Ok((shards, total_lines, t0.elapsed().as_secs_f64() * 1000.0, workers));
+    }
+
+    // Fallback if any file changed size between stat and read.
+    let mut files: Vec<(PathBuf, Vec<u8>)> = Vec::with_capacity(rs_files.len());
+    let mut fb_lines = 0usize;
+    for path in rs_files {
+        let data = std::fs::read(path)
+            .map_err(|e| format!("failed to read {}: {e}", path.display()))?;
+        fb_lines += count_file_lines(&data);
+        files.push((path.clone(), data));
+    }
+    let shards = partition_files_balanced(&files, k);
+    Ok((shards, fb_lines, t0.elapsed().as_secs_f64() * 1000.0, 1))
+}
+
+#[allow(dead_code)]
 fn partition_files_balanced(files: &[(PathBuf, Vec<u8>)], k: usize) -> Vec<Vec<u8>> {
     let num_shards = k.max(1);
     let mut order: Vec<usize> = (0..files.len()).collect();
@@ -1157,30 +1445,23 @@ fn main() {
             });
 
             let multi_gpu = pool.as_ref().map(|p| p.device_count() > 1).unwrap_or(false);
-            let mut total_lines: usize = 0;
-            let (total_bytes, total_tokens, fn_count, struct_count, impl_count, lex_ms, tok_ms, label) =
+            let (total_bytes, total_lines, io_read_ms, io_workers, total_tokens, fn_count, struct_count, impl_count, lex_ms, tok_ms, label) =
                 if multi_gpu {
                     let p = pool.as_ref().unwrap();
-                    let mut files: Vec<(PathBuf, Vec<u8>)> = Vec::with_capacity(rs_files.len());
-                    for path in &rs_files {
-                        let data = std::fs::read(path).unwrap_or_else(|e| {
-                            eprintln!("ERROR: failed to read {}: {e}", path.display());
+                    let (mut shards, total_lines, io_read_ms, io_workers) =
+                        load_corpus_shards_parallel(&rs_files, p.device_count()).unwrap_or_else(|e| {
+                            eprintln!("ERROR: {e}");
                             std::process::exit(1);
                         });
-                        total_lines += data.iter().filter(|&&b| b == b'\n').count();
-                        if !data.is_empty() && *data.last().unwrap() != b'\n' {
-                            total_lines += 1;
-                        }
-                        files.push((path.clone(), data));
-                    }
-                    let mut shards = partition_files_balanced(&files, p.device_count());
-                    drop(files);
                     shards.retain(|s| !s.is_empty());
                     let total_bytes: usize = shards.iter().map(|s| s.len()).sum();
 
                     if shards.is_empty() {
                         (
                             0usize,
+                            total_lines,
+                            io_read_ms,
+                            io_workers,
                             0usize,
                             0usize,
                             0usize,
@@ -1245,6 +1526,9 @@ fn main() {
 
                         (
                             total_bytes,
+                            total_lines,
+                            io_read_ms,
+                            io_workers,
                             sum_stats[0] as usize,
                             sum_stats[1] as usize,
                             sum_stats[2] as usize,
@@ -1265,6 +1549,9 @@ fn main() {
                         let gpu_ms = t_gpu.elapsed().as_secs_f64() * 1000.0;
                         (
                             total_bytes,
+                            total_lines,
+                            io_read_ms,
+                            io_workers,
                             stats[0] as usize,
                             stats[1] as usize,
                             stats[2] as usize,
@@ -1275,21 +1562,11 @@ fn main() {
                         )
                     }
                 } else {
-                    let mut buf: Vec<u8> = Vec::new();
-                    for (idx, path) in rs_files.iter().enumerate() {
-                        let data = std::fs::read(path).unwrap_or_else(|e| {
-                            eprintln!("ERROR: failed to read {}: {e}", path.display());
+                    let (buf, total_lines, io_read_ms, io_workers) =
+                        load_corpus_single_parallel(&rs_files).unwrap_or_else(|e| {
+                            eprintln!("ERROR: {e}");
                             std::process::exit(1);
                         });
-                        total_lines += data.iter().filter(|&&b| b == b'\n').count();
-                        if !data.is_empty() && *data.last().unwrap() != b'\n' {
-                            total_lines += 1;
-                        }
-                        if idx > 0 {
-                            buf.push(b'\n');
-                        }
-                        buf.extend_from_slice(&data);
-                    }
                     let total_bytes = buf.len();
 
                     if let Some(ref p) = pool {
@@ -1331,6 +1608,9 @@ fn main() {
 
                             (
                                 total_bytes,
+                                total_lines,
+                                io_read_ms,
+                                io_workers,
                                 gpu_stats[0] as usize,
                                 gpu_stats[1] as usize,
                                 gpu_stats[2] as usize,
@@ -1353,6 +1633,9 @@ fn main() {
                             let gpu_ms = t_gpu.elapsed().as_secs_f64() * 1000.0;
                             (
                                 total_bytes,
+                                total_lines,
+                                io_read_ms,
+                                io_workers,
                                 stats[0] as usize,
                                 stats[1] as usize,
                                 stats[2] as usize,
@@ -1376,6 +1659,9 @@ fn main() {
                         let impl_count = cpu_stats[3] as usize;
                         (
                             total_bytes,
+                            total_lines,
+                            io_read_ms,
+                            io_workers,
                             total_tokens,
                             fn_count,
                             struct_count,
@@ -1414,6 +1700,10 @@ fn main() {
             );
             println!(
                 "  throughput (total): {total_mloc_s:.2} MLOC/s | {total_mb_s:.2} MB/s"
+            );
+            println!(
+                "  io_read: {io_read_ms:.2} ms (parallel, {io_workers} threads) | wall={:.2} ms",
+                io_read_ms + total_ms
             );
         }
         "mir-compile" => {
@@ -1649,5 +1939,45 @@ mod tests {
                 .expect("CPU compile of bench source");
         assert_eq!(label, "CPU-oracle");
         verify_bench_execution(&res, num_funcs, 0).expect("bench exec oracle verify");
+    }
+
+    #[test]
+    fn test_load_corpus_single_and_shards_parallel_match_sequential() {
+        let dir = std::env::temp_dir().join(format!(
+            "gpurustc_par_corpus_{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let mut paths = Vec::new();
+        for i in 0..25usize {
+            let p = dir.join(format!("f_{i:02}.rs"));
+            let body = if i % 3 == 0 {
+                format!("fn a_{i}() {{ let x = {}; }}\n", i * 7) // trailing newline
+            } else if i % 3 == 1 {
+                format!("pub fn b_{i}(x: i64) -> i64 {{ x + {i} }}") // no trailing newline
+            } else {
+                String::new() // empty file
+            };
+            std::fs::write(&p, body.as_bytes()).unwrap();
+            paths.push(p);
+        }
+
+        let (seq_buf, seq_lines) = load_corpus_single_sequential(&paths).unwrap();
+        let (par_buf, par_lines, _, _) = load_corpus_single_parallel(&paths).unwrap();
+        assert_eq!(par_buf, seq_buf);
+        assert_eq!(par_lines, seq_lines);
+
+        let files: Vec<(PathBuf, Vec<u8>)> = paths
+            .iter()
+            .map(|p| (p.clone(), std::fs::read(p).unwrap()))
+            .collect();
+        let seq_shards = partition_files_balanced(&files, 2);
+        let (par_shards, shard_lines, _, _) = load_corpus_shards_parallel(&paths, 2).unwrap();
+        assert_eq!(par_shards, seq_shards);
+        assert_eq!(shard_lines, seq_lines);
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

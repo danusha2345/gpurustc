@@ -5,6 +5,7 @@
 
 #[cfg(unix)]
 mod unix_loader;
+pub mod ram_budget;
 
 use core::ffi::{CStr, c_char, c_int, c_uint, c_void};
 use std::ffi::CString;
@@ -114,10 +115,11 @@ struct CudaApi {
     cu_module_get_function: unsafe extern "C" fn(*mut CuFunction, CuModule, *const c_char) -> CuResult,
     cu_mem_alloc: unsafe extern "C" fn(*mut CuDevicePtr, usize) -> CuResult,
     cu_mem_free: unsafe extern "C" fn(CuDevicePtr) -> CuResult,
-    #[allow(dead_code)]
+    cu_mem_get_info: Option<unsafe extern "C" fn(*mut usize, *mut usize) -> CuResult>,
     cu_mem_host_alloc: Option<unsafe extern "C" fn(*mut *mut c_void, usize, c_uint) -> CuResult>,
-    #[allow(dead_code)]
     cu_mem_free_host: Option<unsafe extern "C" fn(*mut c_void) -> CuResult>,
+    cu_mem_host_register: Option<unsafe extern "C" fn(*mut c_void, usize, c_uint) -> CuResult>,
+    cu_mem_host_unregister: Option<unsafe extern "C" fn(*mut c_void) -> CuResult>,
     cu_memcpy_htod: unsafe extern "C" fn(CuDevicePtr, *const c_void, usize) -> CuResult,
     cu_memcpy_dtoh: unsafe extern "C" fn(*mut c_void, CuDevicePtr, usize) -> CuResult,
     cu_memcpy_htod_async: Option<unsafe extern "C" fn(CuDevicePtr, *const c_void, usize, *mut c_void) -> CuResult>,
@@ -149,8 +151,11 @@ struct HipApi {
     hip_module_get_function: unsafe extern "C" fn(*mut CuFunction, CuModule, *const c_char) -> c_int,
     hip_malloc: unsafe extern "C" fn(*mut *mut c_void, usize) -> c_int,
     hip_free: unsafe extern "C" fn(*mut c_void) -> c_int,
+    hip_mem_get_info: Option<unsafe extern "C" fn(*mut usize, *mut usize) -> c_int>,
     hip_host_malloc: Option<unsafe extern "C" fn(*mut *mut c_void, usize, c_uint) -> c_int>,
     hip_host_free: Option<unsafe extern "C" fn(*mut c_void) -> c_int>,
+    hip_host_register: Option<unsafe extern "C" fn(*mut c_void, usize, c_uint) -> c_int>,
+    hip_host_unregister: Option<unsafe extern "C" fn(*mut c_void) -> c_int>,
     hip_memcpy: unsafe extern "C" fn(*mut c_void, *const c_void, usize, c_int) -> c_int,
     hip_memcpy_async: Option<unsafe extern "C" fn(*mut c_void, *const c_void, usize, c_int, *mut c_void) -> c_int>,
     hip_memset_async: Option<unsafe extern "C" fn(*mut c_void, c_int, usize, *mut c_void) -> c_int>,
@@ -244,6 +249,70 @@ impl GpuApi {
                     Err(format!("hipMalloc({bytes}) failed {}", api.fmt_rc(rc)))
                 } else {
                     Ok(raw as usize as CuDevicePtr)
+                }
+            }
+        }
+    }
+
+    #[inline]
+    unsafe fn mem_get_info(&self) -> Option<(usize, usize)> {
+        let mut free_b: usize = 0;
+        let mut total_b: usize = 0;
+        match self {
+            Self::Cuda(api) => {
+                let f = api.cu_mem_get_info?;
+                if unsafe { f(&mut free_b, &mut total_b) } == 0 && total_b > 0 {
+                    Some((free_b, total_b))
+                } else {
+                    None
+                }
+            }
+            Self::Hip(api) => {
+                let f = api.hip_mem_get_info?;
+                if unsafe { f(&mut free_b, &mut total_b) } == 0 && total_b > 0 {
+                    Some((free_b, total_b))
+                } else {
+                    None
+                }
+            }
+        }
+    }
+
+    #[inline]
+    unsafe fn host_register(&self, ptr: *mut c_void, bytes: usize) -> bool {
+        if ptr.is_null() || bytes == 0 {
+            return false;
+        }
+        match self {
+            Self::Cuda(api) => {
+                let Some(f) = api.cu_mem_host_register else {
+                    return false;
+                };
+                unsafe { f(ptr, bytes, 0) == 0 }
+            }
+            Self::Hip(api) => {
+                let Some(f) = api.hip_host_register else {
+                    return false;
+                };
+                unsafe { f(ptr, bytes, 0) == 0 }
+            }
+        }
+    }
+
+    #[inline]
+    unsafe fn host_unregister(&self, ptr: *mut c_void) {
+        if ptr.is_null() {
+            return;
+        }
+        match self {
+            Self::Cuda(api) => {
+                if let Some(f) = api.cu_mem_host_unregister {
+                    let _ = unsafe { f(ptr) };
+                }
+            }
+            Self::Hip(api) => {
+                if let Some(f) = api.hip_host_unregister {
+                    let _ = unsafe { f(ptr) };
                 }
             }
         }
@@ -660,8 +729,11 @@ unsafe fn load_cuda_api() -> Result<CudaApi, String> {
         cu_module_get_function: sym!("cuModuleGetFunction"),
         cu_mem_alloc: sym!("cuMemAlloc_v2"),
         cu_mem_free: sym!("cuMemFree_v2"),
+        cu_mem_get_info: sym_opt!("cuMemGetInfo_v2").or_else(|| sym_opt!("cuMemGetInfo")),
         cu_mem_host_alloc: sym_opt!("cuMemHostAlloc"),
         cu_mem_free_host: sym_opt!("cuMemFreeHost"),
+        cu_mem_host_register: sym_opt!("cuMemHostRegister_v2").or_else(|| sym_opt!("cuMemHostRegister")),
+        cu_mem_host_unregister: sym_opt!("cuMemHostUnregister"),
         cu_memcpy_htod: sym!("cuMemcpyHtoD_v2"),
         cu_memcpy_dtoh: sym!("cuMemcpyDtoH_v2"),
         cu_memcpy_htod_async: sym_opt!("cuMemcpyHtoDAsync_v2"),
@@ -705,8 +777,11 @@ unsafe fn load_cuda_api() -> Result<CudaApi, String> {
         cu_module_get_function: sym!("cuModuleGetFunction"),
         cu_mem_alloc: sym!("cuMemAlloc_v2"),
         cu_mem_free: sym!("cuMemFree_v2"),
+        cu_mem_get_info: sym_opt!("cuMemGetInfo_v2").or_else(|| sym_opt!("cuMemGetInfo")),
         cu_mem_host_alloc: sym_opt!("cuMemHostAlloc"),
         cu_mem_free_host: sym_opt!("cuMemFreeHost"),
+        cu_mem_host_register: sym_opt!("cuMemHostRegister_v2").or_else(|| sym_opt!("cuMemHostRegister")),
+        cu_mem_host_unregister: sym_opt!("cuMemHostUnregister"),
         cu_memcpy_htod: sym!("cuMemcpyHtoD_v2"),
         cu_memcpy_dtoh: sym!("cuMemcpyDtoH_v2"),
         cu_memcpy_htod_async: sym_opt!("cuMemcpyHtoDAsync_v2"),
@@ -789,8 +864,11 @@ unsafe fn load_hip_api() -> Result<HipApi, String> {
         hip_module_get_function: sym!("hipModuleGetFunction"),
         hip_malloc: sym!("hipMalloc"),
         hip_free: sym!("hipFree"),
+        hip_mem_get_info: sym_opt!("hipMemGetInfo"),
         hip_host_malloc: sym_opt!("hipHostMalloc"),
         hip_host_free: sym_opt!("hipHostFree"),
+        hip_host_register: sym_opt!("hipHostRegister"),
+        hip_host_unregister: sym_opt!("hipHostUnregister"),
         hip_memcpy: sym!("hipMemcpy"),
         hip_memcpy_async: sym_opt!("hipMemcpyAsync"),
         hip_memset_async: sym_opt!("hipMemsetAsync"),
@@ -831,8 +909,11 @@ unsafe fn load_hip_api() -> Result<HipApi, String> {
         hip_module_get_function: sym!("hipModuleGetFunction"),
         hip_malloc: sym!("hipMalloc"),
         hip_free: sym!("hipFree"),
+        hip_mem_get_info: sym_opt!("hipMemGetInfo"),
         hip_host_malloc: sym_opt!("hipHostMalloc"),
         hip_host_free: sym_opt!("hipHostFree"),
+        hip_host_register: sym_opt!("hipHostRegister"),
+        hip_host_unregister: sym_opt!("hipHostUnregister"),
         hip_memcpy: sym!("hipMemcpy"),
         hip_memcpy_async: sym_opt!("hipMemcpyAsync"),
         hip_memset_async: sym_opt!("hipMemsetAsync"),
@@ -851,8 +932,8 @@ unsafe fn load_hip_api() -> Result<HipApi, String> {
     Err("AMD HIP dynamic loading is supported on Windows and Unix".into())
 }
 
-#[derive(Default)]
-struct VramScratchCache {
+struct PipelineSlot {
+    stream: *mut c_void,
     lex_ptr: CuDevicePtr,
     lex_cap: usize,
     cg_ptr: CuDevicePtr,
@@ -861,6 +942,90 @@ struct VramScratchCache {
     host_cap: usize,
     host_code_ptr: usize,
     host_code_cap: usize,
+}
+
+impl Default for PipelineSlot {
+    fn default() -> Self {
+        Self {
+            stream: core::ptr::null_mut(),
+            lex_ptr: 0,
+            lex_cap: 0,
+            cg_ptr: 0,
+            cg_cap: 0,
+            host_ptr: 0,
+            host_cap: 0,
+            host_code_ptr: 0,
+            host_code_cap: 0,
+        }
+    }
+}
+
+struct PipelineState {
+    slots: [PipelineSlot; 2],
+}
+
+impl Default for PipelineState {
+    fn default() -> Self {
+        Self {
+            slots: [PipelineSlot::default(), PipelineSlot::default()],
+        }
+    }
+}
+
+// SAFETY: `stream` inside `PipelineSlot` is only touched while holding
+// `GpuCompilerContext::scratch` Mutex (and `GpuCompilerContext` is `!Sync`).
+unsafe impl Send for PipelineSlot {}
+unsafe impl Send for PipelineState {}
+
+/// RAII guard for page-locked host memory registered via `cuMemHostRegister_v2` /
+/// `hipHostRegister`. Always synchronizes the associated stream before unregistering
+/// if dropped early, preventing DMA-after-unregister UB.
+struct PinnedHostRegGuard<'a> {
+    api: &'a GpuApi,
+    stream: *mut c_void,
+    ptr: *mut c_void,
+    synced: bool,
+}
+
+impl<'a> PinnedHostRegGuard<'a> {
+    unsafe fn try_register(
+        api: &'a GpuApi,
+        stream: *mut c_void,
+        ptr: *mut c_void,
+        bytes: usize,
+        enabled: bool,
+        budget_bytes: usize,
+    ) -> Option<Self> {
+        if !enabled || bytes < 262_144 || bytes > budget_bytes || ptr.is_null() {
+            return None;
+        }
+        if unsafe { api.host_register(ptr, bytes) } {
+            Some(Self {
+                api,
+                stream,
+                ptr,
+                synced: false,
+            })
+        } else {
+            None
+        }
+    }
+
+    #[inline]
+    fn mark_synced(&mut self) {
+        self.synced = true;
+    }
+}
+
+impl Drop for PinnedHostRegGuard<'_> {
+    fn drop(&mut self) {
+        unsafe {
+            if !self.synced {
+                let _ = self.api.stream_synchronize(self.stream);
+            }
+            self.api.host_unregister(self.ptr);
+        }
+    }
 }
 
 #[inline]
@@ -876,6 +1041,32 @@ fn resolve_pinned_host_enabled(backend: ActiveGpuBackend, env_override: Option<&
 }
 
 #[inline]
+fn resolve_host_register_enabled(_backend: ActiveGpuBackend, env_override: Option<&str>) -> bool {
+    if let Some(raw) = env_override {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "0" | "false" | "no" | "off" => return false,
+            "1" | "true" | "yes" | "on" => return true,
+            _ => {}
+        }
+    }
+    false
+}
+
+#[inline]
+fn resolve_pipeline_enabled(_backend: ActiveGpuBackend, env_override: Option<&str>) -> bool {
+    if let Some(raw) = env_override {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "0" | "false" | "no" | "off" => return false,
+            "1" | "true" | "yes" | "on" => return true,
+            _ => {}
+        }
+    }
+    // Single-stream sequential VRAM reuse beat 2-stream overlap by 16–19 ms on CUDA
+    // due to L2/TLB cache residency and avoiding WDDM queue contention; keep opt-in.
+    false
+}
+
+#[inline]
 fn profile_enabled() -> bool {
     std::env::var("GPURUSTC_PROFILE")
         .ok()
@@ -884,7 +1075,11 @@ fn profile_enabled() -> bool {
 }
 
 #[inline]
-fn resolve_e2e_chunk_bytes(backend: ActiveGpuBackend, env_override: Option<&str>) -> usize {
+fn resolve_e2e_chunk_bytes(
+    backend: ActiveGpuBackend,
+    src_len: usize,
+    env_override: Option<&str>,
+) -> usize {
     if let Some(raw) = env_override {
         let trimmed = raw.trim();
         if !trimmed.is_empty() {
@@ -894,8 +1089,14 @@ fn resolve_e2e_chunk_bytes(backend: ActiveGpuBackend, env_override: Option<&str>
         }
     }
     match backend {
-        ActiveGpuBackend::Hip => 24 * 1024 * 1024, // 24 MiB: 100K runs in 1 shot, 500K in 4 chunks, fits RDNA3/4 Infinity Cache
-        ActiveGpuBackend::Cuda => 0,               // Keep NVIDIA single-shot path untouched
+        ActiveGpuBackend::Hip => 24 * 1024 * 1024, // 24 MiB: 100K in 1 shot, 500K in 4 chunks, fits RDNA3/4 Infinity Cache
+        ActiveGpuBackend::Cuda => {
+            if src_len > 24 * 1024 * 1024 {
+                12 * 1024 * 1024 // 12 MiB: keeps L2/TLB + driver DMA ring hot (500K 2G 44.26 ms / 101.7M LOC/s)
+            } else {
+                0 // Keep 20K / 100K / small crates single-shot
+            }
+        }
     }
 }
 
@@ -903,8 +1104,8 @@ pub struct GpuCompilerContext {
     api: GpuApi,
     ctx: CuContext,
     module: CuModule,
-    stream: *mut c_void,
-    scratch: std::sync::Mutex<VramScratchCache>,
+    scratch: std::sync::Mutex<PipelineState>,
+    ram_budget: ram_budget::RamBudget,
     k_dfa_block_scan: CuFunction,
     k_dfa_scan_blocks: CuFunction,
     k_dfa_apply_prefix: CuFunction,
@@ -1223,7 +1424,10 @@ impl GpuCompilerContext {
                 k_mir_x86_small,
             )) => {
                 let backend = api.active_backend();
-                let stream = unsafe { api.stream_create() };
+                let stream0 = unsafe { api.stream_create() };
+                let mut state = PipelineState::default();
+                state.slots[0].stream = stream0;
+                let ram_budget = ram_budget::current_ram_budget(1);
                 Ok(Self {
                     k_dfa_block_scan,
                     k_dfa_scan_blocks,
@@ -1248,8 +1452,8 @@ impl GpuCompilerContext {
                     api,
                     ctx,
                     module,
-                    stream,
-                    scratch: std::sync::Mutex::new(VramScratchCache::default()),
+                    scratch: std::sync::Mutex::new(state),
+                    ram_budget,
                     device_index,
                     device_name,
                 })
@@ -1267,14 +1471,56 @@ impl GpuCompilerContext {
         self.api.bind_device(self.ctx, self.device_index)
     }
 
-    fn e2e_chunk_bytes(&self) -> usize {
+    /// Query live `(free_bytes, total_bytes)` VRAM for this GPU context.
+    pub fn query_vram_info(&self) -> Option<(usize, usize)> {
+        self.bind_current().ok()?;
+        unsafe { self.api.mem_get_info() }
+    }
+
+    /// Return the adaptive host RAM / pinned DMA budget computed for this GPU context.
+    pub fn ram_budget(&self) -> ram_budget::RamBudget {
+        self.ram_budget
+    }
+
+    fn set_ram_budget_for_pool(&mut self, gpu_count: usize) {
+        self.ram_budget = ram_budget::current_ram_budget(gpu_count);
+    }
+
+    fn e2e_chunk_bytes(&self, src_len: usize) -> usize {
         let raw = std::env::var("GPURUSTC_CHUNK_MB").ok();
-        resolve_e2e_chunk_bytes(self.backend, raw.as_deref())
+        resolve_e2e_chunk_bytes(self.backend, src_len, raw.as_deref())
     }
 
     fn pinned_host_enabled(&self) -> bool {
+        if self.ram_budget.pinned_budget_bytes < 262_144 {
+            return false;
+        }
         let raw = std::env::var("GPURUSTC_PINNED_HOST").ok();
         resolve_pinned_host_enabled(self.backend, raw.as_deref())
+    }
+
+    fn host_register_enabled(&self) -> bool {
+        if self.ram_budget.pinned_budget_bytes < 262_144 {
+            return false;
+        }
+        let raw = std::env::var("GPURUSTC_HOST_REGISTER").ok();
+        resolve_host_register_enabled(self.backend, raw.as_deref())
+    }
+
+    fn pipeline_enabled(&self) -> bool {
+        if self.ram_budget.max_pipeline_slots < 2 {
+            return false;
+        }
+        let raw = std::env::var("GPURUSTC_PIPELINE").ok();
+        resolve_pipeline_enabled(self.backend, raw.as_deref())
+    }
+
+    #[inline]
+    unsafe fn ensure_slot_stream(&self, slot: &mut PipelineSlot) -> *mut c_void {
+        if slot.stream.is_null() {
+            slot.stream = unsafe { self.api.stream_create() };
+        }
+        slot.stream
     }
 
     unsafe fn ensure_pinned_host(
@@ -1283,6 +1529,8 @@ impl GpuCompilerContext {
         cur_cap: &mut usize,
         needed: usize,
         min_bytes: usize,
+        max_total_bytes: usize,
+        other_cap: usize,
     ) -> Option<*mut u8> {
         if needed < min_bytes || !self.pinned_host_enabled() {
             return None;
@@ -1290,7 +1538,16 @@ impl GpuCompilerContext {
         if *cur_ptr != 0 && *cur_cap >= needed {
             return Some(*cur_ptr as *mut u8);
         }
-        let alloc_sz = needed.max(4096).next_multiple_of(4096);
+        let avail_for_slot = max_total_bytes.saturating_sub(other_cap);
+        let alloc_sz = needed
+            .saturating_add(needed / 8)
+            .min(avail_for_slot)
+            .max(needed)
+            .max(4096)
+            .next_multiple_of(4096);
+        if other_cap.saturating_add(alloc_sz) > max_total_bytes {
+            return None;
+        }
         let new_ptr = unsafe { self.api.host_alloc_pinned(alloc_sz)? };
         if *cur_ptr != 0 {
             unsafe { self.api.host_free_pinned(*cur_ptr) };
@@ -1314,7 +1571,10 @@ impl GpuCompilerContext {
             *cur_ptr = 0;
             *cur_cap = 0;
         }
-        let alloc_sz = needed.max(4096).next_multiple_of(4096);
+        let alloc_sz = needed
+            .saturating_add(needed / 8)
+            .max(4096)
+            .next_multiple_of(4096);
         let ptr = unsafe { self.api.mem_alloc(alloc_sz)? };
         *cur_ptr = ptr;
         *cur_cap = alloc_sz;
@@ -1336,7 +1596,7 @@ impl GpuCompilerContext {
         let total_bytes = off_totals + totals_bytes;
 
         let mut scratch_guard = self.scratch.lock().unwrap_or_else(|e| e.into_inner());
-        let scratch = &mut *scratch_guard;
+        let scratch = &mut scratch_guard.slots[0];
         unsafe {
             let d_buf: CuDevicePtr =
                 self.ensure_scratch_buf(&mut scratch.lex_ptr, &mut scratch.lex_cap, total_bytes)?;
@@ -1434,7 +1694,9 @@ impl GpuCompilerContext {
         let prof = profile_enabled();
         let t_alloc = std::time::Instant::now();
         let mut scratch_guard = self.scratch.lock().unwrap_or_else(|e| e.into_inner());
-        let scratch = &mut *scratch_guard;
+        let scratch = &mut scratch_guard.slots[0];
+        let budget_bytes = self.ram_budget.pinned_budget_bytes;
+        let host_reg_on = self.host_register_enabled();
         unsafe {
             let d_buf: CuDevicePtr =
                 self.ensure_scratch_buf(&mut scratch.lex_ptr, &mut scratch.lex_cap, total_bytes)?;
@@ -1444,12 +1706,29 @@ impl GpuCompilerContext {
             let mut d_st = d_buf + off_st as u64;
             let mut d_totals = d_buf + off_totals as u64;
             let mut d_stats = d_buf + off_stats as u64;
-            let stream = self.stream;
+            let stream = self.ensure_slot_stream(scratch);
 
             let t_h2d = std::time::Instant::now();
-            if let Some(hbuf) =
-                self.ensure_pinned_host(&mut scratch.host_ptr, &mut scratch.host_cap, n, 65_536)
-            {
+            let mut src_reg = PinnedHostRegGuard::try_register(
+                &self.api,
+                stream,
+                src.as_ptr() as *mut c_void,
+                n,
+                host_reg_on,
+                budget_bytes,
+            );
+            if src_reg.is_some() {
+                self.api
+                    .memcpy_htod_async(d_src, src.as_ptr() as *const c_void, n, stream)
+                    .map_err(|e| format!("memcpyHtoDAsync(src_zerocopy): {e}"))?;
+            } else if let Some(hbuf) = self.ensure_pinned_host(
+                &mut scratch.host_ptr,
+                &mut scratch.host_cap,
+                n,
+                65_536,
+                budget_bytes,
+                scratch.host_code_cap,
+            ) {
                 core::ptr::copy_nonoverlapping(src.as_ptr(), hbuf, n);
                 self.api
                     .memcpy_htod_async(d_src, hbuf as *const c_void, n, stream)
@@ -1537,12 +1816,20 @@ impl GpuCompilerContext {
             }
 
             let mut stats = [0u64; 4];
-            let mut states = if copy_states_dtoh { vec![0u8; n] } else { Vec::new() };
+            let mut states = if copy_states_dtoh {
+                let mut v = Vec::with_capacity(n);
+                v.set_len(n);
+                v
+            } else {
+                Vec::new()
+            };
             let pinned_stats = self.ensure_pinned_host(
                 &mut scratch.host_code_ptr,
                 &mut scratch.host_code_cap,
                 stats_bytes,
                 0,
+                budget_bytes,
+                scratch.host_cap,
             );
             if let Some(hp) = pinned_stats {
                 self.api
@@ -1560,6 +1847,9 @@ impl GpuCompilerContext {
             }
 
             self.api.stream_synchronize(stream).map_err(|e| format!("streamSynchronize(corpus): {e}"))?;
+            if let Some(mut g) = src_reg.take() {
+                g.mark_synced();
+            }
             let lex_k_ms = t_k.elapsed().as_secs_f64() * 1000.0;
 
             let t_d2h = std::time::Instant::now();
@@ -2003,11 +2293,14 @@ impl GpuCompilerContext {
         src: &[u8],
         abi: TargetAbi,
     ) -> Result<Option<(CodegenResult, f64, f64, f64)>, String> {
-        let chunk_bytes = self.e2e_chunk_bytes();
+        let chunk_bytes = self.e2e_chunk_bytes(src.len());
         if chunk_bytes > 0 && src.len() > chunk_bytes {
             let k = src.len().div_ceil(chunk_bytes);
             if let Some(slices) = split_source_at_fn_boundaries(src, k) {
                 if slices.len() > 1 {
+                    if self.pipeline_enabled() {
+                        return self.compile_source_gpu_e2e_pipelined(&slices, abi);
+                    }
                     let mut shard_codes = Vec::with_capacity(slices.len());
                     let mut lex_sum = 0.0f64;
                     let mut parse_sum = 0.0f64;
@@ -2031,46 +2324,39 @@ impl GpuCompilerContext {
         self.compile_source_gpu_e2e_single(src, abi)
     }
 
-    fn compile_source_gpu_e2e_single(
-        &self,
+    fn e2e_kernels_available(&self) -> bool {
+        self.k_brace_block_scan.is_some()
+            && self.k_brace_scan_blocks.is_some()
+            && self.k_fn_span_count_blocks.is_some()
+            && self.k_u32_scan_blocks.is_some()
+            && self.k_find_fn_spans_ordered.is_some()
+            && self.k_parse_fns_gpu.is_some()
+    }
+
+    unsafe fn launch_chunk_lex<'a>(
+        &'a self,
+        slot: &mut PipelineSlot,
         src: &[u8],
-        abi: TargetAbi,
-    ) -> Result<Option<(CodegenResult, f64, f64, f64)>, String> {
-        self.bind_current()?;
-        let n = src.len();
-        if n == 0 {
-            return Ok(Some((
-                CodegenResult {
-                    abi,
-                    func_names: Vec::new(),
-                    metas: Vec::new(),
-                    code: Vec::new(),
-                },
-                0.0,
-                0.0,
-                0.0,
-            )));
-        }
+        slot_budget: usize,
+    ) -> Result<InFlightLex<'a>, String> {
         let (
             Some(k_brace_block_scan),
             Some(k_brace_scan_blocks),
             Some(k_fn_span_count_blocks),
             Some(k_u32_scan_blocks),
             Some(k_find_fn_spans_ordered),
-            Some(k_parse_fns_gpu),
         ) = (
             self.k_brace_block_scan,
             self.k_brace_scan_blocks,
             self.k_fn_span_count_blocks,
             self.k_u32_scan_blocks,
             self.k_find_fn_spans_ordered,
-            self.k_parse_fns_gpu,
         ) else {
-            return Ok(None);
+            return Err("E2E lex kernels missing".into());
         };
 
-        let prof = profile_enabled();
         let t0 = std::time::Instant::now();
+        let n = src.len();
         let n_u32 = n as u32;
         let num_blocks = (n_u32 + 1023) / 1024;
         let max_fns = ((n / 8) + 64).min(n.max(64)) as u32;
@@ -2092,571 +2378,918 @@ impl GpuCompilerContext {
         let off_ends = (off_starts + spans_bytes + 15) & !15;
         let lex_total_bytes = off_ends + spans_bytes;
 
-        let mut scratch_guard = self.scratch.lock().unwrap_or_else(|e| e.into_inner());
-        let scratch = &mut *scratch_guard;
-        unsafe {
-            let t_alloc1 = std::time::Instant::now();
-            let d_lex_buf: CuDevicePtr = self.ensure_scratch_buf(
-                &mut scratch.lex_ptr,
-                &mut scratch.lex_cap,
-                lex_total_bytes,
-            )?;
-            let mut alloc_ms = t_alloc1.elapsed().as_secs_f64() * 1000.0;
+        let t_alloc1 = std::time::Instant::now();
+        let d_lex_buf: CuDevicePtr =
+            unsafe { self.ensure_scratch_buf(&mut slot.lex_ptr, &mut slot.lex_cap, lex_total_bytes)? };
+        let alloc_ms = t_alloc1.elapsed().as_secs_f64() * 1000.0;
 
-            let mut d_src = d_lex_buf;
-            let mut d_st = d_lex_buf + off_st as u64;
-            let mut d_totals = d_lex_buf + off_totals as u64;
-            let mut d_bdeltas = d_lex_buf + off_bdeltas as u64;
-            let mut d_blk_starts = d_lex_buf + off_blk_starts as u64;
-            let mut d_blk_ends = d_lex_buf + off_blk_ends as u64;
-            let mut d_counts = d_lex_buf + off_counts as u64;
-            let mut d_starts = d_lex_buf + off_starts as u64;
-            let mut d_ends = d_lex_buf + off_ends as u64;
-            let stream = self.stream;
+        let mut d_src = d_lex_buf;
+        let mut d_st = d_lex_buf + off_st as u64;
+        let mut d_totals = d_lex_buf + off_totals as u64;
+        let mut d_bdeltas = d_lex_buf + off_bdeltas as u64;
+        let mut d_blk_starts = d_lex_buf + off_blk_starts as u64;
+        let mut d_blk_ends = d_lex_buf + off_blk_ends as u64;
+        let mut d_counts = d_lex_buf + off_counts as u64;
+        let mut d_starts = d_lex_buf + off_starts as u64;
+        let mut d_ends = d_lex_buf + off_ends as u64;
+        let stream = unsafe { self.ensure_slot_stream(slot) };
 
-            let t_h2d1 = std::time::Instant::now();
-            if let Some(hbuf) =
-                self.ensure_pinned_host(&mut scratch.host_ptr, &mut scratch.host_cap, n, 65_536)
-            {
+        let t_h2d1 = std::time::Instant::now();
+        let src_reg = unsafe {
+            PinnedHostRegGuard::try_register(
+                &self.api,
+                stream,
+                src.as_ptr() as *mut c_void,
+                n,
+                self.host_register_enabled(),
+                slot_budget,
+            )
+        };
+        if src_reg.is_some() {
+            unsafe {
+                self.api
+                    .memcpy_htod_async(d_src, src.as_ptr() as *const c_void, n, stream)
+                    .map_err(|e| format!("memcpyHtoDAsync(src_zerocopy): {e}"))?;
+            }
+        } else if let Some(hbuf) = unsafe {
+            self.ensure_pinned_host(
+                &mut slot.host_ptr,
+                &mut slot.host_cap,
+                n,
+                65_536,
+                slot_budget,
+                slot.host_code_cap,
+            )
+        } {
+            unsafe {
                 core::ptr::copy_nonoverlapping(src.as_ptr(), hbuf, n);
                 self.api
                     .memcpy_htod_async(d_src, hbuf as *const c_void, n, stream)
                     .map_err(|e| format!("memcpyHtoDAsync(src_pinned): {e}"))?;
-            } else {
+            }
+        } else {
+            unsafe {
                 self.api
                     .memcpy_htod_async(d_src, src.as_ptr() as *const c_void, n, stream)
                     .map_err(|e| format!("memcpyHtoDAsync(src): {e}"))?;
             }
-            let h2d_ms = t_h2d1.elapsed().as_secs_f64() * 1000.0;
+        }
+        let h2d_ms = t_h2d1.elapsed().as_secs_f64() * 1000.0;
 
-            let t_lex_k = std::time::Instant::now();
+        let t_lex_k = std::time::Instant::now();
 
-                // Pass 1: DFA block scan
-                let mut n_arg1 = n_u32;
-                let mut p_pass1: [*mut c_void; 3] = [
-                    &mut d_src as *mut _ as *mut c_void,
-                    &mut d_totals as *mut _ as *mut c_void,
-                    &mut n_arg1 as *mut _ as *mut c_void,
-                ];
-                let rc = self.api.launch_kernel(
-                    self.k_dfa_block_scan, num_blocks, 1, 1, 256, 1, 1,
-                    0, stream, p_pass1.as_mut_ptr(), core::ptr::null_mut(),
-                );
-                if rc != 0 {
-                    return Err(format!("k_dfa_block_scan failed {}", self.api.fmt_rc(rc)));
-                }
+        // Pass 1: DFA block scan
+        let mut n_arg1 = n_u32;
+        let mut p_pass1: [*mut c_void; 3] = [
+            &mut d_src as *mut _ as *mut c_void,
+            &mut d_totals as *mut _ as *mut c_void,
+            &mut n_arg1 as *mut _ as *mut c_void,
+        ];
+        let rc = unsafe {
+            self.api.launch_kernel(
+                self.k_dfa_block_scan, num_blocks, 1, 1, 256, 1, 1,
+                0, stream, p_pass1.as_mut_ptr(), core::ptr::null_mut(),
+            )
+        };
+        if rc != 0 {
+            return Err(format!("k_dfa_block_scan failed {}", self.api.fmt_rc(rc)));
+        }
 
-                // Pass 2: DFA block prefix scan
-                if num_blocks > 1 {
-                    let mut nb_arg = num_blocks;
-                    let mut p_pass2: [*mut c_void; 2] = [
-                        &mut d_totals as *mut _ as *mut c_void,
-                        &mut nb_arg as *mut _ as *mut c_void,
-                    ];
-                    let rc = self.api.launch_kernel(
-                        self.k_dfa_scan_blocks, 1, 1, 1, 256, 1, 1,
-                        0, stream, p_pass2.as_mut_ptr(), core::ptr::null_mut(),
-                    );
-                    if rc != 0 {
-                        return Err(format!("k_dfa_scan_blocks failed {}", self.api.fmt_rc(rc)));
-                    }
-                }
+        // Pass 2: DFA block prefix scan
+        if num_blocks > 1 {
+            let mut nb_arg = num_blocks;
+            let mut p_pass2: [*mut c_void; 2] = [
+                &mut d_totals as *mut _ as *mut c_void,
+                &mut nb_arg as *mut _ as *mut c_void,
+            ];
+            let rc = unsafe {
+                self.api.launch_kernel(
+                    self.k_dfa_scan_blocks, 1, 1, 1, 256, 1, 1,
+                    0, stream, p_pass2.as_mut_ptr(), core::ptr::null_mut(),
+                )
+            };
+            if rc != 0 {
+                return Err(format!("k_dfa_scan_blocks failed {}", self.api.fmt_rc(rc)));
+            }
+        }
 
-                // Pass 3+4: Fused DFA apply prefix + brace block net delta scan when available
-                if let Some(k_fused) = self.k_dfa_apply_and_brace_scan {
-                    let mut n_arg34 = n_u32;
-                    let mut p_pass34: [*mut c_void; 5] = [
-                        &mut d_src as *mut _ as *mut c_void,
-                        &mut d_totals as *mut _ as *mut c_void,
-                        &mut d_st as *mut _ as *mut c_void,
-                        &mut d_bdeltas as *mut _ as *mut c_void,
-                        &mut n_arg34 as *mut _ as *mut c_void,
-                    ];
-                    let rc = self.api.launch_kernel(
-                        k_fused, num_blocks, 1, 1, 256, 1, 1,
-                        0, stream, p_pass34.as_mut_ptr(), core::ptr::null_mut(),
-                    );
-                    if rc != 0 {
-                        return Err(format!("k_dfa_apply_and_brace_scan failed {}", self.api.fmt_rc(rc)));
-                    }
-                } else {
-                    // Fallback for legacy precompiled fatbin without fused kernel
-                    let mut n_arg3 = n_u32;
-                    let mut p_pass3: [*mut c_void; 4] = [
-                        &mut d_src as *mut _ as *mut c_void,
-                        &mut d_totals as *mut _ as *mut c_void,
-                        &mut d_st as *mut _ as *mut c_void,
-                        &mut n_arg3 as *mut _ as *mut c_void,
-                    ];
-                    let rc = self.api.launch_kernel(
-                        self.k_dfa_apply_prefix, num_blocks, 1, 1, 256, 1, 1,
-                        0, stream, p_pass3.as_mut_ptr(), core::ptr::null_mut(),
-                    );
-                    if rc != 0 {
-                        return Err(format!("k_dfa_apply_prefix failed {}", self.api.fmt_rc(rc)));
-                    }
+        // Pass 3+4: Fused DFA apply prefix + brace block net delta scan when available
+        if let Some(k_fused) = self.k_dfa_apply_and_brace_scan {
+            let mut n_arg34 = n_u32;
+            let mut p_pass34: [*mut c_void; 5] = [
+                &mut d_src as *mut _ as *mut c_void,
+                &mut d_totals as *mut _ as *mut c_void,
+                &mut d_st as *mut _ as *mut c_void,
+                &mut d_bdeltas as *mut _ as *mut c_void,
+                &mut n_arg34 as *mut _ as *mut c_void,
+            ];
+            let rc = unsafe {
+                self.api.launch_kernel(
+                    k_fused, num_blocks, 1, 1, 256, 1, 1,
+                    0, stream, p_pass34.as_mut_ptr(), core::ptr::null_mut(),
+                )
+            };
+            if rc != 0 {
+                return Err(format!("k_dfa_apply_and_brace_scan failed {}", self.api.fmt_rc(rc)));
+            }
+        } else {
+            let mut n_arg3 = n_u32;
+            let mut p_pass3: [*mut c_void; 4] = [
+                &mut d_src as *mut _ as *mut c_void,
+                &mut d_totals as *mut _ as *mut c_void,
+                &mut d_st as *mut _ as *mut c_void,
+                &mut n_arg3 as *mut _ as *mut c_void,
+            ];
+            let rc = unsafe {
+                self.api.launch_kernel(
+                    self.k_dfa_apply_prefix, num_blocks, 1, 1, 256, 1, 1,
+                    0, stream, p_pass3.as_mut_ptr(), core::ptr::null_mut(),
+                )
+            };
+            if rc != 0 {
+                return Err(format!("k_dfa_apply_prefix failed {}", self.api.fmt_rc(rc)));
+            }
 
-                    let mut n_arg4 = n_u32;
-                    let mut p_pass4: [*mut c_void; 4] = [
-                        &mut d_src as *mut _ as *mut c_void,
-                        &mut d_st as *mut _ as *mut c_void,
-                        &mut d_bdeltas as *mut _ as *mut c_void,
-                        &mut n_arg4 as *mut _ as *mut c_void,
-                    ];
-                    let rc = self.api.launch_kernel(
-                        k_brace_block_scan, num_blocks, 1, 1, 256, 1, 1,
-                        0, stream, p_pass4.as_mut_ptr(), core::ptr::null_mut(),
-                    );
-                    if rc != 0 {
-                        return Err(format!("k_brace_block_scan failed {}", self.api.fmt_rc(rc)));
-                    }
-                }
+            let mut n_arg4 = n_u32;
+            let mut p_pass4: [*mut c_void; 4] = [
+                &mut d_src as *mut _ as *mut c_void,
+                &mut d_st as *mut _ as *mut c_void,
+                &mut d_bdeltas as *mut _ as *mut c_void,
+                &mut n_arg4 as *mut _ as *mut c_void,
+            ];
+            let rc = unsafe {
+                self.api.launch_kernel(
+                    k_brace_block_scan, num_blocks, 1, 1, 256, 1, 1,
+                    0, stream, p_pass4.as_mut_ptr(), core::ptr::null_mut(),
+                )
+            };
+            if rc != 0 {
+                return Err(format!("k_brace_block_scan failed {}", self.api.fmt_rc(rc)));
+            }
+        }
 
-                // Pass 5: Brace block prefix sum
-                if num_blocks > 1 {
-                    let mut nb_arg5 = num_blocks;
-                    let mut p_pass5: [*mut c_void; 2] = [
-                        &mut d_bdeltas as *mut _ as *mut c_void,
-                        &mut nb_arg5 as *mut _ as *mut c_void,
-                    ];
-                    let rc = self.api.launch_kernel(
-                        k_brace_scan_blocks, 1, 1, 1, 256, 1, 1,
-                        0, stream, p_pass5.as_mut_ptr(), core::ptr::null_mut(),
-                    );
-                    if rc != 0 {
-                        return Err(format!("k_brace_scan_blocks failed {}", self.api.fmt_rc(rc)));
-                    }
-                }
+        // Pass 5: Brace block prefix sum
+        if num_blocks > 1 {
+            let mut nb_arg5 = num_blocks;
+            let mut p_pass5: [*mut c_void; 2] = [
+                &mut d_bdeltas as *mut _ as *mut c_void,
+                &mut nb_arg5 as *mut _ as *mut c_void,
+            ];
+            let rc = unsafe {
+                self.api.launch_kernel(
+                    k_brace_scan_blocks, 1, 1, 1, 256, 1, 1,
+                    0, stream, p_pass5.as_mut_ptr(), core::ptr::null_mut(),
+                )
+            };
+            if rc != 0 {
+                return Err(format!("k_brace_scan_blocks failed {}", self.api.fmt_rc(rc)));
+            }
+        }
 
-                // Pass 6a: Block-level top-level `fn` start & closing `}` count
-                let mut n_arg6a = n_u32;
-                let mut p_pass6a: [*mut c_void; 6] = [
-                    &mut d_src as *mut _ as *mut c_void,
-                    &mut d_st as *mut _ as *mut c_void,
-                    &mut d_bdeltas as *mut _ as *mut c_void,
-                    &mut n_arg6a as *mut _ as *mut c_void,
-                    &mut d_blk_starts as *mut _ as *mut c_void,
-                    &mut d_blk_ends as *mut _ as *mut c_void,
-                ];
-                let rc = self.api.launch_kernel(
-                    k_fn_span_count_blocks, num_blocks, 1, 1, 256, 1, 1,
-                    0, stream, p_pass6a.as_mut_ptr(), core::ptr::null_mut(),
-                );
-                if rc != 0 {
-                    return Err(format!("k_fn_span_count_blocks failed {}", self.api.fmt_rc(rc)));
-                }
+        // Pass 6a: Block-level top-level `fn` start & closing `}` count
+        let mut n_arg6a = n_u32;
+        let mut p_pass6a: [*mut c_void; 6] = [
+            &mut d_src as *mut _ as *mut c_void,
+            &mut d_st as *mut _ as *mut c_void,
+            &mut d_bdeltas as *mut _ as *mut c_void,
+            &mut n_arg6a as *mut _ as *mut c_void,
+            &mut d_blk_starts as *mut _ as *mut c_void,
+            &mut d_blk_ends as *mut _ as *mut c_void,
+        ];
+        let rc = unsafe {
+            self.api.launch_kernel(
+                k_fn_span_count_blocks, num_blocks, 1, 1, 256, 1, 1,
+                0, stream, p_pass6a.as_mut_ptr(), core::ptr::null_mut(),
+            )
+        };
+        if rc != 0 {
+            return Err(format!("k_fn_span_count_blocks failed {}", self.api.fmt_rc(rc)));
+        }
 
-                // Pass 6b: Single-block inclusive prefix sum of block counts -> d_counts[0..2]
-                let mut nb_arg6b = num_blocks;
-                let mut p_pass6b: [*mut c_void; 4] = [
-                    &mut d_blk_starts as *mut _ as *mut c_void,
-                    &mut d_blk_ends as *mut _ as *mut c_void,
-                    &mut nb_arg6b as *mut _ as *mut c_void,
-                    &mut d_counts as *mut _ as *mut c_void,
-                ];
-                let rc = self.api.launch_kernel(
-                    k_u32_scan_blocks, 1, 1, 1, 256, 1, 1,
-                    0, stream, p_pass6b.as_mut_ptr(), core::ptr::null_mut(),
-                );
-                if rc != 0 {
-                    return Err(format!("k_u32_scan_blocks failed {}", self.api.fmt_rc(rc)));
-                }
+        // Pass 6b: Single-block inclusive prefix sum of block counts -> d_counts[0..2]
+        let mut nb_arg6b = num_blocks;
+        let mut p_pass6b: [*mut c_void; 4] = [
+            &mut d_blk_starts as *mut _ as *mut c_void,
+            &mut d_blk_ends as *mut _ as *mut c_void,
+            &mut nb_arg6b as *mut _ as *mut c_void,
+            &mut d_counts as *mut _ as *mut c_void,
+        ];
+        let rc = unsafe {
+            self.api.launch_kernel(
+                k_u32_scan_blocks, 1, 1, 1, 256, 1, 1,
+                0, stream, p_pass6b.as_mut_ptr(), core::ptr::null_mut(),
+            )
+        };
+        if rc != 0 {
+            return Err(format!("k_u32_scan_blocks failed {}", self.api.fmt_rc(rc)));
+        }
 
-                // Pass 6c: Deterministic pre-sorted span emission directly into VRAM
-                let mut n_arg6c = n_u32;
-                let mut max_fns_arg = max_fns;
-                let mut p_pass6c: [*mut c_void; 9] = [
-                    &mut d_src as *mut _ as *mut c_void,
-                    &mut d_st as *mut _ as *mut c_void,
-                    &mut d_bdeltas as *mut _ as *mut c_void,
-                    &mut d_blk_starts as *mut _ as *mut c_void,
-                    &mut d_blk_ends as *mut _ as *mut c_void,
-                    &mut n_arg6c as *mut _ as *mut c_void,
-                    &mut d_starts as *mut _ as *mut c_void,
-                    &mut d_ends as *mut _ as *mut c_void,
-                    &mut max_fns_arg as *mut _ as *mut c_void,
-                ];
-                let rc = self.api.launch_kernel(
-                    k_find_fn_spans_ordered, num_blocks, 1, 1, 256, 1, 1,
-                    0, stream, p_pass6c.as_mut_ptr(), core::ptr::null_mut(),
-                );
-                if rc != 0 {
-                    return Err(format!("k_find_fn_spans_ordered failed {}", self.api.fmt_rc(rc)));
-                }
+        // Pass 6c: Deterministic pre-sorted span emission directly into VRAM
+        let mut n_arg6c = n_u32;
+        let mut max_fns_arg = max_fns;
+        let mut p_pass6c: [*mut c_void; 9] = [
+            &mut d_src as *mut _ as *mut c_void,
+            &mut d_st as *mut _ as *mut c_void,
+            &mut d_bdeltas as *mut _ as *mut c_void,
+            &mut d_blk_starts as *mut _ as *mut c_void,
+            &mut d_blk_ends as *mut _ as *mut c_void,
+            &mut n_arg6c as *mut _ as *mut c_void,
+            &mut d_starts as *mut _ as *mut c_void,
+            &mut d_ends as *mut _ as *mut c_void,
+            &mut max_fns_arg as *mut _ as *mut c_void,
+        ];
+        let rc = unsafe {
+            self.api.launch_kernel(
+                k_find_fn_spans_ordered, num_blocks, 1, 1, 256, 1, 1,
+                0, stream, p_pass6c.as_mut_ptr(), core::ptr::null_mut(),
+            )
+        };
+        if rc != 0 {
+            return Err(format!("k_find_fn_spans_ordered failed {}", self.api.fmt_rc(rc)));
+        }
 
-                // Queue 8-byte counts D2H on the same stream before a single stream sync!
-                let mut counts = [0u32; 2];
-                let pinned_cnt = self.ensure_pinned_host(
-                    &mut scratch.host_code_ptr,
-                    &mut scratch.host_code_cap,
-                    counts_bytes,
-                    0,
-                );
-                if let Some(hp) = pinned_cnt {
-                    self.api
-                        .memcpy_dtoh_async(hp as *mut c_void, d_counts, counts_bytes, stream)
-                        .map_err(|e| format!("memcpyDtoHAsync(counts): {e}"))?;
-                } else {
-                    self.api
-                        .memcpy_dtoh_async(counts.as_mut_ptr() as *mut c_void, d_counts, counts_bytes, stream)
-                        .map_err(|e| format!("memcpyDtoHAsync(counts): {e}"))?;
-                }
-                self.api.stream_synchronize(stream).map_err(|e| format!("streamSynchronize(lex): {e}"))?;
-                if let Some(hp) = pinned_cnt {
-                    core::ptr::copy_nonoverlapping(hp, counts.as_mut_ptr() as *mut u8, counts_bytes);
-                }
-                let lex_k_ms = t_lex_k.elapsed().as_secs_f64() * 1000.0;
-                let mut d2h_ms = 0.0f64;
-
-                let start_count = counts[0];
-                let end_count = counts[1];
-                if start_count == 0
-                    || start_count != end_count
-                    || start_count > max_fns
-                    || end_count > max_fns
-                {
-                    return Ok(None);
-                }
-                let lex_ms = t0.elapsed().as_secs_f64() * 1000.0;
-
-                // Phase 2 + Phase 3: Fused back-to-back VRAM parse -> MIR opt -> x86-64 codegen
-                let t1 = std::time::Instant::now();
-                let nf = start_count as usize;
-                let inst_stride = if nf <= 1024 {
-                    128u32
-                } else {
-                    let avg_span = (n as u32) / (nf as u32);
-                    ((avg_span / 4) + 24).clamp(48, 128)
-                };
-                let bytes_per_inst = if self.k_optimize_mir_gpu.is_some() { 12 } else { 18 };
-                let code_stride = (((inst_stride * bytes_per_inst) + 128 + 15) & !15).min(65520);
-
-                let funcs_bytes = nf * core::mem::size_of::<MirFuncHeader>();
-                let insts_bytes = nf * (inst_stride as usize) * core::mem::size_of::<MirInst>();
-                let code_bytes = nf * (code_stride as usize);
-                let metas_bytes = nf * core::mem::size_of::<CodegenFuncMeta>();
-                let starts_bytes = nf * core::mem::size_of::<u32>();
-
-                let compact_kernels = match (
-                    self.k_compact_code_block_sums,
-                    self.k_compact_code_scan_blocks,
-                    self.k_compact_code_copy,
-                ) {
-                    (Some(k1), Some(k2), Some(k3)) => Some((k1, k2, k3)),
-                    _ => None,
-                };
-                let compact_blocks = ((nf as u32) + 255) / 256;
-                let compact_sums_bytes = if compact_kernels.is_some() {
-                    (compact_blocks as usize) * core::mem::size_of::<u32>()
-                } else {
-                    0
-                };
-                // Reuse d_insts (dead after k_mir_to_x86_64_small) for compacted code when large enough!
-                let reuse_insts_for_compact = insts_bytes >= code_bytes;
-                let extra_compact_code_bytes =
-                    if compact_kernels.is_some() && !reuse_insts_for_compact {
-                        code_bytes
-                    } else {
-                        0
-                    };
-
-                // Buffer 2 (16-byte aligned) with adjacent 8-byte header [fail_flag(u32), compact_total(u32)]:
-                // [hdr(8B) | funcs | insts | code | metas | compact_sums | opt_compact_code]
-                let hdr_bytes = 2 * core::mem::size_of::<u32>();
-                let off_funcs = 16usize;
-                let off_insts = (off_funcs + funcs_bytes + 15) & !15;
-                let off_code = (off_insts + insts_bytes + 15) & !15;
-                let off_meta = (off_code + code_bytes + 15) & !15;
-                let off_compact_sums = (off_meta + metas_bytes + 15) & !15;
-                let off_compact_code = (off_compact_sums + compact_sums_bytes + 15) & !15;
-                let cg_total_bytes = off_compact_code + extra_compact_code_bytes;
-
-                let t_alloc2 = std::time::Instant::now();
-                let d_cg_buf: CuDevicePtr = self.ensure_scratch_buf(
-                    &mut scratch.cg_ptr,
-                    &mut scratch.cg_cap,
-                    cg_total_bytes,
-                )?;
-                alloc_ms += t_alloc2.elapsed().as_secs_f64() * 1000.0;
-
-                let d_cg_hdr = d_cg_buf;
-                let mut d_fail = d_cg_buf;
-                let mut d_compact_total = d_cg_buf + 4u64;
-                let mut d_funcs = d_cg_buf + off_funcs as u64;
-                let mut d_insts = d_cg_buf + off_insts as u64;
-                let mut d_code = d_cg_buf + off_code as u64;
-                let mut d_meta = d_cg_buf + off_meta as u64;
-                let mut d_compact_sums = d_cg_buf + off_compact_sums as u64;
-                let mut d_dst_code = if reuse_insts_for_compact {
-                    d_insts
-                } else {
-                    d_cg_buf + off_compact_code as u64
-                };
-
-                // Zero [fail_flag, compact_total] asynchronously on stream (0 sync round-trip!)
+        // Queue 8-byte counts D2H into slot.host_code_ptr (or boxed fallback so address stays stable across return!).
+        let pinned_cnt = unsafe {
+            self.ensure_pinned_host(
+                &mut slot.host_code_ptr,
+                &mut slot.host_code_cap,
+                counts_bytes,
+                0,
+                slot_budget,
+                slot.host_cap,
+            )
+        };
+        let mut counts_fallback = Box::new([0u32; 2]);
+        if let Some(hp) = pinned_cnt {
+            unsafe {
                 self.api
-                    .memset_zero_async(d_cg_hdr, hdr_bytes, stream)
-                    .map_err(|e| format!("memsetZeroAsync(cg_hdr): {e}"))?;
+                    .memcpy_dtoh_async(hp as *mut c_void, d_counts, counts_bytes, stream)
+                    .map_err(|e| format!("memcpyDtoHAsync(counts): {e}"))?;
+            }
+        } else {
+            unsafe {
+                self.api
+                    .memcpy_dtoh_async(
+                        counts_fallback.as_mut_ptr() as *mut c_void,
+                        d_counts,
+                        counts_bytes,
+                        stream,
+                    )
+                    .map_err(|e| format!("memcpyDtoHAsync(counts): {e}"))?;
+            }
+        }
 
-                let t_cg_k = std::time::Instant::now();
+        Ok(InFlightLex {
+            n,
+            max_fns,
+            d_src,
+            d_starts,
+            d_ends,
+            pinned_cnt,
+            counts_fallback,
+            src_reg,
+            alloc_ms,
+            h2d_ms,
+            t_lex_k,
+            t0,
+        })
+    }
 
-                    let mut nf_u32 = nf as u32;
-                    let mut inst_stride_arg = inst_stride;
-                    let block_dim = 64u32;
-                    let blocks = (nf_u32 + block_dim - 1) / block_dim;
+    unsafe fn finish_lex_and_launch_codegen(
+        &self,
+        slot: &mut PipelineSlot,
+        mut lex: InFlightLex<'_>,
+        abi: TargetAbi,
+        slot_budget: usize,
+    ) -> Result<Option<InFlightCg>, String> {
+        let Some(k_parse_fns_gpu) = self.k_parse_fns_gpu else {
+            return Ok(None);
+        };
+        let stream = slot.stream;
+        let counts_bytes = 2 * core::mem::size_of::<u32>();
+        unsafe {
+            self.api
+                .stream_synchronize(stream)
+                .map_err(|e| format!("streamSynchronize(lex): {e}"))?;
+        }
+        if let Some(mut g) = lex.src_reg.take() {
+            g.mark_synced();
+        }
+        let mut counts = *lex.counts_fallback;
+        if let Some(hp) = lex.pinned_cnt {
+            unsafe {
+                core::ptr::copy_nonoverlapping(hp, counts.as_mut_ptr() as *mut u8, counts_bytes);
+            }
+        }
+        let lex_k_ms = lex.t_lex_k.elapsed().as_secs_f64() * 1000.0;
 
-                    // 1. Parse directly from VRAM-resident pre-sorted (d_starts, d_ends)
-                    let mut p_parse: [*mut c_void; 8] = [
-                        &mut d_src as *mut _ as *mut c_void,
-                        &mut d_starts as *mut _ as *mut c_void,
-                        &mut d_ends as *mut _ as *mut c_void,
-                        &mut nf_u32 as *mut _ as *mut c_void,
-                        &mut inst_stride_arg as *mut _ as *mut c_void,
-                        &mut d_funcs as *mut _ as *mut c_void,
-                        &mut d_insts as *mut _ as *mut c_void,
-                        &mut d_fail as *mut _ as *mut c_void,
-                    ];
-                    let rc = self.api.launch_kernel(
-                        k_parse_fns_gpu, blocks, 1, 1, block_dim, 1, 1,
-                        0, stream, p_parse.as_mut_ptr(), core::ptr::null_mut(),
-                    );
-                    if rc != 0 {
-                        return Err(format!("k_parse_fns_gpu failed {}", self.api.fmt_rc(rc)));
-                    }
+        let start_count = counts[0];
+        let end_count = counts[1];
+        if start_count == 0
+            || start_count != end_count
+            || start_count > lex.max_fns
+            || end_count > lex.max_fns
+        {
+            return Ok(None);
+        }
+        let lex_ms = lex.t0.elapsed().as_secs_f64() * 1000.0;
 
-                    // 2. Back-to-back VRAM MIR optimizer (no host sync barrier)
-                    if let Some(k_optimize_mir_gpu) = self.k_optimize_mir_gpu {
-                        let mut p_opt: [*mut c_void; 4] = [
-                            &mut d_funcs as *mut _ as *mut c_void,
-                            &mut d_insts as *mut _ as *mut c_void,
-                            &mut nf_u32 as *mut _ as *mut c_void,
-                            &mut inst_stride_arg as *mut _ as *mut c_void,
-                        ];
-                        let rc = self.api.launch_kernel(
-                            k_optimize_mir_gpu, blocks, 1, 1, block_dim, 1, 1,
-                            0, stream, p_opt.as_mut_ptr(), core::ptr::null_mut(),
-                        );
-                        if rc != 0 {
-                            return Err(format!("k_optimize_mir_gpu failed {}", self.api.fmt_rc(rc)));
-                        }
-                    }
+        // Phase 2 + Phase 3: Fused back-to-back VRAM parse -> MIR opt -> x86-64 codegen
+        let t1 = std::time::Instant::now();
+        let nf = start_count as usize;
+        let inst_stride = if nf <= 1024 {
+            128u32
+        } else {
+            let avg_span = (lex.n as u32) / (nf as u32);
+            ((avg_span / 4) + 24).clamp(48, 128)
+        };
+        let bytes_per_inst = if self.k_optimize_mir_gpu.is_some() { 12 } else { 18 };
+        let code_stride = (((inst_stride * bytes_per_inst) + 128 + 15) & !15).min(65520);
 
-                    // 3. Back-to-back VRAM x86-64 codegen on stream
-                    let mut abi_u32 = abi as u32;
-                    let mut stride_u32 = code_stride;
-                    let mut p_cg: [*mut c_void; 7] = [
-                        &mut d_funcs as *mut _ as *mut c_void,
-                        &mut d_insts as *mut _ as *mut c_void,
-                        &mut nf_u32 as *mut _ as *mut c_void,
-                        &mut abi_u32 as *mut _ as *mut c_void,
-                        &mut stride_u32 as *mut _ as *mut c_void,
-                        &mut d_code as *mut _ as *mut c_void,
-                        &mut d_meta as *mut _ as *mut c_void,
-                    ];
-                    let rc = self.api.launch_kernel(
-                        self.k_mir_x86_small, blocks, 1, 1, block_dim, 1, 1,
-                        0, stream, p_cg.as_mut_ptr(), core::ptr::null_mut(),
-                    );
-                    if rc != 0 {
-                        return Err(format!("k_mir_to_x86_64_small failed {}", self.api.fmt_rc(rc)));
-                    }
+        let funcs_bytes = nf * core::mem::size_of::<MirFuncHeader>();
+        let insts_bytes = nf * (inst_stride as usize) * core::mem::size_of::<MirInst>();
+        let code_bytes = nf * (code_stride as usize);
+        let metas_bytes = nf * core::mem::size_of::<CodegenFuncMeta>();
+        let starts_bytes = nf * core::mem::size_of::<u32>();
 
-                    // 4. Back-to-back 2-pass VRAM code compaction on stream (16-byte aligned)
-                    if let Some((k_sums, k_scan, k_copy)) = compact_kernels {
-                        let mut p_csums: [*mut c_void; 3] = [
-                            &mut d_meta as *mut _ as *mut c_void,
-                            &mut nf_u32 as *mut _ as *mut c_void,
-                            &mut d_compact_sums as *mut _ as *mut c_void,
-                        ];
-                        let rc = self.api.launch_kernel(
-                            k_sums, compact_blocks, 1, 1, 256, 1, 1,
-                            0, stream, p_csums.as_mut_ptr(), core::ptr::null_mut(),
-                        );
-                        if rc != 0 {
-                            return Err(format!("k_compact_code_block_sums failed {}", self.api.fmt_rc(rc)));
-                        }
+        let compact_kernels = match (
+            self.k_compact_code_block_sums,
+            self.k_compact_code_scan_blocks,
+            self.k_compact_code_copy,
+        ) {
+            (Some(k1), Some(k2), Some(k3)) => Some((k1, k2, k3)),
+            _ => None,
+        };
+        let compact_blocks = ((nf as u32) + 255) / 256;
+        let compact_sums_bytes = if compact_kernels.is_some() {
+            (compact_blocks as usize) * core::mem::size_of::<u32>()
+        } else {
+            0
+        };
+        let reuse_insts_for_compact = insts_bytes >= code_bytes;
+        let extra_compact_code_bytes = if compact_kernels.is_some() && !reuse_insts_for_compact {
+            code_bytes
+        } else {
+            0
+        };
 
-                        let mut cb_arg = compact_blocks;
-                        let mut p_cscan: [*mut c_void; 3] = [
-                            &mut d_compact_sums as *mut _ as *mut c_void,
-                            &mut cb_arg as *mut _ as *mut c_void,
-                            &mut d_compact_total as *mut _ as *mut c_void,
-                        ];
-                        let rc = self.api.launch_kernel(
-                            k_scan, 1, 1, 1, 256, 1, 1,
-                            0, stream, p_cscan.as_mut_ptr(), core::ptr::null_mut(),
-                        );
-                        if rc != 0 {
-                            return Err(format!("k_compact_code_scan_blocks failed {}", self.api.fmt_rc(rc)));
-                        }
+        let hdr_bytes = 2 * core::mem::size_of::<u32>();
+        let off_funcs = 16usize;
+        let off_insts = (off_funcs + funcs_bytes + 15) & !15;
+        let off_code = (off_insts + insts_bytes + 15) & !15;
+        let off_meta = (off_code + code_bytes + 15) & !15;
+        let off_compact_sums = (off_meta + metas_bytes + 15) & !15;
+        let off_compact_code = (off_compact_sums + compact_sums_bytes + 15) & !15;
+        let cg_total_bytes = off_compact_code + extra_compact_code_bytes;
 
-                        let mut p_ccopy: [*mut c_void; 6] = [
-                            &mut d_code as *mut _ as *mut c_void,
-                            &mut stride_u32 as *mut _ as *mut c_void,
-                            &mut d_meta as *mut _ as *mut c_void,
-                            &mut d_compact_sums as *mut _ as *mut c_void,
-                            &mut nf_u32 as *mut _ as *mut c_void,
-                            &mut d_dst_code as *mut _ as *mut c_void,
-                        ];
-                        let rc = self.api.launch_kernel(
-                            k_copy, compact_blocks, 1, 1, 256, 1, 1,
-                            0, stream, p_ccopy.as_mut_ptr(), core::ptr::null_mut(),
-                        );
-                        if rc != 0 {
-                            return Err(format!("k_compact_code_copy failed {}", self.api.fmt_rc(rc)));
-                        }
-                    }
+        let t_alloc2 = std::time::Instant::now();
+        let d_cg_buf: CuDevicePtr =
+            unsafe { self.ensure_scratch_buf(&mut slot.cg_ptr, &mut slot.cg_cap, cg_total_bytes)? };
+        let alloc_ms = lex.alloc_ms + t_alloc2.elapsed().as_secs_f64() * 1000.0;
 
-                    // Batch [cg_hdr(8B), metas, starts] async D2H into one pinned staging buffer
-                    // BEFORE a single stream sync (eliminates 3 synchronous round-trips/chunk!).
-                    let h_off_metas = 16usize;
-                    let h_off_starts = (h_off_metas + metas_bytes + 15) & !15;
-                    let h_meta_total = h_off_starts + starts_bytes;
-                    let pinned_meta_base = self.ensure_pinned_host(
-                        &mut scratch.host_ptr,
-                        &mut scratch.host_cap,
-                        h_meta_total,
-                        0,
-                    );
+        let d_cg_hdr = d_cg_buf;
+        let mut d_fail = d_cg_buf;
+        let mut d_compact_total = d_cg_buf + 4u64;
+        let mut d_funcs = d_cg_buf + off_funcs as u64;
+        let mut d_insts = d_cg_buf + off_insts as u64;
+        let mut d_code = d_cg_buf + off_code as u64;
+        let mut d_meta = d_cg_buf + off_meta as u64;
+        let mut d_compact_sums = d_cg_buf + off_compact_sums as u64;
+        let mut d_dst_code = if reuse_insts_for_compact {
+            d_insts
+        } else {
+            d_cg_buf + off_compact_code as u64
+        };
 
-                    let mut hdr_fallback = [0u32; 2];
-                    let mut metas_fallback: Vec<CodegenFuncMeta> = Vec::new();
-                    let mut starts_fallback: Vec<u32> = Vec::new();
+        unsafe {
+            self.api
+                .memset_zero_async(d_cg_hdr, hdr_bytes, stream)
+                .map_err(|e| format!("memsetZeroAsync(cg_hdr): {e}"))?;
+        }
 
-                    if let Some(hp) = pinned_meta_base {
-                        self.api
-                            .memcpy_dtoh_async(hp as *mut c_void, d_cg_hdr, hdr_bytes, stream)
-                            .map_err(|e| format!("memcpyDtoHAsync(cg_hdr): {e}"))?;
-                        self.api
-                            .memcpy_dtoh_async(hp.add(h_off_metas) as *mut c_void, d_meta, metas_bytes, stream)
-                            .map_err(|e| format!("memcpyDtoHAsync(metas): {e}"))?;
-                        self.api
-                            .memcpy_dtoh_async(hp.add(h_off_starts) as *mut c_void, d_starts, starts_bytes, stream)
-                            .map_err(|e| format!("memcpyDtoHAsync(starts): {e}"))?;
-                    } else {
-                        metas_fallback = vec![CodegenFuncMeta::default(); nf];
-                        starts_fallback = vec![0u32; nf];
-                        self.api
-                            .memcpy_dtoh_async(hdr_fallback.as_mut_ptr() as *mut c_void, d_cg_hdr, hdr_bytes, stream)
-                            .map_err(|e| format!("memcpyDtoHAsync(cg_hdr): {e}"))?;
-                        self.api
-                            .memcpy_dtoh_async(metas_fallback.as_mut_ptr() as *mut c_void, d_meta, metas_bytes, stream)
-                            .map_err(|e| format!("memcpyDtoHAsync(metas): {e}"))?;
-                        self.api
-                            .memcpy_dtoh_async(starts_fallback.as_mut_ptr() as *mut c_void, d_starts, starts_bytes, stream)
-                            .map_err(|e| format!("memcpyDtoHAsync(starts): {e}"))?;
-                    }
+        let t_cg_k = std::time::Instant::now();
+        let mut d_src = lex.d_src;
+        let mut d_starts = lex.d_starts;
+        let mut d_ends = lex.d_ends;
+        let mut nf_u32 = nf as u32;
+        let mut inst_stride_arg = inst_stride;
+        let block_dim = 64u32;
+        let blocks = (nf_u32 + block_dim - 1) / block_dim;
 
-                    self.api.stream_synchronize(stream).map_err(|e| format!("streamSynchronize(e2e): {e}"))?;
-                    let cg_k_ms = t_cg_k.elapsed().as_secs_f64() * 1000.0;
-                    let t_d2h2 = std::time::Instant::now();
+        // 1. Parse directly from VRAM-resident pre-sorted (d_starts, d_ends)
+        let mut p_parse: [*mut c_void; 8] = [
+            &mut d_src as *mut _ as *mut c_void,
+            &mut d_starts as *mut _ as *mut c_void,
+            &mut d_ends as *mut _ as *mut c_void,
+            &mut nf_u32 as *mut _ as *mut c_void,
+            &mut inst_stride_arg as *mut _ as *mut c_void,
+            &mut d_funcs as *mut _ as *mut c_void,
+            &mut d_insts as *mut _ as *mut c_void,
+            &mut d_fail as *mut _ as *mut c_void,
+        ];
+        let rc = unsafe {
+            self.api.launch_kernel(
+                k_parse_fns_gpu, blocks, 1, 1, block_dim, 1, 1,
+                0, stream, p_parse.as_mut_ptr(), core::ptr::null_mut(),
+            )
+        };
+        if rc != 0 {
+            return Err(format!("k_parse_fns_gpu failed {}", self.api.fmt_rc(rc)));
+        }
 
-                    let (fail_flag, total_compact_bytes) = if let Some(hp) = pinned_meta_base {
-                        let hdr_ptr = hp as *const u32;
-                        (*hdr_ptr, *hdr_ptr.add(1))
-                    } else {
-                        (hdr_fallback[0], hdr_fallback[1])
-                    };
-                    if fail_flag != 0 {
-                        return Ok(None);
-                    }
+        // 2. Back-to-back VRAM MIR optimizer
+        if let Some(k_optimize_mir_gpu) = self.k_optimize_mir_gpu {
+            let mut p_opt: [*mut c_void; 4] = [
+                &mut d_funcs as *mut _ as *mut c_void,
+                &mut d_insts as *mut _ as *mut c_void,
+                &mut nf_u32 as *mut _ as *mut c_void,
+                &mut inst_stride_arg as *mut _ as *mut c_void,
+            ];
+            let rc = unsafe {
+                self.api.launch_kernel(
+                    k_optimize_mir_gpu, blocks, 1, 1, block_dim, 1, 1,
+                    0, stream, p_opt.as_mut_ptr(), core::ptr::null_mut(),
+                )
+            };
+            if rc != 0 {
+                return Err(format!("k_optimize_mir_gpu failed {}", self.api.fmt_rc(rc)));
+            }
+        }
 
-                    let metas = if let Some(hp) = pinned_meta_base {
-                        let mut m = vec![CodegenFuncMeta::default(); nf];
-                        core::ptr::copy_nonoverlapping(
-                            hp.add(h_off_metas) as *const CodegenFuncMeta,
-                            m.as_mut_ptr(),
-                            nf,
-                        );
-                        m
-                    } else {
-                        metas_fallback
-                    };
-                    if metas.iter().any(|m| m.status != 0) {
-                        return Ok(None);
-                    }
+        // 3. Back-to-back VRAM x86-64 codegen
+        let mut abi_u32 = abi as u32;
+        let mut stride_u32 = code_stride;
+        let mut p_cg: [*mut c_void; 7] = [
+            &mut d_funcs as *mut _ as *mut c_void,
+            &mut d_insts as *mut _ as *mut c_void,
+            &mut nf_u32 as *mut _ as *mut c_void,
+            &mut abi_u32 as *mut _ as *mut c_void,
+            &mut stride_u32 as *mut _ as *mut c_void,
+            &mut d_code as *mut _ as *mut c_void,
+            &mut d_meta as *mut _ as *mut c_void,
+        ];
+        let rc = unsafe {
+            self.api.launch_kernel(
+                self.k_mir_x86_small, blocks, 1, 1, block_dim, 1, 1,
+                0, stream, p_cg.as_mut_ptr(), core::ptr::null_mut(),
+            )
+        };
+        if rc != 0 {
+            return Err(format!("k_mir_to_x86_64_small failed {}", self.api.fmt_rc(rc)));
+        }
 
-                    let (src_code_ptr, copy_len) = if compact_kernels.is_some() {
-                        let compact_len = total_compact_bytes as usize;
-                        if compact_len > code_bytes {
-                            return Err(format!(
-                                "compact_len ({compact_len}) exceeds code_bytes ({code_bytes})"
-                            ));
-                        }
-                        (d_dst_code, compact_len)
-                    } else {
-                        (d_code, code_bytes)
-                    };
+        // 4. Back-to-back 2-pass VRAM code compaction
+        if let Some((k_sums, k_scan, k_copy)) = compact_kernels {
+            let mut p_csums: [*mut c_void; 3] = [
+                &mut d_meta as *mut _ as *mut c_void,
+                &mut nf_u32 as *mut _ as *mut c_void,
+                &mut d_compact_sums as *mut _ as *mut c_void,
+            ];
+            let rc = unsafe {
+                self.api.launch_kernel(
+                    k_sums, compact_blocks, 1, 1, 256, 1, 1,
+                    0, stream, p_csums.as_mut_ptr(), core::ptr::null_mut(),
+                )
+            };
+            if rc != 0 {
+                return Err(format!("k_compact_code_block_sums failed {}", self.api.fmt_rc(rc)));
+            }
 
-                    // Kick off async code D2H into separate pinned buffer `host_code_ptr`
-                    // so PCIe DMA overlaps with parallel CPU `extract_fn_names`!
-                    let pinned_code = if copy_len > 0 {
-                        self.ensure_pinned_host(
-                            &mut scratch.host_code_ptr,
-                            &mut scratch.host_code_cap,
+            let mut cb_arg = compact_blocks;
+            let mut p_cscan: [*mut c_void; 3] = [
+                &mut d_compact_sums as *mut _ as *mut c_void,
+                &mut cb_arg as *mut _ as *mut c_void,
+                &mut d_compact_total as *mut _ as *mut c_void,
+            ];
+            let rc = unsafe {
+                self.api.launch_kernel(
+                    k_scan, 1, 1, 1, 256, 1, 1,
+                    0, stream, p_cscan.as_mut_ptr(), core::ptr::null_mut(),
+                )
+            };
+            if rc != 0 {
+                return Err(format!("k_compact_code_scan_blocks failed {}", self.api.fmt_rc(rc)));
+            }
+
+            let mut p_ccopy: [*mut c_void; 6] = [
+                &mut d_code as *mut _ as *mut c_void,
+                &mut stride_u32 as *mut _ as *mut c_void,
+                &mut d_meta as *mut _ as *mut c_void,
+                &mut d_compact_sums as *mut _ as *mut c_void,
+                &mut nf_u32 as *mut _ as *mut c_void,
+                &mut d_dst_code as *mut _ as *mut c_void,
+            ];
+            let rc = unsafe {
+                self.api.launch_kernel(
+                    k_copy, compact_blocks, 1, 1, 256, 1, 1,
+                    0, stream, p_ccopy.as_mut_ptr(), core::ptr::null_mut(),
+                )
+            };
+            if rc != 0 {
+                return Err(format!("k_compact_code_copy failed {}", self.api.fmt_rc(rc)));
+            }
+        }
+
+        // Batch [cg_hdr(8B), metas, starts] async D2H into slot.host_ptr
+        // (heap-boxed fallbacks keep addresses stable when returned!).
+        let h_off_metas = 16usize;
+        let h_off_starts = (h_off_metas + metas_bytes + 15) & !15;
+        let h_meta_total = h_off_starts + starts_bytes;
+        let pinned_meta_base = unsafe {
+            self.ensure_pinned_host(
+                &mut slot.host_ptr,
+                &mut slot.host_cap,
+                h_meta_total,
+                0,
+                slot_budget,
+                slot.host_code_cap,
+            )
+        };
+
+        let mut hdr_fallback = Box::new([0u32; 2]);
+        let mut metas_fallback: Vec<CodegenFuncMeta> = Vec::new();
+        let mut starts_fallback: Vec<u32> = Vec::new();
+
+        if let Some(hp) = pinned_meta_base {
+            unsafe {
+                self.api
+                    .memcpy_dtoh_async(hp as *mut c_void, d_cg_hdr, hdr_bytes, stream)
+                    .map_err(|e| format!("memcpyDtoHAsync(cg_hdr): {e}"))?;
+                self.api
+                    .memcpy_dtoh_async(hp.add(h_off_metas) as *mut c_void, d_meta, metas_bytes, stream)
+                    .map_err(|e| format!("memcpyDtoHAsync(metas): {e}"))?;
+                self.api
+                    .memcpy_dtoh_async(hp.add(h_off_starts) as *mut c_void, d_starts, starts_bytes, stream)
+                    .map_err(|e| format!("memcpyDtoHAsync(starts): {e}"))?;
+            }
+        } else {
+            metas_fallback = vec![CodegenFuncMeta::default(); nf];
+            starts_fallback = vec![0u32; nf];
+            unsafe {
+                self.api
+                    .memcpy_dtoh_async(hdr_fallback.as_mut_ptr() as *mut c_void, d_cg_hdr, hdr_bytes, stream)
+                    .map_err(|e| format!("memcpyDtoHAsync(cg_hdr): {e}"))?;
+                self.api
+                    .memcpy_dtoh_async(metas_fallback.as_mut_ptr() as *mut c_void, d_meta, metas_bytes, stream)
+                    .map_err(|e| format!("memcpyDtoHAsync(metas): {e}"))?;
+                self.api
+                    .memcpy_dtoh_async(starts_fallback.as_mut_ptr() as *mut c_void, d_starts, starts_bytes, stream)
+                    .map_err(|e| format!("memcpyDtoHAsync(starts): {e}"))?;
+            }
+        }
+
+        let src_code_ptr = if compact_kernels.is_some() { d_dst_code } else { d_code };
+        Ok(Some(InFlightCg {
+            n: lex.n,
+            nf,
+            code_bytes,
+            src_code_ptr,
+            has_compact: compact_kernels.is_some(),
+            h_off_metas,
+            h_off_starts,
+            pinned_meta_base,
+            hdr_fallback,
+            metas_fallback,
+            starts_fallback,
+            alloc_ms,
+            h2d_ms: lex.h2d_ms,
+            lex_k_ms,
+            lex_ms,
+            t1,
+            t_cg_k,
+        }))
+    }
+
+    unsafe fn finish_chunk_codegen(
+        &self,
+        slot: &mut PipelineSlot,
+        cg: InFlightCg,
+        src: &[u8],
+        abi: TargetAbi,
+        slot_budget: usize,
+        prof: bool,
+    ) -> Result<Option<(CodegenResult, f64, f64, f64)>, String> {
+        let stream = slot.stream;
+        unsafe {
+            self.api
+                .stream_synchronize(stream)
+                .map_err(|e| format!("streamSynchronize(e2e): {e}"))?;
+        }
+        let cg_k_ms = cg.t_cg_k.elapsed().as_secs_f64() * 1000.0;
+        let t_d2h2 = std::time::Instant::now();
+
+        let (fail_flag, total_compact_bytes) = if let Some(hp) = cg.pinned_meta_base {
+            unsafe {
+                let hdr_ptr = hp as *const u32;
+                (*hdr_ptr, *hdr_ptr.add(1))
+            }
+        } else {
+            (cg.hdr_fallback[0], cg.hdr_fallback[1])
+        };
+        if fail_flag != 0 {
+            return Ok(None);
+        }
+
+        let metas = if let Some(hp) = cg.pinned_meta_base {
+            let mut m = Vec::with_capacity(cg.nf);
+            unsafe {
+                core::ptr::copy_nonoverlapping(
+                    hp.add(cg.h_off_metas) as *const CodegenFuncMeta,
+                    m.as_mut_ptr(),
+                    cg.nf,
+                );
+                m.set_len(cg.nf);
+            }
+            m
+        } else {
+            cg.metas_fallback
+        };
+        if metas.iter().any(|m| m.status != 0) {
+            return Ok(None);
+        }
+
+        let copy_len = if cg.has_compact {
+            let compact_len = total_compact_bytes as usize;
+            if compact_len > cg.code_bytes {
+                return Err(format!(
+                    "compact_len ({compact_len}) exceeds code_bytes ({})",
+                    cg.code_bytes
+                ));
+            }
+            compact_len
+        } else {
+            cg.code_bytes
+        };
+
+        // Allocate uninitialized output Vec (skips zero-fill of tens of MB before DMA!).
+        let mut code: Vec<u8> = Vec::with_capacity(copy_len);
+        unsafe {
+            code.set_len(copy_len);
+        }
+
+        let mut code_reg = if copy_len > 0 {
+            unsafe {
+                PinnedHostRegGuard::try_register(
+                    &self.api,
+                    stream,
+                    code.as_mut_ptr() as *mut c_void,
+                    copy_len,
+                    self.host_register_enabled(),
+                    slot_budget,
+                )
+            }
+        } else {
+            None
+        };
+        let pinned_code = if copy_len > 0 && code_reg.is_none() {
+            unsafe {
+                self.ensure_pinned_host(
+                    &mut slot.host_code_ptr,
+                    &mut slot.host_code_cap,
+                    copy_len,
+                    65_536,
+                    slot_budget,
+                    slot.host_cap,
+                )
+            }
+        } else {
+            None
+        };
+
+        if copy_len > 0 {
+            if code_reg.is_some() {
+                unsafe {
+                    self.api
+                        .memcpy_dtoh_async(
+                            code.as_mut_ptr() as *mut c_void,
+                            cg.src_code_ptr,
                             copy_len,
-                            65_536,
+                            stream,
                         )
-                    } else {
-                        None
-                    };
-                    let mut code = vec![0u8; copy_len];
-                    if copy_len > 0 {
-                        if let Some(hcode) = pinned_code {
-                            self.api
-                                .memcpy_dtoh_async(hcode as *mut c_void, src_code_ptr, copy_len, stream)
-                                .map_err(|e| format!("memcpyDtoHAsync(code_pinned): {e}"))?;
-                        } else {
-                            self.api
-                                .memcpy_dtoh_async(code.as_mut_ptr() as *mut c_void, src_code_ptr, copy_len, stream)
-                                .map_err(|e| format!("memcpyDtoHAsync(code): {e}"))?;
-                        }
-                    }
+                        .map_err(|e| format!("memcpyDtoHAsync(code_zerocopy): {e}"))?;
+                }
+            } else if let Some(hcode) = pinned_code {
+                unsafe {
+                    self.api
+                        .memcpy_dtoh_async(hcode as *mut c_void, cg.src_code_ptr, copy_len, stream)
+                        .map_err(|e| format!("memcpyDtoHAsync(code_pinned): {e}"))?;
+                }
+            } else {
+                unsafe {
+                    self.api
+                        .memcpy_dtoh_async(
+                            code.as_mut_ptr() as *mut c_void,
+                            cg.src_code_ptr,
+                            copy_len,
+                            stream,
+                        )
+                        .map_err(|e| format!("memcpyDtoHAsync(code): {e}"))?;
+                }
+            }
+        }
 
-                    // Extract function names in parallel on CPU while GPU DMA copies machine code!
-                    let starts_slice: &[u32] = if let Some(hp) = pinned_meta_base {
-                        core::slice::from_raw_parts(hp.add(h_off_starts) as *const u32, nf)
-                    } else {
-                        &starts_fallback
-                    };
-                    let Some(func_names) = extract_fn_names_parallel(src, starts_slice) else {
-                        if copy_len > 0 {
-                            let _ = self.api.stream_synchronize(stream);
-                        }
-                        return Ok(None);
-                    };
+        // Overlap parallel CPU function-name extraction with async code D2H DMA!
+        let starts_slice: &[u32] = if let Some(hp) = cg.pinned_meta_base {
+            unsafe { core::slice::from_raw_parts(hp.add(cg.h_off_starts) as *const u32, cg.nf) }
+        } else {
+            &cg.starts_fallback
+        };
+        let Some(func_names) = extract_fn_names_parallel(src, starts_slice) else {
+            if copy_len > 0 {
+                unsafe {
+                    let _ = self.api.stream_synchronize(stream);
+                }
+                if let Some(mut g) = code_reg.take() {
+                    g.mark_synced();
+                }
+            }
+            return Ok(None);
+        };
 
-                    if copy_len > 0 {
-                        self.api
-                            .stream_synchronize(stream)
-                            .map_err(|e| format!("streamSynchronize(code_d2h): {e}"))?;
-                        if let Some(hcode) = pinned_code {
-                            core::ptr::copy_nonoverlapping(hcode, code.as_mut_ptr(), copy_len);
-                        }
-                    }
+        if copy_len > 0 {
+            unsafe {
+                self.api
+                    .stream_synchronize(stream)
+                    .map_err(|e| format!("streamSynchronize(code_d2h): {e}"))?;
+            }
+            if let Some(mut g) = code_reg.take() {
+                g.mark_synced();
+            } else if let Some(hcode) = pinned_code {
+                unsafe {
+                    core::ptr::copy_nonoverlapping(hcode, code.as_mut_ptr(), copy_len);
+                }
+            }
+        }
 
-                    d2h_ms += t_d2h2.elapsed().as_secs_f64() * 1000.0;
-                    let cg_ms = t1.elapsed().as_secs_f64() * 1000.0;
-                    if prof {
-                        eprintln!(
-                            "[gpurustc PROFILE] backend={} op=e2e n={n}B nf={nf} | alloc={alloc_ms:.2}ms h2d={h2d_ms:.2}ms lex_k={lex_k_ms:.2}ms cg_k={cg_k_ms:.2}ms d2h={d2h_ms:.2}ms",
-                            self.backend.as_str()
-                        );
-                    }
+        let d2h_ms = t_d2h2.elapsed().as_secs_f64() * 1000.0;
+        let cg_ms = cg.t1.elapsed().as_secs_f64() * 1000.0;
+        if prof {
+            eprintln!(
+                "[gpurustc PROFILE] backend={} op=e2e n={}B nf={} | alloc={:.2}ms h2d={:.2}ms lex_k={:.2}ms cg_k={cg_k_ms:.2}ms d2h={d2h_ms:.2}ms",
+                self.backend.as_str(),
+                cg.n,
+                cg.nf,
+                cg.alloc_ms,
+                cg.h2d_ms,
+                cg.lex_k_ms
+            );
+        }
 
-                    Ok(Some((
-                        CodegenResult {
-                            abi,
-                            func_names,
-                            metas,
-                            code,
-                        },
-                        lex_ms,
-                        0.0,
-                        cg_ms,
-                    )))
+        Ok(Some((
+            CodegenResult {
+                abi,
+                func_names,
+                metas,
+                code,
+            },
+            cg.lex_ms,
+            0.0,
+            cg_ms,
+        )))
+    }
+
+    fn compile_source_gpu_e2e_single(
+        &self,
+        src: &[u8],
+        abi: TargetAbi,
+    ) -> Result<Option<(CodegenResult, f64, f64, f64)>, String> {
+        self.bind_current()?;
+        if src.is_empty() {
+            return Ok(Some((
+                CodegenResult {
+                    abi,
+                    func_names: Vec::new(),
+                    metas: Vec::new(),
+                    code: Vec::new(),
+                },
+                0.0,
+                0.0,
+                0.0,
+            )));
+        }
+        if !self.e2e_kernels_available() {
+            return Ok(None);
+        }
+        let prof = profile_enabled();
+        let slot_budget = self.ram_budget.pinned_budget_bytes;
+        let mut guard = self.scratch.lock().unwrap_or_else(|e| e.into_inner());
+        let slot = &mut guard.slots[0];
+        unsafe {
+            let lex = self.launch_chunk_lex(slot, src, slot_budget)?;
+            let Some(cg) = self.finish_lex_and_launch_codegen(slot, lex, abi, slot_budget)? else {
+                return Ok(None);
+            };
+            self.finish_chunk_codegen(slot, cg, src, abi, slot_budget, prof)
         }
     }
+
+    /// 2-stream double-buffered chunk pipeline overlapping H2D + lex of chunk `i + 1`
+    /// with codegen + D2H + parallel CPU name extraction of chunk `i`.
+    fn compile_source_gpu_e2e_pipelined(
+        &self,
+        slices: &[&[u8]],
+        abi: TargetAbi,
+    ) -> Result<Option<(CodegenResult, f64, f64, f64)>, String> {
+        self.bind_current()?;
+        if !self.e2e_kernels_available() {
+            return Ok(None);
+        }
+        let prof = profile_enabled();
+        let slot_budget = (self.ram_budget.pinned_budget_bytes / 2).max(262_144);
+        let t_wall = std::time::Instant::now();
+        let mut guard = self.scratch.lock().unwrap_or_else(|e| e.into_inner());
+        let [slot0, slot1] = &mut guard.slots;
+
+        let res = (|| -> Result<Option<(CodegenResult, f64, f64, f64)>, String> {
+            let mut shard_codes = Vec::with_capacity(slices.len());
+            let mut lex_sum = 0.0f64;
+            let mut cur_lex: Option<InFlightLex<'_>> =
+                Some(unsafe { self.launch_chunk_lex(slot0, slices[0], slot_budget)? });
+
+            for i in 0..slices.len() {
+                let lex = cur_lex.take().expect("cur_lex always populated for chunk i");
+                let (cur_slot, next_slot) = if (i & 1) == 0 {
+                    (&mut *slot0, &mut *slot1)
+                } else {
+                    (&mut *slot1, &mut *slot0)
+                };
+
+                let Some(cg) =
+                    (unsafe { self.finish_lex_and_launch_codegen(cur_slot, lex, abi, slot_budget)? })
+                else {
+                    return Ok(None);
+                };
+
+                // Kick off H2D + lex for chunk i+1 on the opposite stream BEFORE waiting on D2H of chunk i.
+                if i + 1 < slices.len() {
+                    cur_lex =
+                        Some(unsafe { self.launch_chunk_lex(next_slot, slices[i + 1], slot_budget)? });
+                }
+
+                let Some((cr, l_ms, _, _)) = (unsafe {
+                    self.finish_chunk_codegen(cur_slot, cg, slices[i], abi, slot_budget, prof)?
+                }) else {
+                    return Ok(None);
+                };
+                lex_sum += l_ms;
+                shard_codes.push(cr);
+            }
+
+            let merged = merge_codegen_results(abi, shard_codes);
+            let wall_ms = t_wall.elapsed().as_secs_f64() * 1000.0;
+            let lex_ms = lex_sum.min(wall_ms);
+            let cg_ms = (wall_ms - lex_ms).max(0.0);
+            Ok(Some((merged, lex_ms, 0.0, cg_ms)))
+        })();
+
+        // Ensure both streams finish before returning on early error / None fallback.
+        if !matches!(res, Ok(Some(_))) {
+            unsafe {
+                if !slot0.stream.is_null() {
+                    let _ = self.api.stream_synchronize(slot0.stream);
+                }
+                if !slot1.stream.is_null() {
+                    let _ = self.api.stream_synchronize(slot1.stream);
+                }
+            }
+        }
+        res
+    }
+}
+
+struct InFlightLex<'a> {
+    n: usize,
+    max_fns: u32,
+    d_src: CuDevicePtr,
+    d_starts: CuDevicePtr,
+    d_ends: CuDevicePtr,
+    pinned_cnt: Option<*mut u8>,
+    counts_fallback: Box<[u32; 2]>,
+    src_reg: Option<PinnedHostRegGuard<'a>>,
+    alloc_ms: f64,
+    h2d_ms: f64,
+    t_lex_k: std::time::Instant,
+    t0: std::time::Instant,
+}
+
+struct InFlightCg {
+    n: usize,
+    nf: usize,
+    code_bytes: usize,
+    src_code_ptr: CuDevicePtr,
+    has_compact: bool,
+    h_off_metas: usize,
+    h_off_starts: usize,
+    pinned_meta_base: Option<*mut u8>,
+    hdr_fallback: Box<[u32; 2]>,
+    metas_fallback: Vec<CodegenFuncMeta>,
+    starts_fallback: Vec<u32>,
+    alloc_ms: f64,
+    h2d_ms: f64,
+    lex_k_ms: f64,
+    lex_ms: f64,
+    t1: std::time::Instant,
+    t_cg_k: std::time::Instant,
 }
 
 #[inline]
@@ -2742,39 +3375,49 @@ fn extract_fn_names_parallel(src: &[u8], starts: &[u32]) -> Option<Vec<String>> 
 impl Drop for GpuCompilerContext {
     fn drop(&mut self) {
         unsafe {
-            let need_bind = !self.stream.is_null()
-                || self
-                    .scratch
-                    .lock()
-                    .map(|s| s.lex_ptr != 0 || s.cg_ptr != 0 || s.host_ptr != 0 || s.host_code_ptr != 0)
-                    .unwrap_or(false);
+            let need_bind = self
+                .scratch
+                .lock()
+                .map(|s| {
+                    s.slots.iter().any(|slot| {
+                        !slot.stream.is_null()
+                            || slot.lex_ptr != 0
+                            || slot.cg_ptr != 0
+                            || slot.host_ptr != 0
+                            || slot.host_code_ptr != 0
+                    })
+                })
+                .unwrap_or(false);
             if need_bind {
                 let _ = self.api.bind_device(self.ctx, self.device_index);
             }
-            if !self.stream.is_null() {
-                self.api.stream_destroy(self.stream);
-                self.stream = core::ptr::null_mut();
-            }
-            if let Ok(mut scratch) = self.scratch.lock() {
-                if scratch.lex_ptr != 0 {
-                    self.api.mem_free(scratch.lex_ptr);
-                    scratch.lex_ptr = 0;
-                    scratch.lex_cap = 0;
-                }
-                if scratch.cg_ptr != 0 {
-                    self.api.mem_free(scratch.cg_ptr);
-                    scratch.cg_ptr = 0;
-                    scratch.cg_cap = 0;
-                }
-                if scratch.host_ptr != 0 {
-                    self.api.host_free_pinned(scratch.host_ptr);
-                    scratch.host_ptr = 0;
-                    scratch.host_cap = 0;
-                }
-                if scratch.host_code_ptr != 0 {
-                    self.api.host_free_pinned(scratch.host_code_ptr);
-                    scratch.host_code_ptr = 0;
-                    scratch.host_code_cap = 0;
+            if let Ok(mut state) = self.scratch.lock() {
+                for slot in &mut state.slots {
+                    if !slot.stream.is_null() {
+                        let _ = self.api.stream_synchronize(slot.stream);
+                        self.api.stream_destroy(slot.stream);
+                        slot.stream = core::ptr::null_mut();
+                    }
+                    if slot.lex_ptr != 0 {
+                        self.api.mem_free(slot.lex_ptr);
+                        slot.lex_ptr = 0;
+                        slot.lex_cap = 0;
+                    }
+                    if slot.cg_ptr != 0 {
+                        self.api.mem_free(slot.cg_ptr);
+                        slot.cg_ptr = 0;
+                        slot.cg_cap = 0;
+                    }
+                    if slot.host_ptr != 0 {
+                        self.api.host_free_pinned(slot.host_ptr);
+                        slot.host_ptr = 0;
+                        slot.host_cap = 0;
+                    }
+                    if slot.host_code_ptr != 0 {
+                        self.api.host_free_pinned(slot.host_code_ptr);
+                        slot.host_code_ptr = 0;
+                        slot.host_code_cap = 0;
+                    }
                 }
             }
             self.api.unload_and_destroy(self.ctx, self.module, self.device_index);
@@ -2982,8 +3625,11 @@ impl GpuCompilerPool {
                 .collect()
         });
         let mut contexts = Vec::with_capacity(results.len());
+        let gpu_count = results.len();
         for r in results {
-            contexts.push(r?);
+            let mut ctx = r?;
+            ctx.set_ram_budget_for_pool(gpu_count);
+            contexts.push(ctx);
         }
         Ok(Self { contexts })
     }
@@ -3348,18 +3994,36 @@ mod pool_tests {
         assert!(resolve_pinned_host_enabled(ActiveGpuBackend::Hip, None));
         assert!(!resolve_pinned_host_enabled(ActiveGpuBackend::Cuda, None));
         assert!(!resolve_pinned_host_enabled(ActiveGpuBackend::Hip, Some("0")));
-        assert!(!resolve_pinned_host_enabled(ActiveGpuBackend::Hip, Some("false")));
+        assert!(!resolve_pinned_host_enabled(ActiveGpuBackend::Cuda, Some("false")));
         assert!(resolve_pinned_host_enabled(ActiveGpuBackend::Cuda, Some("1")));
         assert!(resolve_pinned_host_enabled(ActiveGpuBackend::Hip, Some("invalid")));
     }
 
     #[test]
+    fn host_register_and_pipeline_defaults_and_overrides() {
+        assert!(!resolve_host_register_enabled(ActiveGpuBackend::Cuda, None));
+        assert!(!resolve_host_register_enabled(ActiveGpuBackend::Hip, None));
+        assert!(resolve_host_register_enabled(ActiveGpuBackend::Cuda, Some("1")));
+        assert!(resolve_host_register_enabled(ActiveGpuBackend::Hip, Some("1")));
+        assert!(!resolve_host_register_enabled(ActiveGpuBackend::Cuda, Some("invalid")));
+
+        assert!(!resolve_pipeline_enabled(ActiveGpuBackend::Cuda, None));
+        assert!(!resolve_pipeline_enabled(ActiveGpuBackend::Hip, None));
+        assert!(resolve_pipeline_enabled(ActiveGpuBackend::Cuda, Some("1")));
+        assert!(!resolve_pipeline_enabled(ActiveGpuBackend::Cuda, Some("0")));
+        assert!(!resolve_pipeline_enabled(ActiveGpuBackend::Hip, Some("false")));
+    }
+
+    #[test]
     fn e2e_chunk_bytes_defaults_and_overrides() {
-        assert_eq!(resolve_e2e_chunk_bytes(ActiveGpuBackend::Hip, None), 24 * 1024 * 1024);
-        assert_eq!(resolve_e2e_chunk_bytes(ActiveGpuBackend::Cuda, None), 0);
-        assert_eq!(resolve_e2e_chunk_bytes(ActiveGpuBackend::Hip, Some("0")), 0);
-        assert_eq!(resolve_e2e_chunk_bytes(ActiveGpuBackend::Cuda, Some("8")), 8 * 1024 * 1024);
-        assert_eq!(resolve_e2e_chunk_bytes(ActiveGpuBackend::Hip, Some("bad")), 24 * 1024 * 1024);
+        assert_eq!(resolve_e2e_chunk_bytes(ActiveGpuBackend::Hip, 10 * 1024 * 1024, None), 24 * 1024 * 1024);
+        assert_eq!(resolve_e2e_chunk_bytes(ActiveGpuBackend::Cuda, 16 * 1024 * 1024, None), 0);
+        assert_eq!(resolve_e2e_chunk_bytes(ActiveGpuBackend::Cuda, 24 * 1024 * 1024, None), 0);
+        assert_eq!(resolve_e2e_chunk_bytes(ActiveGpuBackend::Cuda, 40 * 1024 * 1024, None), 12 * 1024 * 1024);
+        assert_eq!(resolve_e2e_chunk_bytes(ActiveGpuBackend::Hip, 40 * 1024 * 1024, Some("0")), 0);
+        assert_eq!(resolve_e2e_chunk_bytes(ActiveGpuBackend::Cuda, 40 * 1024 * 1024, Some("8")), 8 * 1024 * 1024);
+        assert_eq!(resolve_e2e_chunk_bytes(ActiveGpuBackend::Hip, 40 * 1024 * 1024, Some("bad")), 24 * 1024 * 1024);
+        assert_eq!(resolve_e2e_chunk_bytes(ActiveGpuBackend::Cuda, 40 * 1024 * 1024, Some("bad")), 12 * 1024 * 1024);
     }
 
     #[test]
