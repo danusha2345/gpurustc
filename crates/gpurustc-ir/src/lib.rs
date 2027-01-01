@@ -140,6 +140,17 @@ pub enum MirOp {
     CmpGeU = 49,    // dst = ((lhs as u64) >= (rhs as u64))
     Fence = 50,     // compiler/hardware memory barrier (never reordered/hoisted/DCE'd)
     BitClear = 51,  // dst = lhs & !rhs (ARM BIC/BICS)
+    Ret2 = 52,      // 64-bit little-endian MCU return pair: (a0/r0 = lhs, a1/r1 = rhs)
+    FAdd32 = 53,    // dst = f32(lhs) + f32(rhs) (IEEE-754 bits in u32 vreg, Thumbv7em VFPv4-SP)
+    FSub32 = 54,    // dst = f32(lhs) - f32(rhs)
+    FMul32 = 55,    // dst = f32(lhs) * f32(rhs)
+    FDiv32 = 56,    // dst = f32(lhs) / f32(rhs)
+    I32ToF32 = 57,  // dst = (lhs as i32) as f32 (bits)
+    F32ToI32 = 58,  // dst = f32(lhs) as i32 (truncating toward zero)
+    FCmpLt32 = 59,  // dst = (f32(lhs) < f32(rhs)) ? 1 : 0 (false on NaN)
+    FParam32 = 60,  // dst = s<imm> (Thumbv7em AAPCS-VFP f32 arg bits)
+    FRet32 = 61,    // s0 = lhs; return (Thumbv7em AAPCS-VFP f32 return bits)
+    MulHiU = 62,    // dst = (((lhs as u64) * (rhs as u64)) >> 32) as u32
 }
 
 /// Optimization level shared by CPU/GPU optimizer and daemon cache keys.
@@ -213,6 +224,40 @@ pub struct MirFuncHeader {
     pub param_count: u16,
     pub reg_count: u16,
     pub flags: u32,
+}
+
+impl MirFuncHeader {
+    /// Encode ABI-guaranteed unsigned narrow parameter width for `param_idx` in `0..4`.
+    /// Stored in `flags` bits `0..8` (2 bits per parameter):
+    /// `0` = full 32-bit / unknown, `1` = `bool` (`0x1`), `2` = `u8` (`0xFF`), `3` = `u16` (`0xFFFF`).
+    #[inline]
+    pub fn set_param_narrow_mask(&mut self, param_idx: usize, mask: u32) {
+        if param_idx >= 4 {
+            return;
+        }
+        let code = match mask {
+            0x1 => 1u32,
+            0xFF => 2u32,
+            0xFFFF => 3u32,
+            _ => 0u32,
+        };
+        let shift = param_idx * 2;
+        self.flags = (self.flags & !(0b11u32 << shift)) | (code << shift);
+    }
+
+    /// Decode ABI-guaranteed unsigned narrow parameter mask for `param_idx` in `0..4`.
+    #[inline]
+    pub const fn param_narrow_mask(&self, param_idx: usize) -> Option<u32> {
+        if param_idx >= 4 {
+            return None;
+        }
+        match (self.flags >> (param_idx * 2)) & 0b11 {
+            1 => Some(0x1),
+            2 => Some(0xFF),
+            3 => Some(0xFFFF),
+            _ => None,
+        }
+    }
 }
 
 /// Flat module ready for single-shot `cuMemcpyHtoD` upload to VRAM.

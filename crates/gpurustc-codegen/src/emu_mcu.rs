@@ -188,19 +188,116 @@ fn sext(val: u32, bits: u32) -> i32 {
     ((val << shift) as i32) >> shift
 }
 
+/// Execute emitted RV32IMAC or Thumb-2/Thumb-1 machine code returning `(r0/a0, r1/a1)` as `u64`.
+/// Supports up to 8 `u32` ABI slots (RV32: `a0..a7`; Thumb: `r0..r3` + stack `[sp+0..]`).
+pub fn emu_exec_u64_slots(
+    res: &CodegenResult,
+    fn_name: &str,
+    slots: &[u32],
+    mmio: &mut MmioBank,
+) -> Result<u64, String> {
+    let idx = res
+        .func_names
+        .iter()
+        .position(|n| n == fn_name)
+        .ok_or_else(|| format!("function '{fn_name}' not found"))?;
+    let meta = res.metas[idx];
+    if meta.status != 0 {
+        return Err(format!("function '{fn_name}' failed codegen with status {}", meta.status));
+    }
+    let entry_pc = CODE_BASE + meta.code_offset;
+    let (lo, hi) = match res.abi {
+        TargetAbi::Riscv32Imac => exec_rv32_slots(&res.code, entry_pc, slots, mmio)?,
+        TargetAbi::Thumbv7em => {
+            let (r0, r1, _) = exec_thumb_full(&res.code, entry_pc, slots, &[], mmio, false)?;
+            (r0, r1)
+        }
+        TargetAbi::Thumbv6m => {
+            let (r0, r1, _) = exec_thumb_full(&res.code, entry_pc, slots, &[], mmio, true)?;
+            (r0, r1)
+        }
+        other => return Err(format!("emu_exec_u64_slots requires MCU TargetAbi (got {other:?})")),
+    };
+    Ok((lo as u64) | ((hi as u64) << 32))
+}
+
+/// Execute emitted `Thumbv7em` VFPv4-SP machine code returning `s0` as `f32`.
+pub fn emu_exec_thumb_f32(
+    res: &CodegenResult,
+    fn_name: &str,
+    int_args: &[u32],
+    f32_args: &[f32],
+    mmio: &mut MmioBank,
+) -> Result<f32, String> {
+    if res.abi != TargetAbi::Thumbv7em {
+        return Err(format!("emu_exec_thumb_f32 requires Thumbv7em (got {:?})", res.abi));
+    }
+    let idx = res
+        .func_names
+        .iter()
+        .position(|n| n == fn_name)
+        .ok_or_else(|| format!("function '{fn_name}' not found"))?;
+    let meta = res.metas[idx];
+    if meta.status != 0 {
+        return Err(format!("function '{fn_name}' failed codegen with status {}", meta.status));
+    }
+    let entry_pc = CODE_BASE + meta.code_offset;
+    let (_, _, s0) = exec_thumb_full(&res.code, entry_pc, int_args, f32_args, mmio, false)?;
+    Ok(s0)
+}
+
+/// Execute emitted `Thumbv7em` VFPv4-SP machine code taking `f32_args` in `s0..` and returning `r0` as `i32`.
+pub fn emu_exec_thumb_f32_to_i32(
+    res: &CodegenResult,
+    fn_name: &str,
+    int_args: &[u32],
+    f32_args: &[f32],
+    mmio: &mut MmioBank,
+) -> Result<i32, String> {
+    if res.abi != TargetAbi::Thumbv7em {
+        return Err(format!(
+            "emu_exec_thumb_f32_to_i32 requires Thumbv7em (got {:?})",
+            res.abi
+        ));
+    }
+    let idx = res
+        .func_names
+        .iter()
+        .position(|n| n == fn_name)
+        .ok_or_else(|| format!("function '{fn_name}' not found"))?;
+    let meta = res.metas[idx];
+    if meta.status != 0 {
+        return Err(format!("function '{fn_name}' failed codegen with status {}", meta.status));
+    }
+    let entry_pc = CODE_BASE + meta.code_offset;
+    let (r0, _, _) = exec_thumb_full(&res.code, entry_pc, int_args, f32_args, mmio, false)?;
+    Ok(r0 as i32)
+}
+
 fn exec_rv32(code: &[u8], entry_pc: u32, args: &[i32], mmio: &mut MmioBank) -> Result<i32, String> {
+    let slots: Vec<u32> = args.iter().map(|&a| a as u32).collect();
+    let (lo, _) = exec_rv32_slots(code, entry_pc, &slots, mmio)?;
+    Ok(lo as i32)
+}
+
+fn exec_rv32_slots(
+    code: &[u8],
+    entry_pc: u32,
+    args: &[u32],
+    mmio: &mut MmioBank,
+) -> Result<(u32, u32), String> {
     let mut mem = EmuMem::new(code, mmio);
     let mut x = [0u32; 32];
     x[1] = SENTINEL_RET;
     x[2] = STACK_TOP;
-    for (i, &a) in args.iter().take(4).enumerate() {
-        x[10 + i] = a as u32;
+    for (i, &a) in args.iter().take(8).enumerate() {
+        x[10 + i] = a;
     }
     let mut pc = entry_pc;
 
     for _ in 0..MAX_STEPS {
         if pc == SENTINEL_RET {
-            return Ok(x[10] as i32);
+            return Ok((x[10], x[11]));
         }
         x[0] = 0;
         let hw = mem.fetch_u16(pc)?;
@@ -388,6 +485,7 @@ fn exec_rv32(code: &[u8], entry_pc: u32, args: &[i32], mmio: &mut MmioBank) -> R
                             (ia / ib) as u32
                         }
                     }
+                    (0x01, 3) => (((a as u64) * (b as u64)) >> 32) as u32, // mulhu
                     (0x01, 5) => {
                         if b == 0 { u32::MAX } else { a / b }
                     }
@@ -515,7 +613,7 @@ fn exec_rv32(code: &[u8], entry_pc: u32, args: &[i32], mmio: &mut MmioBank) -> R
     Err("RV32 emulator step limit exceeded".into())
 }
 
-#[derive(Default)]
+#[derive(Default, Clone, Copy)]
 struct Apsr {
     n: bool,
     z: bool,
@@ -546,6 +644,8 @@ impl Apsr {
             0x1 => !self.z,
             0x2 => self.c,
             0x3 => !self.c,
+            0x4 => self.n,
+            0x5 => !self.n,
             0x8 => self.c && !self.z,
             0x9 => !self.c || self.z,
             0xA => self.n == self.v,
@@ -565,12 +665,32 @@ fn exec_thumbv7m(
     mmio: &mut MmioBank,
     strict_v6m: bool,
 ) -> Result<i32, String> {
+    let slots: Vec<u32> = args.iter().map(|&a| a as u32).collect();
+    let (r0, _, _) = exec_thumb_full(code, entry_pc, &slots, &[], mmio, strict_v6m)?;
+    Ok(r0 as i32)
+}
+
+fn exec_thumb_full(
+    code: &[u8],
+    entry_pc: u32,
+    args: &[u32],
+    f32_args: &[f32],
+    mmio: &mut MmioBank,
+    strict_v6m: bool,
+) -> Result<(u32, u32, f32), String> {
     let mut mem = EmuMem::new(code, mmio);
     let mut r = [0u32; 16];
-    r[13] = STACK_TOP;
+    let mut s = [0.0f32; 16];
+    r[13] = STACK_TOP - 64; // leave room for caller stack args at [sp + 0..]
     r[14] = SENTINEL_RET | 1;
     for (i, &a) in args.iter().take(4).enumerate() {
-        r[i] = a as u32;
+        r[i] = a;
+    }
+    for (i, &a) in args.iter().skip(4).take(8).enumerate() {
+        mem.store_u32(r[13] + (i as u32) * 4, a);
+    }
+    for (i, &fv) in f32_args.iter().take(16).enumerate() {
+        s[i] = fv;
     }
     let mut apsr = Apsr::default();
     let mut pc = entry_pc & !1;
@@ -578,19 +698,24 @@ fn exec_thumbv7m(
 
     for _ in 0..MAX_STEPS {
         if pc == SENTINEL_RET {
-            return Ok(r[0] as i32);
+            return Ok((r[0], r[1], s[0]));
         }
-        let cond_exec = if !it_queue.is_empty() {
+        let in_it = !it_queue.is_empty();
+        let cond_exec = if in_it {
             apsr.cond_passes(it_queue.remove(0))
         } else {
             true
         };
+        let apsr_before = apsr;
 
         let hw1 = mem.fetch_u16(pc)?;
         let is_t32 = matches!(hw1 >> 11, 0b11101 | 0b11110 | 0b11111);
 
         if !is_t32 {
             let next_pc = pc + 2;
+            let is_cmp16 = (hw1 & 0xFFC0) == 0x4280
+                || (hw1 & 0xF800) == 0x2800
+                || (hw1 & 0xFF00) == 0x4500;
             if !cond_exec {
                 pc = next_pc;
                 continue;
@@ -938,6 +1063,10 @@ fn exec_thumbv7m(
             } else {
                 return Err(format!("unsupported Thumb-16 insn 0x{hw1:04x} at pc=0x{pc:08x}"));
             }
+            if in_it && !is_cmp16 {
+                // ARMv7-M A7.3: 16-bit non-compare ALU instructions inside IT do not update APSR.
+                apsr = apsr_before;
+            }
             continue;
         }
 
@@ -1112,6 +1241,75 @@ fn exec_thumbv7m(
                 let off = sext(raw, 21);
                 next_pc = (pc + 4).wrapping_add(off as u32);
             }
+        } else if (hw1 & 0xFFF0) == 0xFBA0 {
+            // umull rd_lo, rd_hi, rn, rm
+            let rd_lo = ((hw2 >> 12) & 0xF) as usize;
+            let prod = (r[rn] as u64).wrapping_mul(r[rm] as u64);
+            r[rd_lo] = prod as u32;
+            r[rd] = (prod >> 32) as u32;
+        } else if (hw1 & 0xFFF0) == 0xEE00 && (hw2 & 0x0F7F) == 0x0A10 {
+            // vmov s<sn>, rt
+            let rt = ((hw2 >> 12) & 0xF) as usize;
+            let sn = (((hw1 & 0xF) << 1) | ((hw2 >> 7) & 1)) as usize;
+            if sn < 16 {
+                s[sn] = f32::from_bits(r[rt]);
+            }
+        } else if (hw1 & 0xFFF0) == 0xEE10 && (hw2 & 0x0F7F) == 0x0A10 {
+            // vmov rt, s<sn>
+            let rt = ((hw2 >> 12) & 0xF) as usize;
+            let sn = (((hw1 & 0xF) << 1) | ((hw2 >> 7) & 1)) as usize;
+            if sn < 16 {
+                r[rt] = s[sn].to_bits();
+            }
+        } else if hw1 == 0xEE30 && hw2 == 0x0A20 {
+            s[0] = s[0] + s[1];
+        } else if hw1 == 0xEE30 && hw2 == 0x0A60 {
+            s[0] = s[0] - s[1];
+        } else if hw1 == 0xEE20 && hw2 == 0x0A20 {
+            s[0] = s[0] * s[1];
+        } else if hw1 == 0xEE80 && hw2 == 0x0A20 {
+            s[0] = s[0] / s[1];
+        } else if hw1 == 0xEEB8 && hw2 == 0x0AC0 {
+            s[0] = f32::from_bits(((s[0].to_bits() as i32) as f32).to_bits());
+        } else if hw1 == 0xEEBD && hw2 == 0x0AC0 {
+            let fv = s[0];
+            let iv = if fv.is_nan() {
+                0i32
+            } else if fv >= i32::MAX as f32 {
+                i32::MAX
+            } else if fv <= i32::MIN as f32 {
+                i32::MIN
+            } else {
+                fv as i32
+            };
+            s[0] = f32::from_bits(iv as u32);
+        } else if hw1 == 0xEEB4 && hw2 == 0x0A60 {
+            // vcmp.f32 s0, s1
+            let a = s[0];
+            let b = s[1];
+            if a.is_nan() || b.is_nan() {
+                apsr.n = false;
+                apsr.z = false;
+                apsr.c = true;
+                apsr.v = true;
+            } else if a == b {
+                apsr.n = false;
+                apsr.z = true;
+                apsr.c = true;
+                apsr.v = false;
+            } else if a < b {
+                apsr.n = true;
+                apsr.z = false;
+                apsr.c = false;
+                apsr.v = false;
+            } else {
+                apsr.n = false;
+                apsr.z = false;
+                apsr.c = true;
+                apsr.v = false;
+            }
+        } else if hw1 == 0xEEF1 && hw2 == 0xFA10 {
+            // vmrs APSR_nzcv, FPSCR
         } else if (hw1 & 0xF800) == 0xF000 && ((hw2 & 0xD000) == 0x9000 || (hw2 & 0xD000) == 0xD000) {
             // T4 B.W / T1 BL
             let is_link = (hw2 & 0x4000) != 0;

@@ -332,7 +332,7 @@ pub fn has_unsupported_64bit_on_mcu(insts: &[MirInst]) -> bool {
     for inst in insts {
         let writes = !matches!(
             inst.op,
-            0 | 20 | 21 | 22 | 23 | 25 | 28 | 30 | 32 | 43 | 50
+            0 | 20 | 21 | 22 | 23 | 25 | 28 | 30 | 32 | 43 | 50 | 52 | 61
         );
         if writes && (inst.dst as usize) < max_r {
             let d = inst.dst as usize;
@@ -352,7 +352,9 @@ pub fn has_unsupported_64bit_on_mcu(insts: &[MirInst]) -> bool {
                 || x == MirOp::Jmp as u16
                 || x == MirOp::BrIfZero as u16
                 || x == MirOp::Call as u16
-                || x == MirOp::Ret as u16 =>
+                || x == MirOp::Ret as u16
+                || x == MirOp::Ret2 as u16
+                || x == MirOp::FRet32 as u16 =>
             {
                 cval.fill(None);
             }
@@ -493,12 +495,16 @@ impl RvRegAlloc {
                     bump(&mut reg_uses, &mut reg_score, inst.lhs, w);
                     bump(&mut reg_uses, &mut reg_score, inst.rhs, w);
                 }
-                3..=12 | 14..=19 | 40 | 44..=49 => {
+                3..=12 | 14..=19 | 40 | 44..=49 | 62 => {
                     bump(&mut reg_uses, &mut reg_score, inst.dst, w);
                     bump(&mut reg_uses, &mut reg_score, inst.lhs, w);
                     bump(&mut reg_uses, &mut reg_score, inst.rhs, w);
                 }
                 22 | 23 => bump(&mut reg_uses, &mut reg_score, inst.lhs, w),
+                52 => {
+                    bump(&mut reg_uses, &mut reg_score, inst.lhs, w);
+                    bump(&mut reg_uses, &mut reg_score, inst.rhs, w);
+                }
                 24 => bump(&mut reg_uses, &mut reg_score, inst.dst, w),
                 25 => {
                     has_call = true;
@@ -539,8 +545,9 @@ impl RvRegAlloc {
         }
 
         let leaf_rvc_mode = !has_call && used_vregs <= 12 && (func.reg_count as usize) <= MCU_MAX_REGS;
+        let has_param_4_7 = insts.iter().any(|ins| ins.op == MirOp::Param as u16 && ins.imm >= 4);
         if leaf_rvc_mode {
-            // Keep entry-block Params in-place in a0..a3 (x10..x13, inside RVC-prime x8..x15 -> 0 moves!)
+            // Keep entry-block Params in-place in a0..a7 (x10..x17, a0..a5 are RVC-prime -> 0 moves!)
             for inst in insts {
                 if inst.op == MirOp::Label as u16
                     || inst.op == MirOp::Jmp as u16
@@ -549,7 +556,7 @@ impl RvRegAlloc {
                 {
                     break;
                 }
-                if inst.op == MirOp::Param as u16 && (0..=3).contains(&inst.imm) {
+                if inst.op == MirOp::Param as u16 && (0..=7).contains(&inst.imm) {
                     let d = inst.dst as usize;
                     let p = 10 + inst.imm as usize;
                     if d < MCU_MAX_REGS && vreg_phys[d] == -1 && !phys_taken[p] {
@@ -570,7 +577,12 @@ impl RvRegAlloc {
                 pool_len += 1;
             }
         } else if !has_call {
-            for r in [28u8, 29, 30, 31, 14, 15, 16, 17] {
+            let early: &[u8] = if has_param_4_7 {
+                &[28u8, 29, 30, 31]
+            } else {
+                &[28u8, 29, 30, 31, 14, 15, 16, 17]
+            };
+            for &r in early {
                 pool[pool_len] = r;
                 pool_len += 1;
             }
@@ -700,10 +712,14 @@ pub fn emit_function_riscv32_with_relocs(
     func: &MirFuncHeader,
     insts: &[MirInst],
 ) -> Result<(Vec<u8>, Vec<CallReloc>), (u32, String)> {
-    if has_unsupported_64bit_on_mcu(insts) {
+    if has_unsupported_64bit_on_mcu(insts)
+        || insts
+            .iter()
+            .any(|i| i.op >= MirOp::FAdd32 as u16 && i.op <= MirOp::FRet32 as u16)
+    {
         return Err((
             CODEGEN_STATUS_UNSUPPORTED_64BIT_ON_MCU,
-            "function requires 64-bit integer/float or shift >= 32 on RV32IMAC".into(),
+            "function requires 64-bit integer/float, VFP f32, or shift >= 32 on RV32IMAC".into(),
         ));
     }
 
@@ -757,17 +773,17 @@ pub fn emit_function_riscv32_with_relocs(
                 emit_u32(&mut out, 0x0330_000F);
             }
             x if x == MirOp::Param as u16 => {
-                if !(0..=3).contains(&inst.imm) {
-                    return Err((3, format!("param index {} exceeds 4 register args", inst.imm)));
+                if !(0..=7).contains(&inst.imm) {
+                    return Err((3, format!("param index {} exceeds 8 register args", inst.imm)));
                 }
-                let src_reg = 10u8 + inst.imm as u8; // a0..a3
+                let src_reg = 10u8 + inst.imm as u8; // a0..a7
                 ra.store_from(&mut out, inst.dst, src_reg);
             }
             x if x == MirOp::Arg as u16 => {
-                if !(0..=3).contains(&inst.imm) {
-                    return Err((3, format!("arg index {} exceeds 4 register args", inst.imm)));
+                if !(0..=7).contains(&inst.imm) {
+                    return Err((3, format!("arg index {} exceeds 8 register args", inst.imm)));
                 }
-                let dst_reg = 10u8 + inst.imm as u8; // a0..a3
+                let dst_reg = 10u8 + inst.imm as u8; // a0..a7
                 ra.load_into(&mut out, dst_reg, inst.lhs);
             }
             x if x == MirOp::Call as u16 => {
@@ -1225,6 +1241,15 @@ pub fn emit_function_riscv32_with_relocs(
                 emit_u32(&mut out, encode_b(0, l, X_ZERO, 0));
                 b_fixups.push((patch, lbl, 0, l, X_ZERO));
             }
+            x if x == MirOp::MulHiU as u16 => {
+                let d = ra.dst_reg(inst.dst);
+                let l = ra.resolve_read(&mut out, X_T0, inst.lhs);
+                let r = ra.resolve_read(&mut out, X_T1, inst.rhs);
+                emit_r(&mut out, 0x01, r, l, 3, d); // mulhu rd, rl, rr
+                if ra.phys(inst.dst) < 0 {
+                    emit_sw_sp(&mut out, d, ra.spill_disp(inst.dst));
+                }
+            }
             x if x == MirOp::Ret as u16 => {
                 ra.load_into(&mut out, 10, inst.lhs); // a0
                 if ra.frame_size > 0 {
@@ -1235,6 +1260,29 @@ pub fn emit_function_riscv32_with_relocs(
                     emit_addi(&mut out, X_SP, X_SP, ra.frame_size);
                 }
                 // c.ret (c.jr ra)
+                emit_u16(&mut out, 0x8082);
+            }
+            x if x == MirOp::Ret2 as u16 => {
+                let pl = ra.phys(inst.lhs);
+                let pr = ra.phys(inst.rhs);
+                if pr == 10 && pl == 11 {
+                    emit_mv(&mut out, X_T0, 10);
+                    emit_mv(&mut out, 10, 11);
+                    emit_mv(&mut out, 11, X_T0);
+                } else if pr == 10 {
+                    ra.load_into(&mut out, 11, inst.rhs);
+                    ra.load_into(&mut out, 10, inst.lhs);
+                } else {
+                    ra.load_into(&mut out, 10, inst.lhs);
+                    ra.load_into(&mut out, 11, inst.rhs);
+                }
+                if ra.frame_size > 0 {
+                    for i in 0..ra.n_saved {
+                        let off = ra.frame_size - ((i as i32 + 1) * 4);
+                        emit_lw_sp(&mut out, ra.saved_regs[i], off);
+                    }
+                    emit_addi(&mut out, X_SP, X_SP, ra.frame_size);
+                }
                 emit_u16(&mut out, 0x8082);
             }
             other => return Err((6, format!("unsupported MirOp {other} on RV32IMAC"))),

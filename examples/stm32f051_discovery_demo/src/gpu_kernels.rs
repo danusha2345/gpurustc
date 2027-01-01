@@ -133,3 +133,22 @@ pub extern "C" fn gpu_crc32_rs(poly: u32, reflect: bool, mut value: u32) -> u32 
     }
     value
 }
+
+#[unsafe(no_mangle)]
+pub extern "C" fn gpu_crc64_rs(poly: u64, reflect: bool, mut value: u64) -> u64 {
+    if reflect {
+        let mut i = 0;
+        while i < 8 {
+            value = (value >> 1) ^ ((value & 1) * poly);
+            i += 1;
+        }
+    } else {
+        value <<= 56;
+        let mut i = 0;
+        while i < 8 {
+            value = (value << 1) ^ (((value >> 63) & 1) * poly);
+            i += 1;
+        }
+    }
+    value
+}

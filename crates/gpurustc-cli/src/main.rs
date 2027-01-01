@@ -1986,7 +1986,7 @@ fn main() {
             });
 
             let t_parse = Instant::now();
-            let (mut module, _report) = mir_import::parse_rustc_mir_for_abi(&mir_text, abi.is_mcu())
+            let (mut module, _report) = mir_import::parse_rustc_mir_for_target(&mir_text, abi)
                 .unwrap_or_else(|e| {
                     eprintln!("MIR PARSE ERROR: {e}");
                     std::process::exit(1);

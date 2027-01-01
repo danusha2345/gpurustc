@@ -1043,7 +1043,7 @@ fn try_offload_mir(rustc_path: &str, rustc_args: &[String]) {
         .unwrap_or_else(TargetAbi::host_default);
     let backend = std::env::var("GPURUSTC_BACKEND").unwrap_or_else(|_| "auto".to_string());
     let t_parse = Instant::now();
-    let mut module = match mir_import::parse_rustc_mir_for_abi(&mir_text, abi.is_mcu()) {
+    let mut module = match mir_import::parse_rustc_mir_for_target(&mir_text, abi) {
         Ok((m, _)) if !m.funcs.is_empty() => m,
         _ => {
             let parse_ms = t_parse.elapsed().as_secs_f64() * 1000.0;

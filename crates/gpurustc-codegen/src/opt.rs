@@ -5,13 +5,23 @@
 //! exact MMIO/division safety (never hoisting `Load*`, `Store*`, `Call`,
 //! `Div`, or `Rem` out of loops).
 
-use gpurustc_ir::{MirInst, MirModule, MirOp, OptLevel, TargetAbi};
+use gpurustc_ir::{MirFuncHeader, MirInst, MirModule, MirOp, OptLevel, TargetAbi};
 
 use crate::{MAX_LABELS, MAX_TRACKED_REGS};
 
 const DEFAULT_INLINE_MAX_INSTS: usize = 24;
 const DEFAULT_OS_INLINE_MAX_INSTS: usize = 4;
 const CSE_TABLE_CAP: usize = 64;
+
+#[inline]
+fn is_ret_op(op: u16) -> bool {
+    op == MirOp::Ret as u16 || op == MirOp::Ret2 as u16 || op == MirOp::FRet32 as u16
+}
+
+#[inline]
+fn is_param_op(op: u16) -> bool {
+    op == MirOp::Param as u16 || op == MirOp::FParam32 as u16
+}
 
 fn inline_max_insts() -> usize {
     match std::env::var("GPURUSTC_INLINE_MAX_INSTS") {
@@ -33,6 +43,8 @@ fn is_pure_op(op: u16) -> bool {
         || op == MirOp::Rotr32 as u16
         || (op >= MirOp::CmpLtU as u16 && op <= MirOp::CmpGeU as u16)
         || op == MirOp::BitClear as u16
+        || (op >= MirOp::FAdd32 as u16 && op <= MirOp::FCmpLt32 as u16)
+        || op == MirOp::MulHiU as u16
 }
 
 #[inline]
@@ -44,6 +56,7 @@ fn is_commutative(op: u16) -> bool {
         || op == MirOp::BitXor as u16
         || op == MirOp::CmpEq as u16
         || op == MirOp::CmpNe as u16
+        || op == MirOp::MulHiU as u16
 }
 
 #[inline]
@@ -56,6 +69,7 @@ fn is_cse_eligible(op: u16) -> bool {
         || op == MirOp::Rotr32 as u16
         || (op >= MirOp::CmpLtU as u16 && op <= MirOp::CmpGeU as u16)
         || op == MirOp::BitClear as u16
+        || op == MirOp::MulHiU as u16
 }
 
 #[inline]
@@ -66,7 +80,7 @@ fn writes_dst(op: u16) -> bool {
             || x == MirOp::Label as u16
             || x == MirOp::Jmp as u16
             || x == MirOp::BrIfZero as u16
-            || x == MirOp::Ret as u16
+            || is_ret_op(x)
             || x == MirOp::Arg as u16
             || x == MirOp::Store64 as u16
             || x == MirOp::Store8 as u16
@@ -82,26 +96,33 @@ fn for_each_read_reg(inst: &MirInst, mut f: impl FnMut(u16)) {
         || op == MirOp::Neg as u16
         || op == MirOp::BrIfZero as u16
         || op == MirOp::Ret as u16
+        || op == MirOp::FRet32 as u16
         || op == MirOp::Arg as u16
         || op == MirOp::Load8 as u16
         || op == MirOp::Load16 as u16
         || op == MirOp::Load32 as u16
         || op == MirOp::I64ToF64 as u16
         || op == MirOp::F64ToI64 as u16
+        || op == MirOp::I32ToF32 as u16
+        || op == MirOp::F32ToI32 as u16
         || op == MirOp::Rotr32 as u16
     {
         f(inst.lhs);
     } else if (op >= MirOp::Add as u16 && op <= MirOp::Shr as u16)
         || (op >= MirOp::CmpEq as u16 && op <= MirOp::CmpGe as u16)
+        || op == MirOp::Ret2 as u16
         || op == MirOp::Load64 as u16
         || op == MirOp::Store8 as u16
         || op == MirOp::Store16 as u16
         || op == MirOp::Store32 as u16
         || (op >= MirOp::FAdd64 as u16 && op <= MirOp::FDiv64 as u16)
         || op == MirOp::FCmpLt64 as u16
+        || (op >= MirOp::FAdd32 as u16 && op <= MirOp::FDiv32 as u16)
+        || op == MirOp::FCmpLt32 as u16
         || op == MirOp::ShrU as u16
         || (op >= MirOp::DivU as u16 && op <= MirOp::CmpGeU as u16)
         || op == MirOp::BitClear as u16
+        || op == MirOp::MulHiU as u16
     {
         f(inst.lhs);
         f(inst.rhs);
@@ -118,26 +139,33 @@ fn remap_read_regs(inst: &mut MirInst, mut f: impl FnMut(u16) -> u16) {
         || op == MirOp::Neg as u16
         || op == MirOp::BrIfZero as u16
         || op == MirOp::Ret as u16
+        || op == MirOp::FRet32 as u16
         || op == MirOp::Arg as u16
         || op == MirOp::Load8 as u16
         || op == MirOp::Load16 as u16
         || op == MirOp::Load32 as u16
         || op == MirOp::I64ToF64 as u16
         || op == MirOp::F64ToI64 as u16
+        || op == MirOp::I32ToF32 as u16
+        || op == MirOp::F32ToI32 as u16
         || op == MirOp::Rotr32 as u16
     {
         inst.lhs = f(inst.lhs);
     } else if (op >= MirOp::Add as u16 && op <= MirOp::Shr as u16)
         || (op >= MirOp::CmpEq as u16 && op <= MirOp::CmpGe as u16)
+        || op == MirOp::Ret2 as u16
         || op == MirOp::Load64 as u16
         || op == MirOp::Store8 as u16
         || op == MirOp::Store16 as u16
         || op == MirOp::Store32 as u16
         || (op >= MirOp::FAdd64 as u16 && op <= MirOp::FDiv64 as u16)
         || op == MirOp::FCmpLt64 as u16
+        || (op >= MirOp::FAdd32 as u16 && op <= MirOp::FDiv32 as u16)
+        || op == MirOp::FCmpLt32 as u16
         || op == MirOp::ShrU as u16
         || (op >= MirOp::DivU as u16 && op <= MirOp::CmpGeU as u16)
         || op == MirOp::BitClear as u16
+        || op == MirOp::MulHiU as u16
     {
         inst.lhs = f(inst.lhs);
         inst.rhs = f(inst.rhs);
@@ -240,7 +268,7 @@ pub fn strip_64bit_norm_for_mcu_abi(module: &mut MirModule, abi: TargetAbi) {
                 x if x == MirOp::Label as u16
                     || x == MirOp::Jmp as u16
                     || x == MirOp::BrIfZero as u16
-                    || x == MirOp::Ret as u16
+                    || is_ret_op(x)
                     || x == MirOp::Call as u16 =>
                 {
                     cval.fill(None);
@@ -311,10 +339,11 @@ pub fn strip_64bit_norm_for_mcu_abi(module: &mut MirModule, abi: TargetAbi) {
         // Propagate copies, re-fold, and run universal MCU size/register passes.
         fi = opt_local_pass(&fi, &mut next_reg, true);
         fold_bool_norm_branches(&mut fi, next_reg);
-        simplify_mcu_known_bits(&mut fi, next_reg, func.param_count);
+        simplify_mcu_known_bits(&mut fi, next_reg, func.param_count, func.flags);
         eliminate_dead_code(&mut fi, next_reg);
         coalesce_dead_copies(&mut fi, next_reg);
         fold_mcu_signbit_mul(&mut fi, next_reg);
+        fold_mcu_lsb_mul(&mut fi, &mut next_reg);
         normalize_counted_loops(&mut fi, &mut next_reg);
         hoist_diamond_common_prefix(&mut fi);
         recognize_mcu_rotr32(&mut fi, next_reg);
@@ -323,6 +352,8 @@ pub fn strip_64bit_norm_for_mcu_abi(module: &mut MirModule, abi: TargetAbi) {
         }
         fold_signed_range_checks(&mut fi, &mut next_reg, is_thumb);
         fold_leaf_tail_returns(&mut fi, is_thumb);
+        sink_pure_def_past_last_read(&mut fi, next_reg);
+        split_multi_use_foldable_consts(&mut fi, &mut next_reg, is_thumb, is_v6m);
         sink_single_use_consts(&mut fi, next_reg, is_thumb, is_v6m);
         hoist_loop_large_consts(&mut fi, next_reg, is_thumb, is_v6m);
         eliminate_dead_code(&mut fi, next_reg);
@@ -434,7 +465,17 @@ fn inline_small_leaf_functions(module: &mut MirModule, max_insts: usize) {
         let e = s.saturating_add(f.inst_count as usize).min(orig_insts.len());
         let body = &orig_insts[s..e];
         let has_call = body.iter().any(|i| i.op == MirOp::Call as u16);
-        if !has_call && f.inst_count > 0 && (f.inst_count as usize) <= max_insts && f.param_count <= 4 {
+        let has_multi_or_vfp_abi = body.iter().any(|i| {
+            i.op == MirOp::Ret2 as u16
+                || i.op == MirOp::FRet32 as u16
+                || i.op == MirOp::FParam32 as u16
+        });
+        if !has_call
+            && !has_multi_or_vfp_abi
+            && f.inst_count > 0
+            && (f.inst_count as usize) <= max_insts
+            && f.param_count <= 4
+        {
             eligible[idx] = true;
         }
     }
@@ -707,7 +748,7 @@ fn opt_local_pass(src_slice: &[MirInst], next_reg: &mut usize, enable_o2: bool) 
 
         // Block barriers that read operands before resetting state
         if op == MirOp::BrIfZero as u16
-            || op == MirOp::Ret as u16
+            || is_ret_op(op)
             || op == MirOp::Call as u16
             || op == MirOp::Store64 as u16
             || op == MirOp::Store8 as u16
@@ -724,7 +765,7 @@ fn opt_local_pass(src_slice: &[MirInst], next_reg: &mut usize, enable_o2: bool) 
             func_insts.push(inst);
             continue;
         }
-        if op == MirOp::Param as u16
+        if is_param_op(op)
             || op == MirOp::Load64 as u16
             || op == MirOp::Load8 as u16
             || op == MirOp::Load16 as u16
@@ -1206,7 +1247,7 @@ fn simplify_cfg(insts: &mut Vec<MirInst>) {
             *inst = MirInst::new(MirOp::Nop, 0, 0, 0, 0);
             continue;
         }
-        if inst.op == MirOp::Jmp as u16 || inst.op == MirOp::Ret as u16 {
+        if inst.op == MirOp::Jmp as u16 || is_ret_op(inst.op) {
             reachable = false;
         }
     }
@@ -1361,7 +1402,7 @@ fn recognize_rotr32(insts: &mut [MirInst]) {
         if op == MirOp::Label as u16
             || op == MirOp::Jmp as u16
             || op == MirOp::BrIfZero as u16
-            || op == MirOp::Ret as u16
+            || is_ret_op(op)
             || op == MirOp::Call as u16
             || op == MirOp::Store64 as u16
             || op == MirOp::Store8 as u16
@@ -1564,7 +1605,7 @@ fn hoist_loop_invariants(insts: &mut Vec<MirInst>, next_reg: usize) {
             if op == MirOp::Label as u16
                 || op == MirOp::BrIfZero as u16
                 || op == MirOp::Jmp as u16
-                || op == MirOp::Ret as u16
+                || is_ret_op(op)
             {
                 loop_header_end = k;
                 break;
@@ -1688,7 +1729,7 @@ fn coalesce_dead_copies(func_insts: &mut Vec<MirInst>, next_reg: usize) {
         let cur = func_insts[k];
         let nxt = func_insts[k + 1];
         if writes_dst(cur.op)
-            && cur.op != MirOp::Param as u16
+            && !is_param_op(cur.op)
             && cur.op != MirOp::ConstI64 as u16
             && nxt.op == MirOp::Copy as u16
         {
@@ -1716,7 +1757,7 @@ fn coalesce_dead_copies(func_insts: &mut Vec<MirInst>, next_reg: usize) {
                         || mi.op == MirOp::Jmp as u16
                         || mi.op == MirOp::BrIfZero as u16
                         || mi.op == MirOp::Call as u16
-                        || mi.op == MirOp::Ret as u16
+                        || is_ret_op(mi.op)
                     {
                         break;
                     }
@@ -1968,7 +2009,7 @@ fn normalize_counted_loops(insts: &mut Vec<MirInst>, next_reg: &mut usize) {
                     || mi.op == MirOp::Jmp as u16
                     || mi.op == MirOp::BrIfZero as u16
                     || mi.op == MirOp::Call as u16
-                    || mi.op == MirOp::Ret as u16
+                    || is_ret_op(mi.op)
                 {
                     break;
                 }
@@ -2096,7 +2137,7 @@ fn normalize_counted_loops(insts: &mut Vec<MirInst>, next_reg: &mut usize) {
                 if mi.op == MirOp::Label as u16
                     || mi.op == MirOp::Jmp as u16
                     || mi.op == MirOp::Call as u16
-                    || mi.op == MirOp::Ret as u16
+                    || is_ret_op(mi.op)
                 {
                     break;
                 }
@@ -2137,7 +2178,7 @@ fn normalize_counted_loops(insts: &mut Vec<MirInst>, next_reg: &mut usize) {
                             if mi.op == MirOp::Label as u16
                                 || mi.op == MirOp::Jmp as u16
                                 || mi.op == MirOp::Call as u16
-                                || mi.op == MirOp::Ret as u16
+                                || is_ret_op(mi.op)
                             {
                                 break;
                             }
@@ -2262,7 +2303,7 @@ fn hoist_diamond_common_prefix(insts: &mut Vec<MirInst>) {
         is_pure_op(op)
             && op != MirOp::ConstI64 as u16
             && op != MirOp::Copy as u16
-            && op != MirOp::Param as u16
+            && !is_param_op(op)
     };
 
     let mut br = 0usize;
@@ -2477,7 +2518,7 @@ fn recognize_mcu_bitclear(insts: &mut [MirInst], next_reg: usize) {
         if op == MirOp::Label as u16
             || op == MirOp::Jmp as u16
             || op == MirOp::BrIfZero as u16
-            || op == MirOp::Ret as u16
+            || is_ret_op(op)
             || op == MirOp::Call as u16
         {
             const_neg1.fill(false);
@@ -2552,7 +2593,7 @@ fn recognize_mcu_rotr32(insts: &mut [MirInst], next_reg: usize) {
         if op == MirOp::Label as u16
             || op == MirOp::Jmp as u16
             || op == MirOp::BrIfZero as u16
-            || op == MirOp::Ret as u16
+            || is_ret_op(op)
             || op == MirOp::Call as u16
         {
             track.fill(Track::None);
@@ -3005,7 +3046,7 @@ fn fold_bool_norm_branches(insts: &mut [MirInst], next_reg: usize) {
             x if x == MirOp::Nop as u16 => continue,
             x if x == MirOp::Label as u16
                 || x == MirOp::Jmp as u16
-                || x == MirOp::Ret as u16
+                || is_ret_op(x)
                 || x == MirOp::Call as u16 =>
             {
                 cval.fill(None);
@@ -3037,7 +3078,7 @@ fn fold_bool_norm_branches(insts: &mut [MirInst], next_reg: usize) {
                                 let nk = insts[k];
                                 if nk.op == MirOp::Label as u16
                                     || nk.op == MirOp::Jmp as u16
-                                    || nk.op == MirOp::Ret as u16
+                                    || is_ret_op(nk.op)
                                 {
                                     break;
                                 }
@@ -3059,7 +3100,7 @@ fn fold_bool_norm_branches(insts: &mut [MirInst], next_reg: usize) {
                                 }
                                 if nk.op == MirOp::Label as u16
                                     || nk.op == MirOp::Jmp as u16
-                                    || nk.op == MirOp::Ret as u16
+                                    || is_ret_op(nk.op)
                                 {
                                     break;
                                 }
@@ -3100,11 +3141,24 @@ fn fold_bool_norm_branches(insts: &mut [MirInst], next_reg: usize) {
 /// Tracks entry-block self-masks (`p = p & mask`) without removing them, then
 /// computes a sound 32-bit upper-bound mask per virtual register via fixed-point
 /// union and folds `x & mask` to `Copy(x)` when `(known_bits[x] & !mask) == 0`.
-fn simplify_mcu_known_bits(insts: &mut [MirInst], next_reg: usize, param_count: u16) {
+fn simplify_mcu_known_bits(
+    insts: &mut [MirInst],
+    next_reg: usize,
+    param_count: u16,
+    func_flags: u32,
+) {
     let max_r = max_reg_in(insts, param_count).max(next_reg);
     if max_r == 0 || insts.is_empty() {
         return;
     }
+
+    let hdr = MirFuncHeader {
+        inst_offset: 0,
+        inst_count: 0,
+        param_count,
+        reg_count: 0,
+        flags: func_flags,
+    };
 
     let mut def_count = vec![0u32; max_r];
     let mut single_const = vec![None::<i64>; max_r];
@@ -3120,9 +3174,9 @@ fn simplify_mcu_known_bits(insts: &mut [MirInst], next_reg: usize, param_count: 
         }
     }
 
-    // Detect entry-block self-masks (`p = BitAnd(p, const_mask)`) before any branch/label/read of `p`.
     let mut entry_mask_idx = vec![None::<usize>; max_r];
     let mut entry_mask_val = vec![0xFFFF_FFFFu32; max_r];
+    let mut abi_param_mask = vec![None::<u32>; max_r];
     let mut read_before = vec![false; max_r];
     let mut entry_cval = vec![None::<i64>; max_r];
     let mut is_param_reg = vec![false; max_r];
@@ -3137,11 +3191,21 @@ fn simplify_mcu_known_bits(insts: &mut [MirInst], next_reg: usize, param_count: 
             || inst.op == MirOp::Jmp as u16
             || inst.op == MirOp::BrIfZero as u16
             || inst.op == MirOp::Call as u16
-            || inst.op == MirOp::Ret as u16
+            || is_ret_op(inst.op)
         {
             break;
         }
         if inst.op == MirOp::Param as u16 && (inst.dst as usize) < max_r {
+            let d = inst.dst as usize;
+            is_param_reg[d] = true;
+            if (0..4).contains(&inst.imm) {
+                if let Some(m) = hdr.param_narrow_mask(inst.imm as usize) {
+                    abi_param_mask[d] = Some(m);
+                }
+            }
+            continue;
+        }
+        if inst.op == MirOp::FParam32 as u16 && (inst.dst as usize) < max_r {
             is_param_reg[inst.dst as usize] = true;
             continue;
         }
@@ -3191,7 +3255,9 @@ fn simplify_mcu_known_bits(insts: &mut [MirInst], next_reg: usize, param_count: 
     let mut protected_idx = vec![false; insts.len()];
     let mut reg_mask = vec![0u32; max_r];
     for r in 0..max_r {
-        if let Some(idx) = entry_mask_idx[r] {
+        if let Some(m) = abi_param_mask[r] {
+            reg_mask[r] = m;
+        } else if let Some(idx) = entry_mask_idx[r] {
             protected_idx[idx] = true;
             reg_mask[r] = entry_mask_val[r];
         } else if is_param_reg[r] {
@@ -3212,7 +3278,7 @@ fn simplify_mcu_known_bits(insts: &mut [MirInst], next_reg: usize, param_count: 
                 || inst.op == MirOp::Jmp as u16
                 || inst.op == MirOp::BrIfZero as u16
                 || inst.op == MirOp::Call as u16
-                || inst.op == MirOp::Ret as u16
+                || is_ret_op(inst.op)
             {
                 cval.fill(None);
                 continue;
@@ -3240,9 +3306,13 @@ fn simplify_mcu_known_bits(insts: &mut [MirInst], next_reg: usize, param_count: 
                     0xFFFF_FFFF
                 }
             };
-            if inst.op == MirOp::Param as u16 {
+            if is_param_op(inst.op) {
                 let d = inst.dst as usize;
-                if d < max_r && entry_mask_idx[d].is_none() && reg_mask[d] != 0xFFFF_FFFF {
+                if d < max_r
+                    && entry_mask_idx[d].is_none()
+                    && abi_param_mask[d].is_none()
+                    && reg_mask[d] != 0xFFFF_FFFF
+                {
                     reg_mask[d] = 0xFFFF_FFFF;
                     changed = true;
                 }
@@ -3303,6 +3373,15 @@ fn simplify_mcu_known_bits(insts: &mut [MirInst], next_reg: usize, param_count: 
                             0xFFFF_FFFF
                         }
                     }
+                    x if x == MirOp::MulHiU as u16 => {
+                        let ml = mask_of(inst.lhs, &reg_mask, &cval);
+                        let mr = mask_of(inst.rhs, &reg_mask, &cval);
+                        if ml <= 1 || mr <= 1 {
+                            0
+                        } else {
+                            0xFFFF_FFFF
+                        }
+                    }
                     x if is_cmp_op(x) => 1,
                     x if x == MirOp::Load8 as u16 => 0xFF,
                     x if x == MirOp::Load16 as u16 => 0xFFFF,
@@ -3336,7 +3415,7 @@ fn simplify_mcu_known_bits(insts: &mut [MirInst], next_reg: usize, param_count: 
             || inst.op == MirOp::Jmp as u16
             || inst.op == MirOp::BrIfZero as u16
             || inst.op == MirOp::Call as u16
-            || inst.op == MirOp::Ret as u16
+            || is_ret_op(inst.op)
         {
             cval.fill(None);
             continue;
@@ -3367,6 +3446,32 @@ fn simplify_mcu_known_bits(insts: &mut [MirInst], next_reg: usize, param_count: 
                     insts[i] = MirInst::new(MirOp::Copy, inst.dst, inst.rhs, 0, 0);
                 }
             }
+        } else if inst.op == MirOp::MulHiU as u16 {
+            let ml = if let Some(c) = if (inst.lhs as usize) < max_r {
+                cval[inst.lhs as usize].or(single_const[inst.lhs as usize])
+            } else {
+                None
+            } {
+                c as u32
+            } else if (inst.lhs as usize) < max_r {
+                reg_mask[inst.lhs as usize]
+            } else {
+                0xFFFF_FFFF
+            };
+            let mr = if let Some(c) = if (inst.rhs as usize) < max_r {
+                cval[inst.rhs as usize].or(single_const[inst.rhs as usize])
+            } else {
+                None
+            } {
+                c as u32
+            } else if (inst.rhs as usize) < max_r {
+                reg_mask[inst.rhs as usize]
+            } else {
+                0xFFFF_FFFF
+            };
+            if ml <= 1 || mr <= 1 {
+                insts[i] = MirInst::new(MirOp::ConstI64, inst.dst, 0, 0, 0);
+            }
         }
         if writes_dst(inst.op) && (inst.dst as usize) < max_r {
             cval[inst.dst as usize] = None;
@@ -3376,6 +3481,8 @@ fn simplify_mcu_known_bits(insts: &mut [MirInst], next_reg: usize, param_count: 
 
 /// On 32-bit MCUs, fold `(x >>u 31) * y` into `(x >>s 31) & y`
 /// (`asrs r3, r2, #31; ands r3, r0` on Cortex-M0/M4, matching LLVM).
+/// Supports multi-use sign-bit masks (e.g. 64-bit `(lo, hi)` `crc64` multiplies
+/// where the same `val_hi >>u 31` bit multiplies both `poly_lo` and `poly_hi`).
 fn fold_mcu_signbit_mul(insts: &mut [MirInst], next_reg: usize) {
     let max_r = max_reg_in(insts, 0).max(next_reg);
     if max_r == 0 || insts.len() < 2 {
@@ -3383,6 +3490,7 @@ fn fold_mcu_signbit_mul(insts: &mut [MirInst], next_reg: usize) {
     }
     let mut def_count = vec![0u32; max_r];
     let mut read_count = vec![0u32; max_r];
+    let mut mul_read_count = vec![0u32; max_r];
     let mut single_const = vec![None::<i64>; max_r];
     for inst in insts.iter() {
         for_each_read_reg(inst, |r| {
@@ -3391,6 +3499,16 @@ fn fold_mcu_signbit_mul(insts: &mut [MirInst], next_reg: usize) {
                 read_count[ri] = read_count[ri].saturating_add(1);
             }
         });
+        if inst.op == MirOp::Mul as u16 && inst.lhs != inst.rhs {
+            if (inst.lhs as usize) < max_r {
+                mul_read_count[inst.lhs as usize] =
+                    mul_read_count[inst.lhs as usize].saturating_add(1);
+            }
+            if (inst.rhs as usize) < max_r {
+                mul_read_count[inst.rhs as usize] =
+                    mul_read_count[inst.rhs as usize].saturating_add(1);
+            }
+        }
         if writes_dst(inst.op) && (inst.dst as usize) < max_r {
             let d = inst.dst as usize;
             def_count[d] = def_count[d].saturating_add(1);
@@ -3403,7 +3521,7 @@ fn fold_mcu_signbit_mul(insts: &mut [MirInst], next_reg: usize) {
     }
 
     let mut cval = vec![None::<i64>; max_r];
-    let mut shru31_idx = vec![None::<usize>; max_r];
+    let mut shru31_def = vec![None::<usize>; max_r];
     for i in 0..insts.len() {
         let inst = insts[i];
         match inst.op {
@@ -3412,16 +3530,14 @@ fn fold_mcu_signbit_mul(insts: &mut [MirInst], next_reg: usize) {
                 || x == MirOp::Jmp as u16
                 || x == MirOp::BrIfZero as u16
                 || x == MirOp::Call as u16
-                || x == MirOp::Ret as u16 =>
+                || is_ret_op(x) =>
             {
                 cval.fill(None);
-                shru31_idx.fill(None);
                 continue;
             }
             x if x == MirOp::ConstI64 as u16 => {
                 if (inst.dst as usize) < max_r {
                     cval[inst.dst as usize] = Some(inst.imm);
-                    shru31_idx[inst.dst as usize] = None;
                 }
             }
             x if x == MirOp::ShrU as u16 => {
@@ -3431,38 +3547,402 @@ fn fold_mcu_signbit_mul(insts: &mut [MirInst], next_reg: usize) {
                         || single_const[inst.rhs as usize] == Some(31));
                 if d < max_r {
                     cval[d] = None;
-                    shru31_idx[d] = if rhs_31 && def_count[d] == 1 && read_count[d] == 1 {
-                        Some(i)
-                    } else {
-                        None
-                    };
-                }
-            }
-            x if x == MirOp::Mul as u16 => {
-                let l_hit = (inst.lhs as usize) < max_r && shru31_idx[inst.lhs as usize].is_some();
-                let r_hit = (inst.rhs as usize) < max_r && shru31_idx[inst.rhs as usize].is_some();
-                if l_hit && inst.lhs != inst.rhs {
-                    let si = shru31_idx[inst.lhs as usize].unwrap();
-                    insts[si].op = MirOp::Shr as u16;
-                    insts[i].op = MirOp::BitAnd as u16;
-                } else if r_hit && inst.lhs != inst.rhs {
-                    let si = shru31_idx[inst.rhs as usize].unwrap();
-                    insts[si].op = MirOp::Shr as u16;
-                    insts[i].op = MirOp::BitAnd as u16;
-                }
-                if (inst.dst as usize) < max_r {
-                    cval[inst.dst as usize] = None;
-                    shru31_idx[inst.dst as usize] = None;
+                    if rhs_31
+                        && def_count[d] == 1
+                        && read_count[d] >= 1
+                        && mul_read_count[d] == read_count[d]
+                    {
+                        shru31_def[d] = Some(i);
+                    }
                 }
             }
             _ => {
                 if writes_dst(inst.op) && (inst.dst as usize) < max_r {
-                    let d = inst.dst as usize;
-                    cval[d] = None;
-                    shru31_idx[d] = None;
+                    cval[inst.dst as usize] = None;
                 }
             }
         }
+    }
+
+    // Rewrite every qualifying single-def `ShrU(_, 31)` -> `Shr(_, 31)` and all its `Mul` consumers -> `BitAnd`.
+    let mut converted = vec![false; max_r];
+    for d in 0..max_r {
+        if let Some(si) = shru31_def[d] {
+            insts[si].op = MirOp::Shr as u16;
+            converted[d] = true;
+        }
+    }
+    if converted.iter().any(|&b| b) {
+        for inst in insts.iter_mut() {
+            if inst.op == MirOp::Mul as u16 && inst.lhs != inst.rhs {
+                let l_hit = (inst.lhs as usize) < max_r && converted[inst.lhs as usize];
+                let r_hit = (inst.rhs as usize) < max_r && converted[inst.rhs as usize];
+                if l_hit || r_hit {
+                    inst.op = MirOp::BitAnd as u16;
+                }
+            }
+        }
+    }
+}
+
+/// On 32-bit MCUs, fold `(x & 1) * y` (when every use of `b = x & 1` is `Mul(b, y)`)
+/// into `((x << 31) >>s 31) & y` (`c.slli 31; c.srai 31; c.and` on RV32IMAC,
+/// `lsls #31; asrs #31; ands` on Thumb-1/2), eliminating `mul` and `andi #1` / `movs #1`.
+fn fold_mcu_lsb_mul(insts: &mut Vec<MirInst>, next_reg: &mut usize) {
+    let max_r = max_reg_in(insts, 0).max(*next_reg);
+    if max_r == 0 || insts.len() < 2 || *next_reg + 8 >= u16::MAX as usize {
+        return;
+    }
+    let mut def_count = vec![0u32; max_r];
+    let mut read_count = vec![0u32; max_r];
+    let mut mul_read_count = vec![0u32; max_r];
+    let mut single_const = vec![None::<i64>; max_r];
+    for inst in insts.iter() {
+        for_each_read_reg(inst, |r| {
+            let ri = r as usize;
+            if ri < max_r {
+                read_count[ri] = read_count[ri].saturating_add(1);
+            }
+        });
+        if inst.op == MirOp::Mul as u16 && inst.lhs != inst.rhs {
+            if (inst.lhs as usize) < max_r {
+                mul_read_count[inst.lhs as usize] =
+                    mul_read_count[inst.lhs as usize].saturating_add(1);
+            }
+            if (inst.rhs as usize) < max_r {
+                mul_read_count[inst.rhs as usize] =
+                    mul_read_count[inst.rhs as usize].saturating_add(1);
+            }
+        }
+        if writes_dst(inst.op) && (inst.dst as usize) < max_r {
+            let d = inst.dst as usize;
+            def_count[d] = def_count[d].saturating_add(1);
+            if def_count[d] == 1 && inst.op == MirOp::ConstI64 as u16 {
+                single_const[d] = Some(inst.imm);
+            } else {
+                single_const[d] = None;
+            }
+        }
+    }
+
+    let mut cval = vec![None::<i64>; max_r];
+    let mut lsb_src: Vec<Option<(usize, u16)>> = vec![None; max_r];
+    for i in 0..insts.len() {
+        let inst = insts[i];
+        match inst.op {
+            x if x == MirOp::Nop as u16 => continue,
+            x if x == MirOp::Label as u16
+                || x == MirOp::Jmp as u16
+                || x == MirOp::BrIfZero as u16
+                || x == MirOp::Call as u16
+                || is_ret_op(x) =>
+            {
+                cval.fill(None);
+                continue;
+            }
+            x if x == MirOp::ConstI64 as u16 => {
+                if (inst.dst as usize) < max_r {
+                    cval[inst.dst as usize] = Some(inst.imm);
+                }
+            }
+            x if x == MirOp::BitAnd as u16 => {
+                let d = inst.dst as usize;
+                let rhs_1 = (inst.rhs as usize) < max_r
+                    && (cval[inst.rhs as usize] == Some(1)
+                        || single_const[inst.rhs as usize] == Some(1));
+                let lhs_1 = (inst.lhs as usize) < max_r
+                    && (cval[inst.lhs as usize] == Some(1)
+                        || single_const[inst.lhs as usize] == Some(1));
+                if d < max_r {
+                    cval[d] = None;
+                    if def_count[d] == 1
+                        && read_count[d] >= 1
+                        && mul_read_count[d] == read_count[d]
+                        && (rhs_1 ^ lhs_1)
+                    {
+                        let x_reg = if rhs_1 { inst.lhs } else { inst.rhs };
+                        lsb_src[d] = Some((i, x_reg));
+                    }
+                }
+            }
+            _ => {
+                if writes_dst(inst.op) && (inst.dst as usize) < max_r {
+                    cval[inst.dst as usize] = None;
+                }
+            }
+        }
+    }
+
+    if !lsb_src.iter().any(|o| o.is_some()) {
+        return;
+    }
+
+    let mut converted = vec![false; max_r];
+    let mut replace_at: Vec<Option<(u16, u16)>> = vec![None; insts.len()];
+    for d in 0..max_r {
+        if let Some((idx, x_reg)) = lsb_src[d] {
+            if *next_reg + 3 < u16::MAX as usize {
+                replace_at[idx] = Some((d as u16, x_reg));
+                converted[d] = true;
+            }
+        }
+    }
+    if !converted.iter().any(|&b| b) {
+        return;
+    }
+
+    let mut rebuilt = Vec::with_capacity(insts.len() + 12);
+    for (i, &inst) in insts.iter().enumerate() {
+        if let Some((d_reg, x_reg)) = replace_at[i] {
+            let c31_a = *next_reg as u16;
+            *next_reg += 1;
+            let tmp = *next_reg as u16;
+            *next_reg += 1;
+            let c31_b = *next_reg as u16;
+            *next_reg += 1;
+            rebuilt.push(MirInst::new(MirOp::ConstI64, c31_a, 0, 0, 31));
+            rebuilt.push(MirInst::new(MirOp::Shl, tmp, x_reg, c31_a, 0));
+            rebuilt.push(MirInst::new(MirOp::ConstI64, c31_b, 0, 0, 31));
+            rebuilt.push(MirInst::new(MirOp::Shr, d_reg, tmp, c31_b, 0));
+        } else if inst.op == MirOp::Mul as u16 && inst.lhs != inst.rhs {
+            let l_hit = (inst.lhs as usize) < max_r && converted[inst.lhs as usize];
+            let r_hit = (inst.rhs as usize) < max_r && converted[inst.rhs as usize];
+            let mut ni = inst;
+            if l_hit || r_hit {
+                ni.op = MirOp::BitAnd as u16;
+            }
+            rebuilt.push(ni);
+        } else {
+            rebuilt.push(inst);
+        }
+    }
+    *insts = rebuilt;
+}
+
+/// Split single-definition multi-use `ConstI64` values whose EVERY use can fold
+/// directly into an MCU immediate operand (e.g. `1` shared by `lo >> 1` and
+/// `hi >> 1` in 64-bit shifts) into dedicated single-use `ConstI64`s immediately
+/// before each consumer. This unlocks immediate folding (`lsrs #1`, `srli 1`,
+/// `andi`, `adds`) and frees a physical register, preventing Thumb-1 stack spills.
+fn split_multi_use_foldable_consts(
+    insts: &mut Vec<MirInst>,
+    next_reg: &mut usize,
+    is_thumb: bool,
+    is_v6m: bool,
+) {
+    insts.retain(|i| i.op != MirOp::Nop as u16);
+    let max_r = max_reg_in(insts, 0).max(*next_reg);
+    if max_r == 0 || insts.len() < 3 || *next_reg + 32 >= u16::MAX as usize {
+        return;
+    }
+
+    let mut def_count = vec![0u32; max_r];
+    let mut def_idx = vec![usize::MAX; max_r];
+    let mut const_val = vec![None::<i64>; max_r];
+    let mut read_count = vec![0u32; max_r];
+    for (k, inst) in insts.iter().enumerate() {
+        for_each_read_reg(inst, |r| {
+            let ri = r as usize;
+            if ri < max_r {
+                read_count[ri] = read_count[ri].saturating_add(1);
+            }
+        });
+        if writes_dst(inst.op) && (inst.dst as usize) < max_r {
+            let d = inst.dst as usize;
+            def_count[d] = def_count[d].saturating_add(1);
+            def_idx[d] = k;
+            if def_count[d] == 1 && inst.op == MirOp::ConstI64 as u16 {
+                const_val[d] = Some(inst.imm);
+            } else {
+                const_val[d] = None;
+            }
+        }
+    }
+
+    // Check which multi-use constants have EVERY read at a foldable immediate operand slot.
+    let mut all_foldable = vec![false; max_r];
+    for r in 0..max_r {
+        if def_count[r] == 1 && read_count[r] >= 2 && read_count[r] <= 16 && const_val[r].is_some() {
+            all_foldable[r] = true;
+        }
+    }
+    if !all_foldable.iter().any(|&b| b) {
+        return;
+    }
+
+    for inst in insts.iter() {
+        let mut saw = [u16::MAX; 3];
+        let mut nsaw = 0usize;
+        for_each_read_reg(inst, |r| {
+            if nsaw < 3 {
+                saw[nsaw] = r;
+                nsaw += 1;
+            }
+        });
+        for &r in &saw[..nsaw] {
+            let ri = r as usize;
+            if ri >= max_r || !all_foldable[ri] {
+                continue;
+            }
+            let val = const_val[ri].unwrap();
+            let foldable_here = inst.lhs != inst.rhs
+                && is_mcu_foldable_const_for_op(inst.op, val, is_thumb, is_v6m)
+                && (inst.rhs == r || (inst.lhs == r && is_commutative(inst.op)));
+            if !foldable_here {
+                all_foldable[ri] = false;
+            }
+        }
+    }
+
+    if !all_foldable.iter().any(|&b| b) {
+        return;
+    }
+
+    let mut drop_def = vec![false; insts.len()];
+    for r in 0..max_r {
+        if all_foldable[r] && def_idx[r] < insts.len() {
+            drop_def[def_idx[r]] = true;
+        }
+    }
+
+    let mut rebuilt = Vec::with_capacity(insts.len() + 16);
+    for (k, &orig) in insts.iter().enumerate() {
+        if drop_def[k] {
+            continue;
+        }
+        let mut inst = orig;
+        let l_split = (inst.lhs as usize) < max_r && all_foldable[inst.lhs as usize];
+        let r_split = (inst.rhs as usize) < max_r && all_foldable[inst.rhs as usize];
+        // Note: if both operands were foldable constants, `opt_local_pass` would have folded them;
+        // guard safely by splitting only when one operand is a split constant.
+        if (l_split ^ r_split) && *next_reg < u16::MAX as usize {
+            let c_reg = if r_split { inst.rhs } else { inst.lhs };
+            let val = const_val[c_reg as usize].unwrap();
+            let fresh = *next_reg as u16;
+            *next_reg += 1;
+            if l_split {
+                inst.lhs = inst.rhs;
+                inst.rhs = fresh;
+            } else {
+                inst.rhs = fresh;
+            }
+            rebuilt.push(MirInst::new(MirOp::ConstI64, fresh, 0, 0, val));
+        }
+        rebuilt.push(inst);
+    }
+    *insts = rebuilt;
+}
+
+/// Sink pure single-def arithmetic/bit/shift instructions past the last read
+/// of their `lhs` operand within the same basic block (before the first read of
+/// `dst`), shortening live ranges so `reuse_dead_vregs` updates `lhs` in-place
+/// (eliminating redundant `mov`/`push {r4}` on Thumb-1 and unlocking RVC ops).
+fn sink_pure_def_past_last_read(insts: &mut Vec<MirInst>, next_reg: usize) {
+    insts.retain(|i| i.op != MirOp::Nop as u16);
+    let n = insts.len();
+    if n < 3 {
+        return;
+    }
+    let max_r = max_reg_in(insts, 0).max(next_reg);
+    let mut def_count = vec![0u32; max_r];
+    for inst in insts.iter() {
+        if writes_dst(inst.op) && (inst.dst as usize) < max_r {
+            def_count[inst.dst as usize] = def_count[inst.dst as usize].saturating_add(1);
+        }
+    }
+
+    let is_bb_sep = |op: u16| -> bool {
+        op == MirOp::Label as u16
+            || op == MirOp::Jmp as u16
+            || op == MirOp::BrIfZero as u16
+            || op == MirOp::Call as u16
+            || is_ret_op(op)
+            || op == MirOp::Fence as u16
+    };
+    let is_sinkable = |op: u16| -> bool {
+        is_pure_op(op)
+            && op != MirOp::ConstI64 as u16
+            && op != MirOp::Copy as u16
+            && !is_param_op(op)
+    };
+
+    let mut bb_start = 0usize;
+    while bb_start < n {
+        if is_bb_sep(insts[bb_start].op) {
+            bb_start += 1;
+            continue;
+        }
+        let mut bb_end = bb_start;
+        while bb_end < n && !is_bb_sep(insts[bb_end].op) {
+            bb_end += 1;
+        }
+
+        let mut steps = 0usize;
+        let mut i = bb_start;
+        while i + 2 < bb_end && steps < 64 {
+            let inst = insts[i];
+            let t = inst.dst;
+            let x = inst.lhs;
+            let r = inst.rhs;
+            let reads_r = {
+                let mut cnt = 0usize;
+                for_each_read_reg(&inst, |_| cnt += 1);
+                cnt >= 2
+            };
+            if !is_sinkable(inst.op)
+                || t == x
+                || (reads_r && t == r)
+                || (t as usize) >= max_r
+                || def_count[t as usize] != 1
+            {
+                i += 1;
+                continue;
+            }
+            let mut first_t = bb_end;
+            for j in (i + 1)..bb_end {
+                let mut uses_t = false;
+                for_each_read_reg(&insts[j], |reg| {
+                    if reg == t {
+                        uses_t = true;
+                    }
+                });
+                if uses_t {
+                    first_t = j;
+                    break;
+                }
+            }
+            if first_t <= i + 1 || first_t >= bb_end {
+                i += 1;
+                continue;
+            }
+            let mut last_j = None;
+            let mut safe = true;
+            for j in (i + 1)..first_t {
+                let mj = &insts[j];
+                let mut reads_x = false;
+                for_each_read_reg(mj, |reg| {
+                    if reg == x {
+                        reads_x = true;
+                    }
+                });
+                if reads_x {
+                    last_j = Some(j);
+                }
+                if writes_dst(mj.op) && (mj.dst == x || mj.dst == t || (reads_r && mj.dst == r)) {
+                    safe = false;
+                    break;
+                }
+            }
+            if safe {
+                if let Some(lj) = last_j {
+                    insts[i..=lj].rotate_left(1);
+                    steps += 1;
+                    continue;
+                }
+            }
+            i += 1;
+        }
+        bb_start = bb_end + 1;
     }
 }
 
@@ -3509,7 +3989,7 @@ fn sink_single_use_consts(
         }
         if inst.op == MirOp::Jmp as u16
             || inst.op == MirOp::BrIfZero as u16
-            || inst.op == MirOp::Ret as u16
+            || is_ret_op(inst.op)
         {
             block_start = i + 1;
             continue;
@@ -3533,7 +4013,7 @@ fn sink_single_use_consts(
                 if op == MirOp::Label as u16
                     || op == MirOp::Jmp as u16
                     || op == MirOp::BrIfZero as u16
-                    || op == MirOp::Ret as u16
+                    || is_ret_op(op)
                 {
                     same_bb = false;
                     break;
@@ -3614,7 +4094,7 @@ fn reuse_dead_vregs(func_insts: &mut Vec<MirInst>, next_reg: &mut usize, is_thum
                 if first_def[idx] == usize::MAX {
                     first_def[idx] = k;
                 }
-                if inst.op == MirOp::Param as u16 {
+                if is_param_op(inst.op) {
                     // Entry incoming ABI registers are live from instruction 0.
                     live_start[idx] = 0;
                 } else if live_start[idx] == usize::MAX {
@@ -3761,7 +4241,7 @@ fn reuse_dead_vregs(func_insts: &mut Vec<MirInst>, next_reg: &mut usize, is_thum
         // Prefer reusing `lhs`'s color (or commutative `rhs`'s color) if it dies at this def.
         if chosen.is_none() && first_def[r] == s {
             let inst = &func_insts[s];
-            let reads_lhs = inst.op != MirOp::Param as u16
+            let reads_lhs = !is_param_op(inst.op)
                 && inst.op != MirOp::ConstI64 as u16
                 && inst.op != MirOp::Call as u16;
             if reads_lhs {

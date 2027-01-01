@@ -624,13 +624,21 @@ impl ThumbRegAlloc {
                     bump(&mut reg_uses, &mut reg_score, inst.lhs, w);
                     bump(&mut reg_uses, &mut reg_score, inst.rhs, w);
                 }
-                3..=12 | 14..=19 | 40 | 44..=49 | 51 => {
+                3..=12 | 14..=19 | 40 | 44..=49 | 51 | 53..=56 | 59 | 62 => {
                     bump(&mut reg_uses, &mut reg_score, inst.dst, w);
                     bump(&mut reg_uses, &mut reg_score, inst.lhs, w);
                     bump(&mut reg_uses, &mut reg_score, inst.rhs, w);
                 }
-                22 | 23 => bump(&mut reg_uses, &mut reg_score, inst.lhs, w),
-                24 => bump(&mut reg_uses, &mut reg_score, inst.dst, w),
+                57 | 58 => {
+                    bump(&mut reg_uses, &mut reg_score, inst.dst, w);
+                    bump(&mut reg_uses, &mut reg_score, inst.lhs, w);
+                }
+                22 | 23 | 61 => bump(&mut reg_uses, &mut reg_score, inst.lhs, w),
+                52 => {
+                    bump(&mut reg_uses, &mut reg_score, inst.lhs, w);
+                    bump(&mut reg_uses, &mut reg_score, inst.rhs, w);
+                }
+                24 | 60 => bump(&mut reg_uses, &mut reg_score, inst.dst, w),
                 25 => {
                     has_call = true;
                     bump(&mut reg_uses, &mut reg_score, inst.lhs, w);
@@ -878,7 +886,7 @@ pub fn emit_function_thumb_with_relocs(
     }
     for inst in insts {
         if is_unsupported_64bit_on_mcu(inst)
-            || (is_v6m && matches!(inst.op, 6 | 7 | 44 | 45))
+            || (is_v6m && matches!(inst.op, 6 | 7 | 44 | 45 | 53..=61))
         {
             return Err((
                 CODEGEN_STATUS_UNSUPPORTED_64BIT_ON_MCU,
@@ -916,8 +924,9 @@ pub fn emit_function_thumb_with_relocs(
     }
     emit_sub_sp(&mut out, ra.spill_bytes, is_v6m);
 
-    // Capture entry-block incoming AAPCS32 params (r0..r3) in the prologue (0 B when kept in place!).
-    if !ra.leaf_low_mode {
+    // Capture entry-block incoming AAPCS32 params (r0..r3 first, then stack slots 4..7, and VFP s0..s15).
+    let caller_arg_base = (ra.n_saved as i32) * 4 + ra.spill_bytes;
+    for pass in 0..2 {
         for inst in insts {
             if inst.op == MirOp::Label as u16
                 || inst.op == MirOp::Jmp as u16
@@ -926,29 +935,52 @@ pub fn emit_function_thumb_with_relocs(
             {
                 break;
             }
-            if inst.op == MirOp::Param as u16 {
-                if !(0..=3).contains(&inst.imm) {
-                    return Err((3, format!("param index {} exceeds 4 register args", inst.imm)));
-                }
-                ra.store_from(&mut out, inst.dst, inst.imm as u8);
-            }
-        }
-    } else {
-        // Only emit copies for any Param not mapped directly to its matching r{i}.
-        for inst in insts {
-            if inst.op == MirOp::Label as u16
-                || inst.op == MirOp::Jmp as u16
-                || inst.op == MirOp::BrIfZero as u16
-                || inst.op == MirOp::Call as u16
-            {
-                break;
-            }
-            if inst.op == MirOp::Param as u16 {
-                if !(0..=3).contains(&inst.imm) {
-                    return Err((3, format!("param index {} exceeds 4 register args", inst.imm)));
-                }
-                if ra.phys(inst.dst) != inst.imm as i8 {
+            if pass == 0 && inst.op == MirOp::Param as u16 && (0..=3).contains(&inst.imm) {
+                if !ra.leaf_low_mode || ra.phys(inst.dst) != inst.imm as i8 {
                     ra.store_from(&mut out, inst.dst, inst.imm as u8);
+                }
+            } else if pass == 1 && inst.op == MirOp::Param as u16 {
+                if !(0..=7).contains(&inst.imm) {
+                    return Err((3, format!("param index {} exceeds 8 AAPCS args", inst.imm)));
+                }
+                if inst.imm >= 4 {
+                    let off = caller_arg_base + (inst.imm as i32 - 4) * 4;
+                    let pd = ra.phys(inst.dst);
+                    if pd >= 0 && pd < 8 {
+                        emit_ldr_sp(&mut out, pd as u8, off, is_v6m);
+                    } else if pd >= 8 {
+                        emit_u16(&mut out, 0xB401); // push {r0}
+                        emit_ldr_sp(&mut out, R0, off + 4, is_v6m);
+                        emit_mov_rr(&mut out, pd as u8, R0);
+                        emit_u16(&mut out, 0xBC01); // pop {r0}
+                    } else {
+                        emit_u16(&mut out, 0xB401); // push {r0}
+                        emit_ldr_sp(&mut out, R0, off + 4, is_v6m);
+                        emit_str_sp(&mut out, R0, ra.spill_disp(inst.dst) + 4, is_v6m);
+                        emit_u16(&mut out, 0xBC01); // pop {r0}
+                    }
+                }
+            } else if pass == 1 && inst.op == MirOp::FParam32 as u16 {
+                if !(0..=15).contains(&inst.imm) {
+                    return Err((3, format!("f32 param index {} exceeds s0..s15", inst.imm)));
+                }
+                let sn = inst.imm as u16;
+                let pd = ra.phys(inst.dst);
+                if pd >= 0 {
+                    emit_t32(
+                        &mut out,
+                        0xEE10 | ((sn >> 1) & 0xF),
+                        ((pd as u16) << 12) | 0x0A10 | ((sn & 1) << 7),
+                    );
+                } else {
+                    emit_u16(&mut out, 0xB401);
+                    emit_t32(
+                        &mut out,
+                        0xEE10 | ((sn >> 1) & 0xF),
+                        0x0A10 | ((sn & 1) << 7),
+                    );
+                    emit_str_sp(&mut out, R0, ra.spill_disp(inst.dst) + 4, is_v6m);
+                    emit_u16(&mut out, 0xBC01);
                 }
             }
         }
@@ -1004,15 +1036,12 @@ pub fn emit_function_thumb_with_relocs(
                 // dmb sy
                 emit_t32(&mut out, 0xF3BF, 0x8F5F);
             }
-            x if x == MirOp::Param as u16 => {
+            x if x == MirOp::Param as u16 || x == MirOp::FParam32 as u16 => {
                 if !seen_non_entry {
                     k += 1;
                     continue;
                 }
-                if !(0..=3).contains(&inst.imm) {
-                    return Err((3, format!("param index {} exceeds 4 register args", inst.imm)));
-                }
-                ra.store_from(&mut out, inst.dst, inst.imm as u8);
+                return Err((3, "Param/FParam32 outside entry block unsupported on Thumb".into()));
             }
             x if x == MirOp::Arg as u16 => {
                 if !(0..=3).contains(&inst.imm) {
@@ -1510,8 +1539,143 @@ pub fn emit_function_thumb_with_relocs(
                 emit_t32(&mut out, hw1, hw2);
                 cond_fixups.push((patch, lbl, CC_EQ));
             }
-            x if x == MirOp::Ret as u16 => {
-                ra.load_into(&mut out, R0, inst.lhs);
+            x if x == MirOp::MulHiU as u16 => {
+                if !is_v6m {
+                    let d = ra.dst_reg(inst.dst);
+                    let l = ra.resolve_read(&mut out, R0, inst.lhs);
+                    let r = ra.resolve_read(&mut out, R1, inst.rhs);
+                    // umull r12, rd, rl, rr (RdLo=r12, RdHi=d)
+                    emit_t32(
+                        &mut out,
+                        0xFBA0 | (l as u16),
+                        (12u16 << 12) | ((d as u16) << 8) | (r as u16),
+                    );
+                    if ra.phys(inst.dst) < 0 {
+                        emit_str_sp(&mut out, d, ra.spill_disp(inst.dst), false);
+                    }
+                } else {
+                    // Exact unsigned 32x32 -> hi32 on ARMv6-M (Thumb-1 only, preserves r0..r6).
+                    emit_u16(&mut out, 0xB47F); // push {r0..r6}
+                    let load_arg = |out: &mut Vec<u8>, dst_r: u8, vreg: u16| {
+                        let p = ra.phys(vreg);
+                        if p >= 0 && p <= 6 {
+                            emit_ldr_sp(out, dst_r, (p as i32) * 4, true);
+                        } else if p >= 7 {
+                            emit_mov_rr(out, dst_r, p as u8);
+                        } else {
+                            emit_ldr_sp(out, dst_r, ra.spill_disp(vreg) + 28, true);
+                        }
+                    };
+                    load_arg(&mut out, 0, inst.lhs);
+                    load_arg(&mut out, 1, inst.rhs);
+                    emit_u16(&mut out, 0xB282); // uxth r2, r0 (al)
+                    emit_u16(&mut out, 0x0C03); // lsrs r3, r0, #16 (ah)
+                    emit_u16(&mut out, 0xB28C); // uxth r4, r1 (bl)
+                    emit_u16(&mut out, 0x0C0D); // lsrs r5, r1, #16 (bh)
+                    emit_mov_rr(&mut out, 6, 2); // mov r6, al
+                    emit_u16(&mut out, 0x4366); // muls r6, r4 (p0 = al * bl)
+                    emit_u16(&mut out, 0x0C36); // lsrs r6, r6, #16 (t = p0 >> 16)
+                    emit_u16(&mut out, 0x436A); // muls r2, r5 (p1 = al * bh)
+                    emit_u16(&mut out, 0x435C); // muls r4, r3 (p2 = ah * bl)
+                    emit_u16(&mut out, 0x436B); // muls r3, r5 (p3 = ah * bh)
+                    emit_u16(&mut out, 0xB290); // uxth r0, r2 (p1 & 0xFFFF)
+                    emit_u16(&mut out, 0x1836); // adds r6, r6, r0
+                    emit_u16(&mut out, 0xB2A0); // uxth r0, r4 (p2 & 0xFFFF)
+                    emit_u16(&mut out, 0x1836); // adds r6, r6, r0
+                    emit_u16(&mut out, 0x0C36); // lsrs r6, r6, #16 (carry)
+                    emit_u16(&mut out, 0x0C12); // lsrs r2, r2, #16 (p1 >> 16)
+                    emit_u16(&mut out, 0x189B); // adds r3, r3, r2
+                    emit_u16(&mut out, 0x0C24); // lsrs r4, r4, #16 (p2 >> 16)
+                    emit_u16(&mut out, 0x191B); // adds r3, r3, r4
+                    emit_u16(&mut out, 0x199B); // adds r3, r3, r6 (hi32)
+                    emit_mov_rr(&mut out, R12, 3); // mov r12, r3
+                    emit_u16(&mut out, 0xBC7F); // pop {r0..r6}
+                    let pd = ra.phys(inst.dst);
+                    if pd >= 0 {
+                        emit_mov_rr(&mut out, pd as u8, R12);
+                    } else {
+                        emit_u16(&mut out, 0xB401); // push {r0}
+                        emit_mov_rr(&mut out, 0, R12);
+                        emit_str_sp(&mut out, 0, ra.spill_disp(inst.dst) + 4, true);
+                        emit_u16(&mut out, 0xBC01); // pop {r0}
+                    }
+                }
+            }
+            x if x == MirOp::FAdd32 as u16
+                || x == MirOp::FSub32 as u16
+                || x == MirOp::FMul32 as u16
+                || x == MirOp::FDiv32 as u16 =>
+            {
+                let d = ra.dst_reg(inst.dst);
+                let l = ra.resolve_read(&mut out, R0, inst.lhs);
+                let r = ra.resolve_read(&mut out, R1, inst.rhs);
+                emit_t32(&mut out, 0xEE00, ((l as u16) << 12) | 0x0A10); // vmov s0, rl
+                emit_t32(&mut out, 0xEE00, ((r as u16) << 12) | 0x0A90); // vmov s1, rr
+                let (h1, h2) = match x {
+                    o if o == MirOp::FAdd32 as u16 => (0xEE30u16, 0x0A20u16), // vadd.f32 s0,s0,s1
+                    o if o == MirOp::FSub32 as u16 => (0xEE30u16, 0x0A60u16), // vsub.f32 s0,s0,s1
+                    o if o == MirOp::FMul32 as u16 => (0xEE20u16, 0x0A20u16), // vmul.f32 s0,s0,s1
+                    _ => (0xEE80u16, 0x0A20u16),                              // vdiv.f32 s0,s0,s1
+                };
+                emit_t32(&mut out, h1, h2);
+                emit_t32(&mut out, 0xEE10, ((d as u16) << 12) | 0x0A10); // vmov rd, s0
+                if ra.phys(inst.dst) < 0 {
+                    emit_str_sp(&mut out, d, ra.spill_disp(inst.dst), false);
+                }
+            }
+            x if x == MirOp::I32ToF32 as u16 || x == MirOp::F32ToI32 as u16 => {
+                let d = ra.dst_reg(inst.dst);
+                let l = ra.resolve_read(&mut out, R0, inst.lhs);
+                emit_t32(&mut out, 0xEE00, ((l as u16) << 12) | 0x0A10);
+                if x == MirOp::I32ToF32 as u16 {
+                    emit_t32(&mut out, 0xEEB8, 0x0AC0); // vcvt.f32.s32 s0, s0
+                } else {
+                    emit_t32(&mut out, 0xEEBD, 0x0AC0); // vcvt.s32.f32 s0, s0
+                }
+                emit_t32(&mut out, 0xEE10, ((d as u16) << 12) | 0x0A10);
+                if ra.phys(inst.dst) < 0 {
+                    emit_str_sp(&mut out, d, ra.spill_disp(inst.dst), false);
+                }
+            }
+            x if x == MirOp::FCmpLt32 as u16 => {
+                let d = ra.dst_reg(inst.dst);
+                let l = ra.resolve_read(&mut out, R0, inst.lhs);
+                let r = ra.resolve_read(&mut out, R1, inst.rhs);
+                emit_t32(&mut out, 0xEE00, ((l as u16) << 12) | 0x0A10); // vmov s0, rl
+                emit_t32(&mut out, 0xEE00, ((r as u16) << 12) | 0x0A90); // vmov s1, rr
+                emit_t32(&mut out, 0xEEB4, 0x0A60); // vcmp.f32 s0, s1
+                emit_t32(&mut out, 0xEEF1, 0xFA10); // vmrs APSR_nzcv, FPSCR
+                emit_movw(&mut out, d, 0); // 4B, preserves APSR.N
+                emit_u16(&mut out, 0xD501); // bpl +6 (skip 4B movw rd, #1)
+                emit_movw(&mut out, d, 1); // 4B
+                if ra.phys(inst.dst) < 0 {
+                    emit_str_sp(&mut out, d, ra.spill_disp(inst.dst), false);
+                }
+            }
+            x if x == MirOp::Ret as u16
+                || x == MirOp::Ret2 as u16
+                || x == MirOp::FRet32 as u16 =>
+            {
+                if x == MirOp::Ret as u16 {
+                    ra.load_into(&mut out, R0, inst.lhs);
+                } else if x == MirOp::Ret2 as u16 {
+                    let pl = ra.phys(inst.lhs);
+                    let pr = ra.phys(inst.rhs);
+                    if pr == 0 && pl == 1 {
+                        emit_mov_rr(&mut out, R12, R0);
+                        emit_mov_rr(&mut out, R0, R1);
+                        emit_mov_rr(&mut out, R1, R12);
+                    } else if pr == 0 {
+                        ra.load_into(&mut out, R1, inst.rhs);
+                        ra.load_into(&mut out, R0, inst.lhs);
+                    } else {
+                        ra.load_into(&mut out, R0, inst.lhs);
+                        ra.load_into(&mut out, R1, inst.rhs);
+                    }
+                } else {
+                    let rl = ra.resolve_read(&mut out, R0, inst.lhs);
+                    emit_t32(&mut out, 0xEE00, ((rl as u16) << 12) | 0x0A10); // vmov s0, rl
+                }
                 emit_add_sp(&mut out, ra.spill_bytes, is_v6m);
                 if ra.n_saved == 0 {
                     emit_u16(&mut out, 0x4770); // bx lr
