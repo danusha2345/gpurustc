@@ -1562,6 +1562,7 @@ impl GpuCompilerContext {
         cur_ptr: &mut CuDevicePtr,
         cur_cap: &mut usize,
         needed: usize,
+        add_headroom: bool,
     ) -> Result<CuDevicePtr, String> {
         if *cur_ptr != 0 && *cur_cap >= needed {
             return Ok(*cur_ptr);
@@ -1571,10 +1572,12 @@ impl GpuCompilerContext {
             *cur_ptr = 0;
             *cur_cap = 0;
         }
-        let alloc_sz = needed
-            .saturating_add(needed / 8)
-            .max(4096)
-            .next_multiple_of(4096);
+        let with_headroom = if add_headroom {
+            needed.saturating_add(needed / 8)
+        } else {
+            needed
+        };
+        let alloc_sz = with_headroom.max(4096).next_multiple_of(4096);
         let ptr = unsafe { self.api.mem_alloc(alloc_sz)? };
         *cur_ptr = ptr;
         *cur_cap = alloc_sz;
@@ -1598,8 +1601,12 @@ impl GpuCompilerContext {
         let mut scratch_guard = self.scratch.lock().unwrap_or_else(|e| e.into_inner());
         let scratch = &mut scratch_guard.slots[0];
         unsafe {
-            let d_buf: CuDevicePtr =
-                self.ensure_scratch_buf(&mut scratch.lex_ptr, &mut scratch.lex_cap, total_bytes)?;
+            let d_buf: CuDevicePtr = self.ensure_scratch_buf(
+                &mut scratch.lex_ptr,
+                &mut scratch.lex_cap,
+                total_bytes,
+                false,
+            )?;
 
             let mut d_src = d_buf;
             let mut d_st = d_buf + off_st as u64;
@@ -1698,8 +1705,12 @@ impl GpuCompilerContext {
         let budget_bytes = self.ram_budget.pinned_budget_bytes;
         let host_reg_on = self.host_register_enabled();
         unsafe {
-            let d_buf: CuDevicePtr =
-                self.ensure_scratch_buf(&mut scratch.lex_ptr, &mut scratch.lex_cap, total_bytes)?;
+            let d_buf: CuDevicePtr = self.ensure_scratch_buf(
+                &mut scratch.lex_ptr,
+                &mut scratch.lex_cap,
+                total_bytes,
+                false,
+            )?;
             let alloc_ms = t_alloc.elapsed().as_secs_f64() * 1000.0;
 
             let mut d_src = d_buf;
@@ -2306,7 +2317,7 @@ impl GpuCompilerContext {
                     let mut parse_sum = 0.0f64;
                     let mut cg_sum = 0.0f64;
                     for slice in slices {
-                        match self.compile_source_gpu_e2e_single(slice, abi)? {
+                        match self.compile_source_gpu_e2e_single(slice, abi, true)? {
                             Some((cr, l, p, c)) => {
                                 lex_sum += l;
                                 parse_sum += p;
@@ -2321,7 +2332,7 @@ impl GpuCompilerContext {
                 }
             }
         }
-        self.compile_source_gpu_e2e_single(src, abi)
+        self.compile_source_gpu_e2e_single(src, abi, false)
     }
 
     fn e2e_kernels_available(&self) -> bool {
@@ -2338,6 +2349,7 @@ impl GpuCompilerContext {
         slot: &mut PipelineSlot,
         src: &[u8],
         slot_budget: usize,
+        is_chunked: bool,
     ) -> Result<InFlightLex<'a>, String> {
         let (
             Some(k_brace_block_scan),
@@ -2379,8 +2391,14 @@ impl GpuCompilerContext {
         let lex_total_bytes = off_ends + spans_bytes;
 
         let t_alloc1 = std::time::Instant::now();
-        let d_lex_buf: CuDevicePtr =
-            unsafe { self.ensure_scratch_buf(&mut slot.lex_ptr, &mut slot.lex_cap, lex_total_bytes)? };
+        let d_lex_buf: CuDevicePtr = unsafe {
+            self.ensure_scratch_buf(
+                &mut slot.lex_ptr,
+                &mut slot.lex_cap,
+                lex_total_bytes,
+                is_chunked,
+            )?
+        };
         let alloc_ms = t_alloc1.elapsed().as_secs_f64() * 1000.0;
 
         let mut d_src = d_lex_buf;
@@ -2661,6 +2679,7 @@ impl GpuCompilerContext {
         mut lex: InFlightLex<'_>,
         abi: TargetAbi,
         slot_budget: usize,
+        is_chunked: bool,
     ) -> Result<Option<InFlightCg>, String> {
         let Some(k_parse_fns_gpu) = self.k_parse_fns_gpu else {
             return Ok(None);
@@ -2743,8 +2762,14 @@ impl GpuCompilerContext {
         let cg_total_bytes = off_compact_code + extra_compact_code_bytes;
 
         let t_alloc2 = std::time::Instant::now();
-        let d_cg_buf: CuDevicePtr =
-            unsafe { self.ensure_scratch_buf(&mut slot.cg_ptr, &mut slot.cg_cap, cg_total_bytes)? };
+        let d_cg_buf: CuDevicePtr = unsafe {
+            self.ensure_scratch_buf(
+                &mut slot.cg_ptr,
+                &mut slot.cg_cap,
+                cg_total_bytes,
+                is_chunked,
+            )?
+        };
         let alloc_ms = lex.alloc_ms + t_alloc2.elapsed().as_secs_f64() * 1000.0;
 
         let d_cg_hdr = d_cg_buf;
@@ -3152,6 +3177,7 @@ impl GpuCompilerContext {
         &self,
         src: &[u8],
         abi: TargetAbi,
+        is_chunked: bool,
     ) -> Result<Option<(CodegenResult, f64, f64, f64)>, String> {
         self.bind_current()?;
         if src.is_empty() {
@@ -3175,8 +3201,10 @@ impl GpuCompilerContext {
         let mut guard = self.scratch.lock().unwrap_or_else(|e| e.into_inner());
         let slot = &mut guard.slots[0];
         unsafe {
-            let lex = self.launch_chunk_lex(slot, src, slot_budget)?;
-            let Some(cg) = self.finish_lex_and_launch_codegen(slot, lex, abi, slot_budget)? else {
+            let lex = self.launch_chunk_lex(slot, src, slot_budget, is_chunked)?;
+            let Some(cg) =
+                self.finish_lex_and_launch_codegen(slot, lex, abi, slot_budget, is_chunked)?
+            else {
                 return Ok(None);
             };
             self.finish_chunk_codegen(slot, cg, src, abi, slot_budget, prof)
@@ -3204,7 +3232,7 @@ impl GpuCompilerContext {
             let mut shard_codes = Vec::with_capacity(slices.len());
             let mut lex_sum = 0.0f64;
             let mut cur_lex: Option<InFlightLex<'_>> =
-                Some(unsafe { self.launch_chunk_lex(slot0, slices[0], slot_budget)? });
+                Some(unsafe { self.launch_chunk_lex(slot0, slices[0], slot_budget, true)? });
 
             for i in 0..slices.len() {
                 let lex = cur_lex.take().expect("cur_lex always populated for chunk i");
@@ -3214,16 +3242,17 @@ impl GpuCompilerContext {
                     (&mut *slot1, &mut *slot0)
                 };
 
-                let Some(cg) =
-                    (unsafe { self.finish_lex_and_launch_codegen(cur_slot, lex, abi, slot_budget)? })
-                else {
+                let Some(cg) = (unsafe {
+                    self.finish_lex_and_launch_codegen(cur_slot, lex, abi, slot_budget, true)?
+                }) else {
                     return Ok(None);
                 };
 
                 // Kick off H2D + lex for chunk i+1 on the opposite stream BEFORE waiting on D2H of chunk i.
                 if i + 1 < slices.len() {
-                    cur_lex =
-                        Some(unsafe { self.launch_chunk_lex(next_slot, slices[i + 1], slot_budget)? });
+                    cur_lex = Some(unsafe {
+                        self.launch_chunk_lex(next_slot, slices[i + 1], slot_budget, true)?
+                    });
                 }
 
                 let Some((cr, l_ms, _, _)) = (unsafe {
@@ -3673,6 +3702,10 @@ impl GpuCompilerPool {
 
     pub fn contexts(&self) -> &[GpuCompilerContext] {
         &self.contexts
+    }
+
+    pub fn into_contexts(self) -> Vec<GpuCompilerContext> {
+        self.contexts
     }
 
     pub fn label(&self) -> String {

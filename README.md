@@ -2,7 +2,7 @@
 
 **GPU-accelerated Rust compiler & dual NVIDIA CUDA + AMD HIP/ROCm x86-64 codegen backend.**
 
-![gpurustc Wave 4 — AMD RDNA 3/4 & NVIDIA Blackwell Benchmarks](docs/benchmarks_amd_hip.png)
+![gpurustc Wave 5A & 5B — Cross-GPU & Adaptive RAM Benchmarks](docs/benchmarks_amd_hip.png)
 
 ## Why `gpurustc`? What It Gives You
 
@@ -17,9 +17,9 @@ Rust compilation is notoriously CPU-bound: LLVM spends most of its time sequenti
   - **AMD HIP / ROCm:** compiles the exact same [`cuda/gpurustc_kernels.cu`](cuda/gpurustc_kernels.cu) to `.hsaco` (`./scripts/build_hip_kernels.sh --native|--all`) and dynamically loads `libamdhip64.so` (ROCm 5/6/7) or `amdhip64_6.dll` / `amdhip64.dll` using ABI-stable driver symbols — verified live on **RDNA 3 (`RX 7800 XT`, `RX 7900 XTX`)** and **RDNA 4 (`RX 9070 XT`)**. Details: [docs/AMD_HIP.md](docs/AMD_HIP.md).
 - **Faster debug-tier execution than `rustc -O0`:** GPU-side loop-weighted register allocation (11 Win64 / 9 SysV physical registers) + MIR optimizer produces native x86-64 that runs **1.45×–2.77× faster than `rustc -O0`** on crypto (`sha256_mix`) and video (`dct_sad_4x4`) kernels — while compiling in milliseconds.
 - **Works with ANY installed Rust version:** plugs into `cargo` via `RUSTC_WRAPPER=gpurustc` (`stable`, `beta`, `nightly`, `1.85`..`1.101+`) without fragile `rustc_driver` internal ABI coupling, with automatic crate-hash GPU routing across multiple cards and seamless fallback to `rustc` for unsupported functions.
-- **Cross-platform byte-for-byte & live JIT verification:** `--backend verify` checks GPU lexing and every emitted x86-64 instruction byte-for-byte against the CPU oracle, and `--verify-exec` executes sampled JIT-compiled functions from **every GPU shard** on both **Windows x64 (Win64)** and **Linux x64 (native SysV W^X `mmap`/`mprotect` JIT)** (`8/8 PASS`, plus `fib(20) == 6765` in `doctor`).
+- **Warm GPU daemon + adaptive RAM LRU cache (`Wave 5B`):** `gpurustc daemon start --background` keeps CUDA/HIP contexts, `.fatbin`/`.hsaco` modules, and an adaptive `hash(MIR + ABI) → x86-64` LRU cache (`min(10% free RAM, 2 GiB)`) resident in memory (non-inheriting detached Windows `CreateProcessW`). Across **12 real `rustc` crates (1,200 functions)**, eliminates per-crate cold driver init (**`3,406 ms → 2,408 ms`, `1.41×` faster wall-clock**), cuts cache-hit codegen **`7.85 → 0.97 ms` (`8.1×`)**, compacts `.gpurustc.obj` **`5.9×`** (`1,040 KB → 176 KB`), and matches **1,200/1,200 machine-code symbols byte-for-byte** (`12×4` SHA-256 identical).
 
-> **Current status (`main` — Wave 5A, post-`v1.2.0`):** Cross-platform (Windows x64 + Linux x64) **Multi-GPU** 100% VRAM-resident GPU compiler & `rustc --emit=mir` codegen backend supporting both **NVIDIA CUDA** and **AMD HIP/ROCm**. Built to be **100% universal** — zero project-specific hacks. Full VRAM pipeline (`k_dfa_block_scan` → `k_dfa_apply_and_brace_scan` → `k_find_fn_spans_ordered` → `k_parse_fns_gpu` → `k_optimize_mir_gpu` → `k_mir_to_x86_64_small` → `k_compact_code_*`), adaptive host RAM budget (`ram_budget.rs`, `GPURUSTC_RAM_BUDGET_MB`, surfaced in `gpurustc doctor`), `+12.5%` VRAM scratch headroom, `12 MiB` CUDA auto-chunking (`> 24 MiB`), parallel 16-thread direct-buffer corpus loader, async streams + opt-in 2-stream double-buffering (`GPURUSTC_PIPELINE=1`) & `HostRegister` (`GPURUSTC_HOST_REGISTER=1`), batched D2H overlapped with parallel CPU name extraction, AMDGPU zero-scratch LDS MIR optimizer (`141 → 32 VGPR, 0 B scratch`), `GpuCompilerPool` (`--gpus auto|all|0,1`, `--backend auto|gpu|cuda|hip|cpu|verify`), `--verify-exec` runtime parity on Windows & Linux x64, `i64`/`u64`/`i32`/`u32`/`u16`/`u8`/`bool`, IEEE-754 `f64`/`f32`, SROA structs/tuples/`Option<T>`/`Result<T, E>`/`Poll<T>`/`NonZero<T>`/`Range<T>`/enums, zero-sized closure combinator inlining, `&[u8]`/`&[u32]`/`&[i64]`/`&str` slices, real `rustc` COFF (`.obj`) & ELF64 (`.o`) linking, `gpurustc doctor`, `gpurustc cargo-stats`, and `gpurustc bench --compare-rustc`. Tested end-to-end across **5 distinct GPUs** and **9 real GitHub repositories** (`cargo exit=0`, **`74/74` Windows tests**, `64/64` Linux tests). Detailed reports: [docs/BENCHMARKS.md](docs/BENCHMARKS.md) · [docs/AMD_HIP.md](docs/AMD_HIP.md).
+> **Current status (`main` — Wave 5B, post-`v1.2.0`):** Cross-platform (Windows x64 + Linux x64) **Multi-GPU** 100% VRAM-resident GPU compiler & `rustc --emit=mir` codegen backend supporting both **NVIDIA CUDA** and **AMD HIP/ROCm**, with a **warm persistent GPU daemon (`gpurustc daemon start|status|stop`) + adaptive RAM LRU codegen cache** (`hash(MIR + ABI) → x86-64`, `min(10% free RAM, 2 GiB)`). Built to be **100% universal** — zero project-specific hacks. Full VRAM pipeline (`k_dfa_block_scan` → `k_dfa_apply_and_brace_scan` → `k_find_fn_spans_ordered` → `k_parse_fns_gpu` → `k_optimize_mir_gpu` → `k_mir_to_x86_64_small` → `k_compact_code_*`), adaptive host RAM budget (`ram_budget.rs`, `GPURUSTC_RAM_BUDGET_MB`, surfaced in `gpurustc doctor`), `12 MiB` CUDA auto-chunking (`> 24 MiB`, exact alloc `≤ 24 MiB` — zero `100K` regression!), parallel 16-thread direct-buffer corpus loader, async streams + opt-in 2-stream double-buffering (`GPURUSTC_PIPELINE=1`) & `HostRegister` (`GPURUSTC_HOST_REGISTER=1`), batched D2H overlapped with parallel CPU name extraction, AMDGPU zero-scratch LDS MIR optimizer (`141 → 32 VGPR, 0 B scratch`), `GpuCompilerPool` (`--gpus auto|all|0,1`, `--backend auto|gpu|cuda|hip|cpu|verify`), `--verify-exec` runtime parity on Windows & Linux x64, `i64`/`u64`/`i32`/`u32`/`u16`/`u8`/`bool`, IEEE-754 `f64`/`f32`, SROA structs/tuples/`Option<T>`/`Result<T, E>`/`Poll<T>`/`NonZero<T>`/`Range<T>`/enums, zero-sized closure combinator inlining, `&[u8]`/`&[u32]`/`&[i64]`/`&str` slices, real `rustc` COFF (`.obj`) & ELF64 (`.o`) linking, `gpurustc doctor`, `gpurustc cargo-stats`, and `gpurustc bench --compare-rustc`. Tested end-to-end across **5 distinct GPUs** and **9 real GitHub repositories** (`cargo exit=0`, **`78/78` Windows tests**, `64/64` Linux tests). Detailed reports: [docs/BENCHMARKS.md](docs/BENCHMARKS.md) · [docs/AMD_HIP.md](docs/AMD_HIP.md).
 
 ---
 
@@ -33,7 +33,7 @@ Verified live across **5 GPUs & 4 architectures** (`100%` exact token parity `GP
 | **AMD RX 9070 XT** (`gfx1201`, RDNA 4, WSL2) | Ryzen 7 7700 (16T) | **19.83 ms** (`113.6×`) | **37.49 ms** warm (`24.01M`) | **93.36 ms** (`48.20M` / **`33.5×`**) | **79.27 ms** (`42.34M`, **`10.80×`**) |
 | **AMD RX 7900 XTX** (`gfx1100`, RDNA 3, WSL2) | i5-14600K / 3900X | **26.98 ms** (`144.4×`, W4) | **50.36 ms** (W3) / `56.13 ms` | **116.59 ms** (`38.60M`, W3) / `128.72 ms` (`46.2×`, W4) | **54.81 ms** (`61.23M`, **`15.97×`**, W3) |
 | **NVIDIA RTX 5090** (`sm_120`, Blackwell, WSL2) | Core i7-6700K (8T) | **4.95 ms** (**`949.8×`**) | **21.42 ms** warm (`42.02M`) | **90.11 ms** warm (`49.94M` / **`66.3×`**) | **23.27 ms** (**`144.22M`**, **`65.71×`**) |
-| **2× NVIDIA RTX 3090** (`sm_86`, bare-metal Win) | Ryzen 9 7950X / EPYC | **4.33 ms** (**`854.8×`**) | **13.26 ms** (**`67.90M`**) | **46.30 ms** (**`97.18M`**) | **19.57 ms** (**`170.64M`**, **`55.0×`**) |
+| **2× NVIDIA RTX 3090** (`sm_86`, bare-metal Win) | Ryzen 9 7950X / EPYC | **4.33 ms** (**`854.8×`**) | **12.77–12.98 ms** (**`70.50M`**) | **45.55 ms** (**`98.79M`**) | **19.57 ms** (**`170.64M`**, **`55.0×`**) |
 
 > On `2× RTX 3090` (Wave 5A 3-round medians, pure defaults, `8/8 PASS`), **`1M` funcs (`9.0M LOC` → `112 MB` x86-64) completes in `80.59 ms` (`111.68M LOC/s`, `2,033.2 MB/s`, `1.25×` vs `v1.2.0`)**, `500K` drops to **`46.30 ms` (`2× GPU`, `1.15×`) / `53.76 ms` (`1× GPU`, `1.47×`!)**, and `ruff` corpus runs at **`317.42M LOC/s`** (`2.78 ms` GPU, CLI wall `-19.3%..-20.5%`). On SaladCloud WSL2 (`/dev/dxg`), AMD RDNA 3/4 cards (`RX 7800 XT` & `RX 9070 XT`) beat 16-thread Ryzen 7 CPUs on **9 of 10** real repositories (`ruff` **`10.7×`**, `bevy` **`10.7×`**, `rust-analyzer` **`8.9×`**, `nushell` **`8.9×`**, `ripgrep` **`1.54×`**, `serde` **`1.38×`**), while `RTX 5090` beats CPU on **10 of 10** (`rust-analyzer` **`3.94 ms` / `152.09 MLOC/s`**, `hashbrown` **`0.68 ms` / `19.50×`**). Full per-repo & Wave 5A A/B tables: [docs/BENCHMARKS.md](docs/BENCHMARKS.md) · [docs/AMD_HIP.md](docs/AMD_HIP.md).
 
@@ -135,12 +135,17 @@ rustc --crate-type lib --emit=mir -O benchmarks\sha256_mix.rs -o sha256_mix.mir
 ### 2. Integrate with `cargo` (Any Rust Version, NVIDIA or AMD)
 
 ```powershell
-# Windows (PowerShell)
+# Windows (PowerShell) — start warm GPU daemon once (auto-exits when idle)
+.\gpurustc.exe daemon start --background --gpus all
 $env:RUSTC_WRAPPER = "C:\path\to\gpurustc.exe"
 $env:GPURUSTC_MIR_OFFLOAD = "1"
+$env:GPURUSTC_DAEMON = "auto"        # auto | 1 | 0
 $env:GPURUSTC_GPU_BACKEND = "auto"   # auto | cuda | hip
 $env:GPURUSTC_GPUS = "auto"          # auto | all | 0,1
 cargo build
+# Inspect cache hit rate or stop daemon:
+.\gpurustc.exe daemon status
+.\gpurustc.exe daemon stop
 ```
 
 ```bash

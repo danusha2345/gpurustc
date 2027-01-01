@@ -1,3 +1,4 @@
+mod daemon;
 mod doctor;
 mod mir_import;
 mod wrapper;
@@ -1067,6 +1068,7 @@ fn print_usage() {
     eprintln!("  gpurustc mir-compile <file.mir> [--fn <name> --arg <i64> ...] [-o <out.obj>] [--emit coff|elf] [--backend auto|gpu|cuda|hip|cpu|verify] [--gpu-backend auto|cuda|hip] [--gpus auto|all|0|0,1] [--no-opt]");
     eprintln!("  gpurustc doctor");
     eprintln!("  gpurustc cargo-stats <summary.ndjson>");
+    eprintln!("  gpurustc daemon start|status|stop [--background] [--gpus auto|all|0,1] [--gpu-backend auto|cuda|hip] [--cache-mb auto|N] [--idle-secs 600]");
     eprintln!("  gpurustc wrap <rustc> <rustc-args...>   (or set RUSTC_WRAPPER=gpurustc)");
 }
 
@@ -1130,6 +1132,9 @@ fn main() {
     match args[1].as_str() {
         "doctor" => {
             std::process::exit(doctor::run_doctor());
+        }
+        "daemon" => {
+            std::process::exit(daemon::run_daemon_cli(&args[2..]));
         }
         "cargo-stats" => {
             if args.len() < 3 {

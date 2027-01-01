@@ -28,7 +28,22 @@ End-to-end compile throughput (`gpurustc bench`, 9 LOC/function synthetic crate,
 | `v1.0.0` | **41.60M LOC/s** (`752.9 MB/s`) | 100K funcs (`21.64 ms`) / 20K funcs (`4.76 ms`, `37.81M LOC/s`) | 2-pass GPU VRAM code compaction (`k_compact_code_*`, 8.3× less PCIe D2H: `92.8 MB` → **`11.20 MB`**), zero-sized closure combinator inlining + `f32`, built-in `bench --compare-rustc` (**786.1×** vs `rustc -O3`, **1,821.3×** vs `rustc -O0`) |
 | `v1.1.0` | **60.32M LOC/s** (`1,091.8 MB/s`) | 100K funcs (`14.92 ms` on 2× GPU) / 500K funcs / 4.5M LOC (`77.48 ms`, `58.08M LOC/s`) | Multi-GPU `GpuCompilerPool` (`--gpus auto\|all\|0,1`), `--verify-exec` Win64 JIT runtime parity across all GPUs, crate-hash GPU routing in `RUSTC_WRAPPER`, **148.83M LOC/s** (`47.7×` vs Ryzen 9 7950X) on **3.34M LOC** 9-project mega-corpus |
 | `v1.2.0` | **76.09M LOC/s** (`1,384.5 MB/s`) | 100K funcs (`13.76 ms` PTX / `14.61 ms` fatbin on 2× 3090) / 500K funcs (`59.14 ms` PTX / `60.91 ms` fatbin) | **Dual NVIDIA CUDA + AMD HIP/ROCm backend**, native Linux SysV x86-64 W^X JIT, Wave 4 32-bit coalesced 64-bit DFA + fused corpus/brace kernels (`-50%` corpus VRAM), AMDGPU zero-scratch LDS MIR optimizer (`141 → 32 VGPR`), async streams + batched D2H overlapped with parallel CPU name extraction. Verified live on **5 GPUs** (RX 7800 XT, RX 9070 XT, RX 7900 XTX, RTX 5090 `949.8×` vs `-O3`, 2× RTX 3090) |
-| **Wave 5A** (`main`) | **`111.68M LOC/s`** (**`2,033.2 MB/s`**) | `1M` funcs / `9.0M LOC` (**`80.59 ms`** on 2× 3090) / `500K` (**`46.30 ms`** 2×, **`53.76 ms`** 1×) | Adaptive host RAM budget (`ram_budget.rs`), `+12.5%` VRAM scratch headroom, `12 MiB` CUDA auto-chunking (`> 24 MiB`, keeps L2/TLB & driver DMA ring hot), parallel 16-thread direct-buffer corpus loader (`ruff` CLI **`-19.3%..-20.5%`**), opt-in `HostRegister` & 2-stream pipeline (`8/8 PASS`) |
+| **Wave 5A** (`00b43d4`) | **`111.68M LOC/s`** (**`2,033.2 MB/s`**) | `1M` funcs / `9.0M LOC` (**`80.59 ms`** on 2× 3090) / `500K` (**`46.30 ms`** 2×, **`53.76 ms`** 1×) | Adaptive host RAM budget (`ram_budget.rs`), `+12.5%` VRAM scratch headroom, `12 MiB` CUDA auto-chunking (`> 24 MiB`, keeps L2/TLB & driver DMA ring hot), parallel 16-thread direct-buffer corpus loader (`ruff` CLI **`-19.3%..-20.5%`**), opt-in `HostRegister` & 2-stream pipeline (`8/8 PASS`) |
+| **Wave 5B** (`main`) | **`110.07M LOC/s`** (**`2,003.9 MB/s`**) | `100K` (**`12.98 ms`** 2×, **`17.57 ms`** 1×) / `500K` (**`45.55 ms`** 2×) / `12-crate` wrap (**`2.41 s`** vs `3.41 s`) | Warm persistent GPU daemon (`gpurustc daemon start\|status\|stop`, detached Windows `CreateProcessW` `bInheritHandles=FALSE`), adaptive LRU RAM codegen cache (`min(10% free RAM, 2 GiB)`), tiny-crate CPU router, **`5.9×` smaller `.gpurustc.obj`**, exact single-shot alloc fix (`100K` regression removed), **`1,200/1,200` COFF symbol byte parity** |
+
+### Wave 5B — Warm GPU Daemon & Adaptive RAM LRU Cache (`2× RTX 3090`, 12 Real `rustc` Crates, 1,200 Funcs)
+
+Measured live on `epyc-windows` (`CUDA_CACHE_DISABLE=1`, `C:\Temp\epyc_gpu_bench.lock`, 2 full repeats A & B, `GPURUSTC_CPU_THRESHOLD_FUNCS=0` so cold daemon compiles every crate on GPU):
+
+| Mode | Wall-Clock (Repeat A / B) | Summed `codegen_ms` (A / B) | Total `.gpurustc.obj` Size | Parity & Cache Stats |
+| --- | ---: | ---: | ---: | --- |
+| **No Daemon (`GPURUSTC_DAEMON=0`)** | `3,413.7 / 3,398.8 ms` | `7.826 / 7.874 ms` | `1,039,968 B` (stride-padded) | Cold `cuInit` + `.fatbin` load on every crate |
+| **Warm Daemon — Cold GPU** | **`2,415.4 / 2,414.4 ms`** (**`1.41×`**) | `9.952 / 9.835 ms` *(incl. IPC)* | **`175,854 B`** (**`5.91×` smaller!**) | `12` GPU jobs, `1,200` cached funcs (`219 KB` RAM) |
+| **Warm Daemon — Warm RAM Cache** | **`2,413.1 / 2,402.9 ms`** (**`1.42×`**) | **`0.973 / 0.967 ms`** (**`8.1×`**) | **`175,854 B`** (**`5.91×` smaller!**) | **`1,200/1,200` hits**, `0` new GPU launches, **`12×4` SHA-256 & `1,200/1,200` `.text` sym parity!** |
+
+Single-shot `100K` headroom fix verified on `epyc-windows` (`add_headroom=false` when `≤ 24 MiB`):
+- **`100K` `1× RTX 3090`:** `BASE 17.39 ms` vs **`W5B 17.57 ms`** (`+0.18 ms`, down from `+0.89 ms`)
+- **`100K` `2× RTX 3090`:** `BASE 12.68 ms` vs **`W5B 12.77–12.98 ms`** (`500K 1G`: `54.24 ms`, `500K 2G`: `45.55 ms`, `1M 2G`: `81.77 ms` / `110.07M LOC/s` / `8/8 PASS`)
 
 ### Wave 5A — 3-Round Alternating A/B Median (`v1.2.0` vs Wave 5A Defaults on `2× RTX 3090`, 191.5 GiB RAM)
 
@@ -44,7 +59,7 @@ Measured in 3 alternating rounds (`BASE → W5A`, `W5A → BASE`, `BASE → W5A`
 | **`ruff` corpus (`1× 3090`)** | GPU `3.87 ms` / wall `234.60 ms` | `234.60 ms` wall | GPU `3.97 ms` / `io_read 16.51 ms` | **`186.52 ms` wall** (`222.46M`) | **`-48.08 ms` (`-20.5%` wall)** |
 | **`ruff` corpus (`2× 3090`)** | GPU `2.90 ms` / wall `283.30 ms` | `283.30 ms` wall | GPU **`2.78 ms`** / `io_read 17.37 ms` | **`228.51 ms` wall** (**`317.42M`**) | **`-54.79 ms` (`-19.3%` wall)** |
 
-_\*On single-shot `≤ 24 MiB` (`100K`), `+12.5%` VRAM headroom + uninitialized D2H `Vec` (`set_len`, skipping pre-DMA page touch) trades `+0.40–0.89 ms` for zero realloc stalls and `-12.9%..-32.2%` faster `500K`/`1M` compilation. On Windows WDDM, `cuMemHostRegister_v2` (`GPURUSTC_HOST_REGISTER=1`) serialized multi-GPU threads (`1M`: `119.29 ms` vs `93.83 ms`) and 2-stream overlap (`GPURUSTC_PIPELINE=1`) lost `16–19 ms` to L2/queue contention (`500K 1G`: `74.19 ms` vs `57.36 ms`), so both remain opt-in._
+_\*In Wave 5A, single-shot `≤ 24 MiB` (`100K`) carried `+12.5%` VRAM headroom (`+0.40–0.89 ms`); Wave 5B disables headroom for single-shot calls, bringing `100K` back to `17.57 ms` (`1G`) / `12.77–12.98 ms` (`2G`). On Windows WDDM, `cuMemHostRegister_v2` (`GPURUSTC_HOST_REGISTER=1`) serialized multi-GPU threads (`1M`: `119.29 ms` vs `93.83 ms`) and 2-stream overlap (`GPURUSTC_PIPELINE=1`) lost `16–19 ms` to L2/queue contention (`500K 1G`: `74.19 ms` vs `57.36 ms`), so both remain opt-in._
 
 ### `v1.2.0` Wave 4 — Cross-Vendor 5-GPU Summary (AMD RDNA 3/4 + NVIDIA Ampere & Blackwell)
 

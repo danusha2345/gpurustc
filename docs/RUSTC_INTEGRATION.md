@@ -142,6 +142,23 @@ cargo check
 gpurustc wrap rustc --crate-type lib src/lib.rs
 ```
 
+### Warm Persistent GPU Daemon & Adaptive RAM LRU Cache (`Wave 5B`)
+
+To eliminate per-crate CUDA/HIP driver initialization (`cuInit` + `.fatbin`/`.hsaco` load) across multi-crate `cargo build` graphs, start the background daemon once:
+
+```bash
+# Start detached daemon (on Windows uses CreateProcessW with bInheritHandles=FALSE)
+gpurustc daemon start --background --gpus all --gpu-backend auto --idle-secs 600
+
+# Check live backend, GPU count, cache entries, hits/misses, and memory usage
+gpurustc daemon status
+
+# Stop gracefully
+gpurustc daemon stop
+```
+
+`RUSTC_WRAPPER` connects automatically via loopback TCP (`127.0.0.1:0` with a random 64-bit token in `gpurustc_daemon.addr`) when `GPURUSTC_DAEMON=auto` (default if running) or auto-spawns it when `GPURUSTC_DAEMON=1`. Repeated functions (or whole modules when `Op::Call` is present) are served directly from an adaptive LRU RAM cache (`min(10% free RAM, 2 GiB)`, auto-evicting when free RAM drops below `15%`), compacting `.gpurustc.obj` **5.9× smaller** (16-byte `0xCC` alignment) with **100% symbol-by-symbol byte parity** (`1,200/1,200` syms verified).
+
 ### Environment Variables
 
 | Variable | Values | Description |
@@ -162,6 +179,9 @@ gpurustc wrap rustc --crate-type lib src/lib.rs
 | `GPURUSTC_PINNED_HOST` | `1` / `0` (default `1` on HIP, `0` on CUDA) | Enables cached pinned host staging (`hipHostMalloc` / `cuMemHostAlloc`). |
 | `GPURUSTC_HOST_REGISTER` | `0` (default), `1` | Opt-in zero-copy `cuMemHostRegister_v2` / `hipHostRegister`. |
 | `GPURUSTC_PIPELINE` | `0` (default), `1` | Opt-in 2-stream double-buffered chunk overlap. |
+| `GPURUSTC_DAEMON` | `auto` (default), `1`, `0` | Use warm persistent daemon (`auto` if running, `1` auto-spawns, `0` bypasses). |
+| `GPURUSTC_CACHE_RAM_MB` | `auto` (default) or integer MiB | Daemon adaptive LRU RAM cache cap (`min(10% free RAM, 2 GiB)`). |
+| `GPURUSTC_CPU_THRESHOLD_FUNCS` | `8` (CUDA), `16` (HIP), `0` (off) | Route tiny uncached modules directly to CPU in RAM inside daemon. |
 | `GPURUSTC_PROFILE` | `0`, `1` | Prints per-stage `alloc`/`h2d`/`lex_k`/`cg_k`/`d2h` timings. |
 
 ---

@@ -1066,8 +1066,19 @@ fn try_offload_mir(rustc_path: &str, rustc_args: &[String]) {
     };
 
     let forced_gpu = crate::is_forced_gpu_backend(&backend);
-    let codegen_out: Result<(CodegenResult, String, f64), String> =
-        if let Ok(Some(gpu_pref)) = resolve_requested_gpu_backend(&backend, &gpu_backend_override) {
+    let forced_cpu = backend.trim().eq_ignore_ascii_case("cpu");
+    let verify = backend.trim().eq_ignore_ascii_case("verify");
+    let daemon_out = crate::daemon::try_codegen_via_daemon(
+        &crate_name,
+        &module,
+        abi,
+        verify,
+        forced_gpu,
+        forced_cpu,
+    );
+    let codegen_out: Result<(CodegenResult, String, f64), String> = if let Some((res, label, cg_ms, _cache_mode)) = daemon_out {
+        Ok((res, label, cg_ms))
+    } else if let Ok(Some(gpu_pref)) = resolve_requested_gpu_backend(&backend, &gpu_backend_override) {
             if use_auto_spread {
                 match GpuCompilerContext::device_count_for(gpu_pref) {
                     Ok((active, count)) if count > 1 => {
@@ -1152,7 +1163,7 @@ fn try_offload_mir(rustc_path: &str, rustc_args: &[String]) {
                 }
             }
             let offloaded = offloaded_names.len();
-            let target_tag = if label.starts_with("GPU") {
+            let target_tag = if label.starts_with("GPU") || label.starts_with("RAM-CACHE") {
                 label
             } else {
                 "CPU".to_string()
