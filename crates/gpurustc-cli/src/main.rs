@@ -1183,14 +1183,14 @@ fn collect_rs_files(dir: &Path, out: &mut Vec<PathBuf>) -> Result<(), String> {
 }
 
 fn print_usage() {
-    eprintln!("gpurustc v1.2.0 — GPU-Accelerated Rust Compiler (NVIDIA CUDA + AMD HIP)");
+    eprintln!("gpurustc v1.3.0 — GPU-Accelerated Rust Compiler (NVIDIA CUDA + AMD HIP)");
     eprintln!("Usage:");
-    eprintln!("  gpurustc compile <file.rs> -o <out.obj|out.o> [--emit coff|elf|riscv32imac|thumbv7em] [--target win64|sysv|riscv32imac|thumbv7em] [--opt-level 0|1|2|s] [--backend auto|gpu|cuda|hip|cpu|verify] [--gpu-backend auto|cuda|hip] [--gpus auto|all|0|0,1] [--no-opt]");
+    eprintln!("  gpurustc compile <file.rs> -o <out.obj|out.o> [--emit coff|elf|riscv32imac|thumbv7em|thumbv6m] [--target win64|sysv|riscv32imac|thumbv7em|thumbv6m] [--opt-level 0|1|2|s] [--backend auto|gpu|cuda|hip|cpu|verify] [--gpu-backend auto|cuda|hip] [--gpus auto|all|0|0,1] [--no-opt]");
     eprintln!("  gpurustc run <file.rs> --fn <name> [--arg <i64> ...] [--opt-level 0|1|2|s] [--backend auto|gpu|cuda|hip|cpu|verify] [--gpu-backend auto|cuda|hip] [--gpus auto|all|0|0,1] [--no-opt]");
     eprintln!("  gpurustc bench-exec <file.rs> --fn <name> [--arg <i64> ...] [--iters 1000] [--opt-level 0|1|2|s] [--backend auto|gpu|cuda|hip|cpu|verify] [--gpu-backend auto|cuda|hip] [--gpus auto|all|0|0,1] [--no-opt]");
-    eprintln!("  gpurustc bench [--funcs 10000] [--target win64|sysv|riscv32imac|thumbv7em] [--opt-level 0|1|2|s] [--backend auto|gpu|cuda|hip|cpu|verify] [--gpu-backend auto|cuda|hip] [--gpus auto|all|0|0,1] [--dump-src <path.rs>] [--compare-rustc] [--verify-exec] [--no-opt]");
+    eprintln!("  gpurustc bench [--funcs 10000] [--target win64|sysv|riscv32imac|thumbv7em|thumbv6m] [--opt-level 0|1|2|s] [--backend auto|gpu|cuda|hip|cpu|verify] [--gpu-backend auto|cuda|hip] [--gpus auto|all|0|0,1] [--dump-src <path.rs>] [--compare-rustc] [--verify-exec] [--no-opt]");
     eprintln!("  gpurustc corpus <dir> [--backend auto|gpu|cuda|hip|cpu|verify] [--gpu-backend auto|cuda|hip] [--gpus auto|all|0|0,1]");
-    eprintln!("  gpurustc mir-compile <file.mir> [--fn <name> --arg <i64> ...] [-o <out.obj|out.o>] [--emit coff|elf|riscv32imac|thumbv7em] [--target win64|sysv|riscv32imac|thumbv7em] [--opt-level 0|1|2|s] [--backend auto|gpu|cuda|hip|cpu|verify] [--gpu-backend auto|cuda|hip] [--gpus auto|all|0|0,1] [--no-opt]");
+    eprintln!("  gpurustc mir-compile <file.mir> [--fn <name> --arg <i64> ...] [-o <out.obj|out.o>] [--emit coff|elf|riscv32imac|thumbv7em|thumbv6m] [--target win64|sysv|riscv32imac|thumbv7em|thumbv6m] [--opt-level 0|1|2|s] [--backend auto|gpu|cuda|hip|cpu|verify] [--gpu-backend auto|cuda|hip] [--gpus auto|all|0|0,1] [--no-opt]");
     eprintln!("  gpurustc doctor");
     eprintln!("  gpurustc cargo-stats <summary.ndjson>");
     eprintln!("  gpurustc daemon start|status|stop [--background] [--gpus auto|all|0,1] [--gpu-backend auto|cuda|hip] [--cache-mb auto|N] [--idle-secs 600]");
