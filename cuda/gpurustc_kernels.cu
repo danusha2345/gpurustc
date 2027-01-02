@@ -7338,19 +7338,54 @@ __global__ GPURUSTC_LAUNCH_BOUNDS_64 void k_mir_to_aarch64(
             GpuMirInst br = insts[fn.inst_offset + k + 1u];
             uint32_t lbl = (uint32_t)br.imm;
             uint8_t l = rread(IP0, in.lhs);
-            if (use_imm) {
-                aa_emit_u32(buf, pos, stride_bytes, 0xF100001Fu | (((uint32_t)imm_val & 0xFFFu) << 10) | ((uint32_t)l << 5), err);
+            if (use_imm && imm_val == 0LL && (in.op == 14u || in.op == 15u)) {
+                if (lbl < 64u) {
+                    uint8_t fk = (in.op == 14u) ? 3u : 1u;
+                    uint32_t base = (in.op == 14u) ? 0xB5000000u : 0xB4000000u;
+                    if (n_fx < 64u) { fx_pos[n_fx] = pos; fx_lbl[n_fx] = (uint8_t)lbl; fx_kind[n_fx] = fk; fx_aux[n_fx] = (uint32_t)l; n_fx++; }
+                    else err = 5u;
+                    aa_emit_u32(buf, pos, stride_bytes, base | (uint32_t)l, err);
+                }
             } else {
-                uint8_t r = rread(IP1, in.rhs);
-                aa_emit_u32(buf, pos, stride_bytes, 0xEB00001Fu | ((uint32_t)r << 16) | ((uint32_t)l << 5), err);
-            }
-            if (lbl < 64u) {
-                if (n_fx < 64u) { fx_pos[n_fx] = pos; fx_lbl[n_fx] = (uint8_t)lbl; fx_kind[n_fx] = 2u; fx_aux[n_fx] = cond ^ 1u; n_fx++; }
-                else err = 5u;
-                aa_emit_u32(buf, pos, stride_bytes, 0x54000000u | (cond ^ 1u), err);
+                if (use_imm) {
+                    aa_emit_u32(buf, pos, stride_bytes, 0xF100001Fu | (((uint32_t)imm_val & 0xFFFu) << 10) | ((uint32_t)l << 5), err);
+                } else {
+                    uint8_t r = rread(IP1, in.rhs);
+                    aa_emit_u32(buf, pos, stride_bytes, 0xEB00001Fu | ((uint32_t)r << 16) | ((uint32_t)l << 5), err);
+                }
+                if (lbl < 64u) {
+                    if (n_fx < 64u) { fx_pos[n_fx] = pos; fx_lbl[n_fx] = (uint8_t)lbl; fx_kind[n_fx] = 2u; fx_aux[n_fx] = cond ^ 1u; n_fx++; }
+                    else err = 5u;
+                    aa_emit_u32(buf, pos, stride_bytes, 0x54000000u | (cond ^ 1u), err);
+                }
             }
             k += 2u;
             continue;
+        }
+
+        if (!use_imm && in.op == 5u && k + 1u < fn.inst_count) {
+            GpuMirInst nxt = insts[fn.inst_offset + k + 1u];
+            bool dead_after = (nxt.dst == in.dst) || (in.dst < 64u && reg_uses[in.dst] == 2u);
+            bool ok_fuse = false, is_sub = false;
+            uint16_t acc = 0u;
+            if (dead_after && nxt.op == 3u && (nxt.lhs == in.dst || nxt.rhs == in.dst) && nxt.lhs != nxt.rhs) {
+                acc = (nxt.lhs == in.dst) ? nxt.rhs : nxt.lhs;
+                ok_fuse = true; is_sub = false;
+            } else if (dead_after && nxt.op == 4u && nxt.rhs == in.dst && nxt.lhs != in.dst) {
+                acc = nxt.lhs;
+                ok_fuse = true; is_sub = true;
+            }
+            if (ok_fuse) {
+                int8_t pa = phys(acc);
+                if (pa >= 0) {
+                    uint8_t d = dreg(nxt.dst), l = rread(IP0, in.lhs), r = rread(IP1, in.rhs);
+                    uint32_t base = is_sub ? 0x9B008000u : 0x9B000000u;
+                    aa_emit_u32(buf, pos, stride_bytes, base | ((uint32_t)r << 16) | ((uint32_t)pa << 10) | ((uint32_t)l << 5) | (uint32_t)d, err);
+                    if (phys(nxt.dst) < 0) aa_str_sp(buf, pos, stride_bytes, d, soff(nxt.dst), err);
+                    k += 2u;
+                    continue;
+                }
+            }
         }
 
         switch (in.op) {
@@ -7609,6 +7644,10 @@ __global__ GPURUSTC_LAUNCH_BOUNDS_64 void k_mir_to_aarch64(
             case 2u:
                 if (imm < -(1 << 18) || imm >= (1 << 18)) { err = 5u; break; }
                 aa_patch_u32(buf, p, 0x54000000u | (((uint32_t)imm & 0x7FFFFu) << 5) | fx_aux[f]);
+                break;
+            case 3u:
+                if (imm < -(1 << 18) || imm >= (1 << 18)) { err = 5u; break; }
+                aa_patch_u32(buf, p, 0xB5000000u | (((uint32_t)imm & 0x7FFFFu) << 5) | fx_aux[f]);
                 break;
             default: err = 5u; break;
             }

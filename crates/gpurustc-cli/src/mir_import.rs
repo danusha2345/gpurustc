@@ -592,6 +592,7 @@ enum BuiltinIntOp {
     Clamp,
     Abs,
     UnsignedAbs,
+    AbsDiff,
     CountOnes,
     CountZeros,
     LeadingZeros,
@@ -1028,9 +1029,37 @@ fn parse_builtin_from_callee(callee: &str) -> Option<(ScalarTy, ScalarTy)> {
     Some((src_ty, dst_ty))
 }
 
-/// Recognize `<&[T] as PartialEq>::{eq, ne}` / `<[T] as PartialEq>::{eq, ne}` for integer/bool slices.
-fn parse_builtin_slice_eq_callee(callee: &str) -> Option<(bool, PointeeTy)> {
+/// Recognize `<&[T] as PartialEq>::{eq, ne}`, `<[T] as PartialEq>::{eq, ne}`, and
+/// `[core::|std::]slice::<impl [T]>::{starts_with, ends_with}` for integer/bool slices.
+/// Mode: `0 = eq`, `1 = ne`, `2 = starts_with`, `3 = ends_with`.
+fn parse_builtin_slice_eq_callee(callee: &str) -> Option<(u8, PointeeTy)> {
     let c = callee.trim();
+    // Form 1: `[core::|std::]slice::<impl [T]>::{starts_with, ends_with}`
+    if let Some(impl_pos) = c.find("<impl ") {
+        let before = c[..impl_pos].trim();
+        if before == "slice::"
+            || before.ends_with("::slice::")
+            || before == "core::slice::"
+            || before == "std::slice::"
+        {
+            let after_impl = &c[impl_pos + 6..];
+            if let Some(end_ty) = after_impl.find(">::") {
+                let ty_str = after_impl[..end_ty].trim();
+                let method = after_impl[end_ty + 3..].trim();
+                if let Some(elem) = ty_str.strip_prefix('[').and_then(|s| s.strip_suffix(']')) {
+                    let pt = PointeeTy::parse(elem.trim())?;
+                    if !matches!(pt, PointeeTy::Unit | PointeeTy::F32 | PointeeTy::F64) {
+                        return match method {
+                            "starts_with" => Some((2, pt)),
+                            "ends_with" => Some((3, pt)),
+                            _ => None,
+                        };
+                    }
+                }
+            }
+        }
+    }
+    // Form 2: `<&[T] as PartialEq>::{eq, ne}`
     let rest = c.strip_prefix('<')?;
     let as_pos = rest.find(" as ")?;
     let ty_str = rest[..as_pos].trim();
@@ -1053,8 +1082,8 @@ fn parse_builtin_slice_eq_callee(callee: &str) -> Option<(bool, PointeeTy)> {
         return None;
     }
     match method {
-        "eq" => Some((true, pt)),
-        "ne" => Some((false, pt)),
+        "eq" => Some((0, pt)),
+        "ne" => Some((1, pt)),
         _ => None,
     }
 }
@@ -1186,6 +1215,7 @@ fn parse_builtin_int_callee(callee: &str, fallback_ty: Option<ScalarTy>) -> Opti
                 "saturating_sub" => BuiltinIntOp::SaturatingSub,
                 "abs" | "wrapping_abs" if !ty.is_unsigned_int() => BuiltinIntOp::Abs,
                 "unsigned_abs" if !ty.is_unsigned_int() => BuiltinIntOp::UnsignedAbs,
+                "abs_diff" => BuiltinIntOp::AbsDiff,
                 "count_ones" => BuiltinIntOp::CountOnes,
                 "count_zeros" => BuiltinIntOp::CountZeros,
                 "leading_zeros" => BuiltinIntOp::LeadingZeros,
@@ -3544,32 +3574,64 @@ impl<'a> FnLowerer<'a> {
         Ok(())
     }
 
-    /// Lower `<&[T] as PartialEq>::{eq, ne}` (memcmp-style element loop) into `dst`.
+    /// Lower `<&[T] as PartialEq>::{eq, ne}` and `slice::{starts_with, ends_with}` into `dst`.
+    /// `mode`: `0 = eq`, `1 = ne`, `2 = starts_with`, `3 = ends_with`.
     fn emit_builtin_slice_eq_op(
         &mut self,
         dst: u16,
-        is_eq: bool,
+        mode: u8,
         pt: PointeeTy,
         args: &[u16],
     ) -> Result<(), String> {
         if args.len() != 4 {
-            return Err(format!("slice PartialEq expects 4 flat regs, got {}", args.len()));
+            return Err(format!("slice pred expects 4 flat regs, got {}", args.len()));
         }
         let (a_ptr, a_len, b_ptr, b_len) = (args[0], args[1], args[2], args[3]);
         let elem_sz = pt
             .byte_size()
-            .ok_or_else(|| format!("unsized slice pointee {:?} in PartialEq", pt))?;
+            .ok_or_else(|| format!("unsized slice pointee {:?} in slice pred", pt))?;
         let res = self.alloc_tmp();
         self.cur_insts
             .push(MirInst::new(MirOp::ConstI64, res, 0, 0, 0));
         let lbl_hdr = self.alloc_synth_bb() as i64;
         let lbl_match = self.alloc_synth_bb() as i64;
         let lbl_done = self.alloc_synth_bb() as i64;
-        let len_eq = self.alloc_tmp();
-        self.cur_insts
-            .push(MirInst::new(MirOp::CmpEq, len_eq, a_len, b_len, 0));
-        self.cur_insts
-            .push(MirInst::new(MirOp::BrIfZero, 0, len_eq, 0, lbl_done));
+        let len_ok = self.alloc_tmp();
+        let (cmp_len, base_a_ptr) = if mode <= 1 {
+            // eq / ne: require a_len == b_len
+            self.cur_insts
+                .push(MirInst::new(MirOp::CmpEq, len_ok, a_len, b_len, 0));
+            self.cur_insts
+                .push(MirInst::new(MirOp::BrIfZero, 0, len_ok, 0, lbl_done));
+            (a_len, a_ptr)
+        } else {
+            // starts_with / ends_with: require b_len <=u a_len
+            self.cur_insts
+                .push(MirInst::new(MirOp::CmpLeU, len_ok, b_len, a_len, 0));
+            self.cur_insts
+                .push(MirInst::new(MirOp::BrIfZero, 0, len_ok, 0, lbl_done));
+            let base_ptr = if mode == 3 {
+                let delta = self.alloc_tmp();
+                self.cur_insts
+                    .push(MirInst::new(MirOp::Sub, delta, a_len, b_len, 0));
+                let byte_delta = if elem_sz == 1 {
+                    delta
+                } else {
+                    let sh = self.emit_const(elem_sz.trailing_zeros() as i64);
+                    let scaled = self.alloc_tmp();
+                    self.cur_insts
+                        .push(MirInst::new(MirOp::Shl, scaled, delta, sh, 0));
+                    scaled
+                };
+                let shifted = self.alloc_tmp();
+                self.cur_insts
+                    .push(MirInst::new(MirOp::Add, shifted, a_ptr, byte_delta, 0));
+                shifted
+            } else {
+                a_ptr
+            };
+            (b_len, base_ptr)
+        };
         let i = self.alloc_tmp();
         self.cur_insts.push(MirInst::new(MirOp::ConstI64, i, 0, 0, 0));
         let one = self.emit_const(1);
@@ -3577,7 +3639,7 @@ impl<'a> FnLowerer<'a> {
             .push(MirInst::new(MirOp::Label, 0, 0, 0, lbl_hdr));
         let cond = self.alloc_tmp();
         self.cur_insts
-            .push(MirInst::new(MirOp::CmpLtU, cond, i, a_len, 0));
+            .push(MirInst::new(MirOp::CmpLtU, cond, i, cmp_len, 0));
         self.cur_insts
             .push(MirInst::new(MirOp::BrIfZero, 0, cond, 0, lbl_match));
         let off = if elem_sz == 1 {
@@ -3592,7 +3654,7 @@ impl<'a> FnLowerer<'a> {
         let a_addr = self.alloc_tmp();
         let b_addr = self.alloc_tmp();
         self.cur_insts
-            .push(MirInst::new(MirOp::Add, a_addr, a_ptr, off, 0));
+            .push(MirInst::new(MirOp::Add, a_addr, base_a_ptr, off, 0));
         self.cur_insts
             .push(MirInst::new(MirOp::Add, b_addr, b_ptr, off, 0));
         let va = self.alloc_tmp();
@@ -3613,7 +3675,7 @@ impl<'a> FnLowerer<'a> {
             .push(MirInst::new(MirOp::ConstI64, res, 0, 0, 1));
         self.cur_insts
             .push(MirInst::new(MirOp::Label, 0, 0, 0, lbl_done));
-        if is_eq {
+        if mode != 1 {
             self.cur_insts
                 .push(MirInst::new(MirOp::Copy, dst, res, 0, 0));
         } else {
@@ -4101,6 +4163,36 @@ impl<'a> FnLowerer<'a> {
                     c
                 };
                 self.emit_select(dst, gt_max, args[2], lo);
+                Ok(())
+            }
+            BuiltinIntOp::AbsDiff => {
+                if args.len() != 2 {
+                    return Err(format!("abs_diff expects 2 args, got {}", args.len()));
+                }
+                let a = self.alloc_tmp();
+                let b = self.alloc_tmp();
+                self.emit_normalize(a, args[0], ty);
+                self.emit_normalize(b, args[1], ty);
+                let ge = self.alloc_tmp();
+                let cmp_op = if ty.is_unsigned_int() {
+                    MirOp::CmpGeU
+                } else {
+                    MirOp::CmpGe
+                };
+                self.cur_insts.push(MirInst::new(cmp_op, ge, a, b, 0));
+                let ab = self.alloc_tmp();
+                let ba = self.alloc_tmp();
+                let raw = self.alloc_tmp();
+                self.cur_insts.push(MirInst::new(MirOp::Sub, ab, a, b, 0));
+                self.cur_insts.push(MirInst::new(MirOp::Sub, ba, b, a, 0));
+                self.emit_select(raw, ge, ab, ba);
+                let uty = match ty {
+                    ScalarTy::I8 | ScalarTy::U8 => ScalarTy::U8,
+                    ScalarTy::I16 | ScalarTy::U16 => ScalarTy::U16,
+                    ScalarTy::I32 | ScalarTy::U32 => ScalarTy::U32,
+                    _ => ScalarTy::U64,
+                };
+                self.emit_normalize(dst, raw, uty);
                 Ok(())
             }
             BuiltinIntOp::Abs | BuiltinIntOp::UnsignedAbs => {
@@ -7166,8 +7258,8 @@ impl<'a> FnLowerer<'a> {
                         let norm_src = self.alloc_tmp();
                         self.emit_normalize(norm_src, arg_regs[0], src_ty);
                         self.emit_normalize(dst_reg, norm_src, dst_ty);
-                    } else if let Some((is_eq, pt)) = parse_builtin_slice_eq_callee(callee) {
-                        self.emit_builtin_slice_eq_op(dst_reg, is_eq, pt, &arg_regs)?;
+                    } else if let Some((slice_mode, pt)) = parse_builtin_slice_eq_callee(callee) {
+                        self.emit_builtin_slice_eq_op(dst_reg, slice_mode, pt, &arg_regs)?;
                     } else if let Some((is_eq, eq_ty)) = parse_builtin_scalar_eq_callee(callee) {
                         if arg_regs.len() != 2 {
                             return Err(format!("PartialEq expects 2 args, got {}", arg_regs.len()));
@@ -12263,6 +12355,198 @@ pub fn slice_u32_ne(a: &[u32], b: &[u32]) -> bool {
                 )
                 .unwrap(),
                 1
+            );
+        }
+    }
+
+    #[test]
+    fn wave27_real_rustc_abs_diff_starts_ends_with_and_aarch64_madd_parity() {
+        let src = r#"
+#![no_std]
+pub fn mac_poly(a: i64, b: i64, c: i64, d: i64) -> i64 {
+    let t = a.wrapping_mul(b).wrapping_add(c);
+    d.wrapping_sub(t.wrapping_mul(3))
+}
+
+pub fn zero_branch_pick(x: i64, y: i64) -> i64 {
+    if x == 0 { y.wrapping_add(100) } else { x.wrapping_mul(2) }
+}
+
+pub fn u32_diff(a: u32, b: u32) -> u32 {
+    a.abs_diff(b)
+}
+
+pub fn i32_diff(a: i32, b: i32) -> u32 {
+    a.abs_diff(b)
+}
+
+pub fn hay_starts(hay: &[u8], pat: &[u8]) -> bool {
+    hay.starts_with(pat)
+}
+
+pub fn hay_ends(hay: &[u8], pat: &[u8]) -> bool {
+    hay.ends_with(pat)
+}
+"#;
+        let tmp = std::env::temp_dir().join(format!("gpurustc_w27_mir_{}", std::process::id()));
+        let src_path = tmp.with_extension("rs");
+        let mir_path = tmp.with_extension("mir");
+        std::fs::write(&src_path, src).expect("write w27 src");
+        let status = std::process::Command::new("rustc")
+            .args([
+                "--edition",
+                "2024",
+                "--crate-type",
+                "lib",
+                "--emit=mir",
+                "-C",
+                "opt-level=0",
+                "-o",
+            ])
+            .arg(&mir_path)
+            .arg(&src_path)
+            .status()
+            .expect("invoke rustc on w27");
+        let _ = std::fs::remove_file(&src_path);
+        assert!(status.success(), "rustc failed on w27");
+        let mir_text = std::fs::read_to_string(&mir_path).expect("read w27 mir");
+        let _ = std::fs::remove_file(&mir_path);
+
+        // 1. Verify on AArch64 emulator (incl. madd/msub/cbnz fusion!)
+        let (mut m_arm, rep_arm) =
+            parse_rustc_mir_for_target(&mir_text, TargetAbi::Aarch64).expect("parse w27 aarch64");
+        assert_eq!(rep_arm.imported_fns, 6, "all 6 functions should import: {rep_arm:?}");
+        gpurustc_codegen::optimize_mir_module_for_abi(
+            &mut m_arm,
+            gpurustc_ir::OptLevel::O2,
+            TargetAbi::Aarch64,
+        );
+        let res_arm = codegen_module_cpu(&m_arm, TargetAbi::Aarch64).expect("codegen w27 aarch64");
+
+        // Confirm madd/msub & cbnz were actually emitted in AArch64 machine code!
+        let mac_idx = res_arm.func_names.iter().position(|n| n == "mac_poly").unwrap();
+        let mac_m = res_arm.metas[mac_idx];
+        let mac_words: Vec<u32> = res_arm.code
+            [mac_m.code_offset as usize..(mac_m.code_offset + mac_m.code_len) as usize]
+            .chunks_exact(4)
+            .map(|c| u32::from_le_bytes([c[0], c[1], c[2], c[3]]))
+            .collect();
+        assert!(
+            mac_words.iter().any(|&w| (w & 0xFFE0_8000) == 0x9B00_0000 && ((w >> 10) & 31) != 31),
+            "expected fused AArch64 madd in mac_poly: {mac_words:#x?}"
+        );
+        assert!(
+            mac_words.iter().any(|&w| (w & 0xFFE0_8000) == 0x9B00_8000),
+            "expected fused AArch64 msub in mac_poly: {mac_words:#x?}"
+        );
+
+        let zb_idx = res_arm.func_names.iter().position(|n| n == "zero_branch_pick").unwrap();
+        let zb_m = res_arm.metas[zb_idx];
+        let zb_words: Vec<u32> = res_arm.code
+            [zb_m.code_offset as usize..(zb_m.code_offset + zb_m.code_len) as usize]
+            .chunks_exact(4)
+            .map(|c| u32::from_le_bytes([c[0], c[1], c[2], c[3]]))
+            .collect();
+        assert!(
+            zb_words.iter().any(|&w| (w & 0xFF00_0000) == 0xB500_0000 || (w & 0xFF00_0000) == 0xB400_0000),
+            "expected fused AArch64 cbz/cbnz in zero_branch_pick: {zb_words:#x?}"
+        );
+
+        assert_eq!(
+            gpurustc_codegen::aarch64::emu_exec_aarch64_i64(&res_arm, "mac_poly", &[5, 7, 11, 200]).unwrap(),
+            200 - (5 * 7 + 11) * 3
+        );
+        assert_eq!(
+            gpurustc_codegen::aarch64::emu_exec_aarch64_i64(&res_arm, "zero_branch_pick", &[0, 42]).unwrap(),
+            142
+        );
+        assert_eq!(
+            gpurustc_codegen::aarch64::emu_exec_aarch64_i64(&res_arm, "zero_branch_pick", &[9, 42]).unwrap(),
+            18
+        );
+        assert_eq!(
+            gpurustc_codegen::aarch64::emu_exec_aarch64_i64(&res_arm, "u32_diff", &[10, 40]).unwrap(),
+            30
+        );
+        assert_eq!(
+            gpurustc_codegen::aarch64::emu_exec_aarch64_i64(&res_arm, "u32_diff", &[100, 25]).unwrap(),
+            75
+        );
+        assert_eq!(
+            gpurustc_codegen::aarch64::emu_exec_aarch64_i64(&res_arm, "i32_diff", &[-10, 25]).unwrap(),
+            35
+        );
+        assert_eq!(
+            gpurustc_codegen::aarch64::emu_exec_aarch64_i64(&res_arm, "i32_diff", &[i32::MIN as i64, i32::MAX as i64]).unwrap(),
+            u32::MAX as i64
+        );
+
+        // 2. Verify starts_with / ends_with on live x86-64 JIT
+        #[cfg(target_arch = "x86_64")]
+        {
+            let host_abi = TargetAbi::host_default();
+            let (mut m_x86, rep_x86) =
+                parse_rustc_mir_for_target(&mir_text, host_abi).expect("parse w27 x86");
+            assert_eq!(rep_x86.imported_fns, 6);
+            gpurustc_codegen::optimize_mir_module_for_abi(
+                &mut m_x86,
+                gpurustc_ir::OptLevel::O2,
+                host_abi,
+            );
+            let res_x86 = codegen_module_cpu(&m_x86, host_abi).expect("codegen w27 x86");
+            let hay = b"gpurustc-v1.6";
+            let p_ok = b"gpu";
+            let p_no = b"cpu";
+            let s_ok = b"v1.6";
+            let s_no = b"v1.5";
+            let too_long = b"gpurustc-v1.6-extra";
+            assert_eq!(
+                gpurustc_codegen::jit_exec_i64(
+                    &res_x86,
+                    "hay_starts",
+                    &[hay.as_ptr() as i64, hay.len() as i64, p_ok.as_ptr() as i64, p_ok.len() as i64]
+                ).unwrap(),
+                1
+            );
+            assert_eq!(
+                gpurustc_codegen::jit_exec_i64(
+                    &res_x86,
+                    "hay_starts",
+                    &[hay.as_ptr() as i64, hay.len() as i64, p_no.as_ptr() as i64, p_no.len() as i64]
+                ).unwrap(),
+                0
+            );
+            assert_eq!(
+                gpurustc_codegen::jit_exec_i64(
+                    &res_x86,
+                    "hay_starts",
+                    &[hay.as_ptr() as i64, hay.len() as i64, too_long.as_ptr() as i64, too_long.len() as i64]
+                ).unwrap(),
+                0
+            );
+            assert_eq!(
+                gpurustc_codegen::jit_exec_i64(
+                    &res_x86,
+                    "hay_ends",
+                    &[hay.as_ptr() as i64, hay.len() as i64, s_ok.as_ptr() as i64, s_ok.len() as i64]
+                ).unwrap(),
+                1
+            );
+            assert_eq!(
+                gpurustc_codegen::jit_exec_i64(
+                    &res_x86,
+                    "hay_ends",
+                    &[hay.as_ptr() as i64, hay.len() as i64, s_no.as_ptr() as i64, s_no.len() as i64]
+                ).unwrap(),
+                0
+            );
+            assert_eq!(
+                gpurustc_codegen::jit_exec_i64(
+                    &res_x86,
+                    "hay_ends",
+                    &[hay.as_ptr() as i64, hay.len() as i64, too_long.as_ptr() as i64, too_long.len() as i64]
+                ).unwrap(),
+                0
             );
         }
     }

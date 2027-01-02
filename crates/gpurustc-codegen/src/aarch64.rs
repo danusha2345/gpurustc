@@ -506,25 +506,82 @@ pub fn emit_function_aarch64_with_relocs(
         let imm_val = fimm;
         has_fimm = false;
 
-        // Fused `Cmp* + BrIfZero` -> `cmp xn, xm/#imm12; b.<inv_cond> lbl`
+        // Fused `Cmp* + BrIfZero` -> `cbz/cbnz` (for ==0 / !=0) or `cmp xn, xm/#imm12; b.<inv_cond> lbl`
         if is_fused_cmp_br_aa(insts, k, &ra.uses) {
             let cond = cmp_cond(inst.op).unwrap();
             let br = insts[k + 1];
             let lbl = br.imm as usize;
             let l = ra.resolve_read(&mut out, IP0, inst.lhs);
-            if use_imm {
-                emit_u32(&mut out, 0xF100_001F | (((imm_val as u32) & 0xFFF) << 10) | ((l as u32) << 5));
+            if use_imm && imm_val == 0 && (inst.op == MirOp::CmpEq as u16 || inst.op == MirOp::CmpNe as u16) {
+                if lbl < MAX_LABELS {
+                    let p = out.len();
+                    if inst.op == MirOp::CmpEq as u16 {
+                        // CmpEq(l, 0) + BrIfZero -> branch if l != 0 (cbnz)
+                        emit_u32(&mut out, 0xB500_0000 | (l as u32));
+                        fixups.push((p, lbl, 3, l as u32));
+                    } else {
+                        // CmpNe(l, 0) + BrIfZero -> branch if l == 0 (cbz)
+                        emit_u32(&mut out, 0xB400_0000 | (l as u32));
+                        fixups.push((p, lbl, 1, l as u32));
+                    }
+                }
             } else {
-                let r = ra.resolve_read(&mut out, IP1, inst.rhs);
-                emit_u32(&mut out, 0xEB00_001F | ((r as u32) << 16) | ((l as u32) << 5));
-            }
-            if lbl < MAX_LABELS {
-                let p = out.len();
-                emit_u32(&mut out, 0x5400_0000 | (cond ^ 1));
-                fixups.push((p, lbl, 2, cond ^ 1));
+                if use_imm {
+                    emit_u32(&mut out, 0xF100_001F | (((imm_val as u32) & 0xFFF) << 10) | ((l as u32) << 5));
+                } else {
+                    let r = ra.resolve_read(&mut out, IP1, inst.rhs);
+                    emit_u32(&mut out, 0xEB00_001F | ((r as u32) << 16) | ((l as u32) << 5));
+                }
+                if lbl < MAX_LABELS {
+                    let p = out.len();
+                    emit_u32(&mut out, 0x5400_0000 | (cond ^ 1));
+                    fixups.push((p, lbl, 2, cond ^ 1));
+                }
             }
             k += 2;
             continue;
+        }
+
+        // Fused `Mul(t, a, b) + Add(dst, acc, t)` -> `madd xd, xa, xb, xacc`
+        // Fused `Mul(t, a, b) + Sub(dst, acc, t)` -> `msub xd, xa, xb, xacc`
+        if !use_imm && inst.op == MirOp::Mul as u16 && k + 1 < insts.len() {
+            let nxt = insts[k + 1];
+            let dead_after = nxt.dst == inst.dst
+                || ((inst.dst as usize) < AA_MAX_REGS && ra.uses[inst.dst as usize] == 2);
+            let fused = if !dead_after {
+                None
+            } else if nxt.op == MirOp::Add as u16
+                && (nxt.lhs == inst.dst || nxt.rhs == inst.dst)
+                && nxt.lhs != nxt.rhs
+            {
+                let acc = if nxt.lhs == inst.dst { nxt.rhs } else { nxt.lhs };
+                Some((false, acc))
+            } else if nxt.op == MirOp::Sub as u16
+                && nxt.rhs == inst.dst
+                && nxt.lhs != inst.dst
+            {
+                Some((true, nxt.lhs))
+            } else {
+                None
+            };
+            if let Some((is_sub, acc)) = fused {
+                let pa = ra.phys(acc);
+                if pa >= 0 {
+                    let d = ra.dst_reg(nxt.dst);
+                    let l = ra.resolve_read(&mut out, IP0, inst.lhs);
+                    let r = ra.resolve_read(&mut out, IP1, inst.rhs);
+                    let base = if is_sub { 0x9B00_8000u32 } else { 0x9B00_0000u32 };
+                    emit_u32(
+                        &mut out,
+                        base | ((r as u32) << 16) | ((pa as u32) << 10) | ((l as u32) << 5) | (d as u32),
+                    );
+                    if ra.phys(nxt.dst) < 0 {
+                        emit_str_sp(&mut out, d, ra.spill_off(nxt.dst));
+                    }
+                    k += 2;
+                    continue;
+                }
+            }
         }
 
         match inst.op {
@@ -935,6 +992,12 @@ pub fn emit_function_aarch64_with_relocs(
                     return Err((5, format!("AArch64 b.cond imm19 out of range: {imm}")));
                 }
                 patch_u32(&mut out, p, 0x5400_0000 | (((imm as u32) & 0x7_FFFF) << 5) | aux);
+            }
+            3 => {
+                if !(-(1 << 18)..(1 << 18)).contains(&imm) {
+                    return Err((5, format!("AArch64 cbnz imm19 out of range: {imm}")));
+                }
+                patch_u32(&mut out, p, 0xB500_0000 | (((imm as u32) & 0x7_FFFF) << 5) | aux);
             }
             _ => return Err((5, "unknown AArch64 fixup kind".into())),
         }
