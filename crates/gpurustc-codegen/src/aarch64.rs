@@ -159,6 +159,9 @@ fn is_foldable_const_aa(insts: &[MirInst], k: usize, uses: &[u16; AA_MAX_REGS]) 
     if nxt.rhs != cur.dst || nxt.lhs == cur.dst {
         return false;
     }
+    if nxt.op == MirOp::Shl as u16 || nxt.op == MirOp::Shr as u16 || nxt.op == MirOp::ShrU as u16 {
+        return (1..=63).contains(&cur.imm);
+    }
     if !(0..=4095).contains(&cur.imm) {
         return false;
     }
@@ -726,15 +729,34 @@ pub fn emit_function_aarch64_with_relocs(
             x if x == MirOp::Shl as u16 || x == MirOp::Shr as u16 || x == MirOp::ShrU as u16 => {
                 let d = ra.dst_reg(inst.dst);
                 let l = ra.resolve_read(&mut out, IP0, inst.lhs);
-                let r = ra.resolve_read(&mut out, IP1, inst.rhs);
-                let base = if x == MirOp::Shl as u16 {
-                    0x9AC0_2000 // lslv
-                } else if x == MirOp::Shr as u16 {
-                    0x9AC0_2800 // asrv
+                if use_imm {
+                    let s = (imm_val as u32) & 63;
+                    let w = if x == MirOp::Shl as u16 {
+                        // lsl xd, xl, #s  == ubfm xd, xl, #(64 - s), #(63 - s)
+                        0xD340_0000
+                            | (((64 - s) & 63) << 16)
+                            | (((63 - s) & 63) << 10)
+                            | ((l as u32) << 5)
+                            | (d as u32)
+                    } else if x == MirOp::Shr as u16 {
+                        // asr xd, xl, #s  == sbfm xd, xl, #s, #63
+                        0x9340_FC00 | (s << 16) | ((l as u32) << 5) | (d as u32)
+                    } else {
+                        // lsr xd, xl, #s  == ubfm xd, xl, #s, #63
+                        0xD340_FC00 | (s << 16) | ((l as u32) << 5) | (d as u32)
+                    };
+                    emit_u32(&mut out, w);
                 } else {
-                    0x9AC0_2400 // lsrv
-                };
-                emit_u32(&mut out, base | ((r as u32) << 16) | ((l as u32) << 5) | (d as u32));
+                    let r = ra.resolve_read(&mut out, IP1, inst.rhs);
+                    let base = if x == MirOp::Shl as u16 {
+                        0x9AC0_2000 // lslv
+                    } else if x == MirOp::Shr as u16 {
+                        0x9AC0_2800 // asrv
+                    } else {
+                        0x9AC0_2400 // lsrv
+                    };
+                    emit_u32(&mut out, base | ((r as u32) << 16) | ((l as u32) << 5) | (d as u32));
+                }
                 if ra.phys(inst.dst) < 0 {
                     emit_str_sp(&mut out, d, ra.spill_off(inst.dst));
                 }
@@ -1207,6 +1229,26 @@ pub fn emu_exec_aarch64_i64(res: &CodegenResult, func_name: &str, args: &[i64]) 
                 ((read_reg(rn, &x) as i64).wrapping_shr((read_reg(rm, &x) & 63) as u32)) as u64,
                 &mut x,
             );
+        } else if (w & 0xFFC0_0000) == 0xD340_0000 {
+            // ubfm 64-bit: lsr #immr (imms == 63) or lsl #(64 - immr) (imms + 1 == immr)
+            let immr = (w >> 16) & 63;
+            let imms = (w >> 10) & 63;
+            if imms == 63 {
+                write_reg(rd, read_reg(rn, &x).wrapping_shr(immr), &mut x);
+            } else if imms + 1 == immr {
+                write_reg(rd, read_reg(rn, &x).wrapping_shl(64 - immr), &mut x);
+            } else {
+                return Err(format!("AArch64 unsupported ubfm 0x{w:08x}"));
+            }
+        } else if (w & 0xFFC0_0000) == 0x9340_0000 {
+            // sbfm 64-bit: asr #immr (imms == 63)
+            let immr = (w >> 16) & 63;
+            let imms = (w >> 10) & 63;
+            if imms == 63 {
+                write_reg(rd, ((read_reg(rn, &x) as i64).wrapping_shr(immr)) as u64, &mut x);
+            } else {
+                return Err(format!("AArch64 unsupported sbfm 0x{w:08x}"));
+            }
         } else if (w & 0xFFE0_0000) == 0x1380_0000 {
             // extr w (ror w when rn == rm)
             let sa = (w >> 10) & 31;

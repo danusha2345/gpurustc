@@ -7110,6 +7110,9 @@ static __device__ __forceinline__ bool aa_foldable_const(
     if (cur.op != 1u || cur.dst >= 64u || uses[cur.dst] != 2u) return false;
     GpuMirInst nxt = insts[off + k + 1u];
     if (nxt.rhs != cur.dst || nxt.lhs == cur.dst) return false;
+    if (nxt.op == 11u || nxt.op == 12u || nxt.op == 40u) {
+        return cur.imm >= 1LL && cur.imm <= 63LL;
+    }
     if (cur.imm < 0LL || cur.imm > 4095LL) return false;
     return nxt.op == 3u || nxt.op == 4u || aa_cmp_cond(nxt.op) >= 0;
 }
@@ -7461,9 +7464,20 @@ __global__ GPURUSTC_LAUNCH_BOUNDS_64 void k_mir_to_aarch64(
             break;
         }
         case 11u: case 12u: case 40u: {
-            uint8_t d = dreg(in.dst), l = rread(IP0, in.lhs), r = rread(IP1, in.rhs);
-            uint32_t base = (in.op == 11u) ? 0x9AC02000u : ((in.op == 12u) ? 0x9AC02800u : 0x9AC02400u);
-            aa_emit_u32(buf, pos, stride_bytes, base | ((uint32_t)r << 16) | ((uint32_t)l << 5) | (uint32_t)d, err);
+            uint8_t d = dreg(in.dst), l = rread(IP0, in.lhs);
+            if (use_imm) {
+                uint32_t s = (uint32_t)imm_val & 63u;
+                uint32_t w = (in.op == 11u)
+                    ? (0xD3400000u | (((64u - s) & 63u) << 16) | (((63u - s) & 63u) << 10) | ((uint32_t)l << 5) | (uint32_t)d)
+                    : ((in.op == 12u)
+                        ? (0x9340FC00u | (s << 16) | ((uint32_t)l << 5) | (uint32_t)d)
+                        : (0xD340FC00u | (s << 16) | ((uint32_t)l << 5) | (uint32_t)d));
+                aa_emit_u32(buf, pos, stride_bytes, w, err);
+            } else {
+                uint8_t r = rread(IP1, in.rhs);
+                uint32_t base = (in.op == 11u) ? 0x9AC02000u : ((in.op == 12u) ? 0x9AC02800u : 0x9AC02400u);
+                aa_emit_u32(buf, pos, stride_bytes, base | ((uint32_t)r << 16) | ((uint32_t)l << 5) | (uint32_t)d, err);
+            }
             if (phys(in.dst) < 0) aa_str_sp(buf, pos, stride_bytes, d, soff(in.dst), err);
             break;
         }

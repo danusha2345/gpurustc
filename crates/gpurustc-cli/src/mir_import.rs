@@ -454,6 +454,9 @@ impl ScalarTy {
         if let Some(rest) = t.strip_prefix("*const ").or_else(|| t.strip_prefix("*mut ")) {
             return PointeeTy::parse(rest).map(Self::Ptr);
         }
+        if let Some(rest) = t.strip_prefix("&mut ").or_else(|| t.strip_prefix('&')) {
+            return PointeeTy::parse(rest.trim()).map(Self::Ptr);
+        }
         match t {
             "bool" => Some(Self::Bool),
             "i8" | "Ordering" | "core::cmp::Ordering" | "std::cmp::Ordering" => Some(Self::I8),
@@ -593,6 +596,7 @@ enum BuiltinIntOp {
     Abs,
     UnsignedAbs,
     AbsDiff,
+    Midpoint,
     CountOnes,
     CountZeros,
     LeadingZeros,
@@ -1029,6 +1033,44 @@ fn parse_builtin_from_callee(callee: &str) -> Option<(ScalarTy, ScalarTy)> {
     Some((src_ty, dst_ty))
 }
 
+/// Recognize `[core::|std::]slice::<impl [T]>::{first, last, get::<usize>}` returning `Option<&T>`.
+/// Mode: `0 = first`, `1 = last`, `2 = get`.
+fn parse_builtin_slice_opt_callee(callee: &str) -> Option<(u8, PointeeTy)> {
+    let c = callee.trim();
+    let impl_pos = c.find("<impl ")?;
+    let before = c[..impl_pos].trim();
+    if !(before == "slice::"
+        || before.ends_with("::slice::")
+        || before == "core::slice::"
+        || before == "std::slice::")
+    {
+        return None;
+    }
+    let after_impl = &c[impl_pos + 6..];
+    let end_ty = after_impl.find(">::")?;
+    let ty_str = after_impl[..end_ty].trim();
+    let method_raw = after_impl[end_ty + 3..].trim();
+    let elem = ty_str.strip_prefix('[')?.strip_suffix(']')?.trim();
+    let pt = PointeeTy::parse(elem)?;
+    if matches!(pt, PointeeTy::Unit) {
+        return None;
+    }
+    let method = method_raw.split("::<").next().unwrap_or(method_raw).trim();
+    match method {
+        "first" => Some((0, pt)),
+        "last" => Some((1, pt)),
+        "get" => {
+            if let Some(idx_ty) = method_raw.strip_prefix("get::<").and_then(|s| s.strip_suffix('>')) {
+                if idx_ty.trim() != "usize" {
+                    return None;
+                }
+            }
+            Some((2, pt))
+        }
+        _ => None,
+    }
+}
+
 /// Recognize `<&[T] as PartialEq>::{eq, ne}`, `<[T] as PartialEq>::{eq, ne}`, and
 /// `[core::|std::]slice::<impl [T]>::{starts_with, ends_with}` for integer/bool slices.
 /// Mode: `0 = eq`, `1 = ne`, `2 = starts_with`, `3 = ends_with`.
@@ -1216,6 +1258,7 @@ fn parse_builtin_int_callee(callee: &str, fallback_ty: Option<ScalarTy>) -> Opti
                 "abs" | "wrapping_abs" if !ty.is_unsigned_int() => BuiltinIntOp::Abs,
                 "unsigned_abs" if !ty.is_unsigned_int() => BuiltinIntOp::UnsignedAbs,
                 "abs_diff" => BuiltinIntOp::AbsDiff,
+                "midpoint" => BuiltinIntOp::Midpoint,
                 "count_ones" => BuiltinIntOp::CountOnes,
                 "count_zeros" => BuiltinIntOp::CountZeros,
                 "leading_zeros" => BuiltinIntOp::LeadingZeros,
@@ -2177,7 +2220,7 @@ struct PlaceRef {
 /// Extract an enum downcast field projection like `((_1 as Some).0: usize)` or `((_2 as Running).0: i64)`.
 /// Maps variant field `k` (`0..MAX_SROA_FIELDS-1`) to SROA field `k + 1` (since field 0 is the discriminant tag).
 fn extract_downcast_place(t: &str) -> Option<PlaceRef> {
-    if !t.contains(" as ") || t.contains('*') || t.contains('&') || t.contains('[') {
+    if !t.contains(" as ") || t.contains('*') || t.contains('[') {
         return None;
     }
     let mut inner = t.trim();
@@ -2199,6 +2242,9 @@ fn extract_downcast_place(t: &str) -> Option<PlaceRef> {
         let ty_part = inner[colon + 1..].trim();
         ty_hint = ScalarTy::parse(ty_part);
         inner = inner[..colon].trim();
+    }
+    if inner.contains('&') {
+        return None;
     }
     // Expect `(_N as VariantName).<field_idx>`
     let dot = inner.rfind('.')?;
@@ -2237,6 +2283,9 @@ fn extract_downcast_place(t: &str) -> Option<PlaceRef> {
 /// and nested projections (`_1.0.1`).
 fn extract_place(s: &str) -> Option<PlaceRef> {
     let mut t = s.trim();
+    if let Some(r) = t.strip_prefix("no_retag ") {
+        t = r.trim();
+    }
     if let Some(r) = t.strip_prefix("copy ") {
         t = r.trim();
     } else if let Some(r) = t.strip_prefix("move ") {
@@ -3574,6 +3623,78 @@ impl<'a> FnLowerer<'a> {
         Ok(())
     }
 
+    /// Lower `slice::{first, last, get::<usize>}` into SROA `Option<&T>` `(tag_reg, ptr_reg)`.
+    /// `mode`: `0 = first`, `1 = last`, `2 = get`.
+    fn emit_builtin_slice_opt_op(
+        &mut self,
+        tag_reg: u16,
+        ptr_reg: u16,
+        mode: u8,
+        pt: PointeeTy,
+        args: &[u16],
+    ) -> Result<(), String> {
+        let elem_sz = pt
+            .byte_size()
+            .ok_or_else(|| format!("unsized slice pointee {:?} in slice opt", pt))?;
+        let zero = self.emit_const(0);
+        match mode {
+            0 => {
+                // first(ptr, len)
+                if args.len() != 2 {
+                    return Err(format!("slice::first expects 2 flat regs, got {}", args.len()));
+                }
+                self.cur_insts
+                    .push(MirInst::new(MirOp::CmpNe, tag_reg, args[1], zero, 0));
+                self.cur_insts
+                    .push(MirInst::new(MirOp::Copy, ptr_reg, args[0], 0, 0));
+            }
+            1 => {
+                // last(ptr, len)
+                if args.len() != 2 {
+                    return Err(format!("slice::last expects 2 flat regs, got {}", args.len()));
+                }
+                self.cur_insts
+                    .push(MirInst::new(MirOp::CmpNe, tag_reg, args[1], zero, 0));
+                let one = self.emit_const(1);
+                let last_idx = self.alloc_tmp();
+                self.cur_insts
+                    .push(MirInst::new(MirOp::Sub, last_idx, args[1], one, 0));
+                let off = if elem_sz == 1 {
+                    last_idx
+                } else {
+                    let sh = self.emit_const(elem_sz.trailing_zeros() as i64);
+                    let scaled = self.alloc_tmp();
+                    self.cur_insts
+                        .push(MirInst::new(MirOp::Shl, scaled, last_idx, sh, 0));
+                    scaled
+                };
+                self.cur_insts
+                    .push(MirInst::new(MirOp::Add, ptr_reg, args[0], off, 0));
+            }
+            2 => {
+                // get(ptr, len, idx)
+                if args.len() != 3 {
+                    return Err(format!("slice::get expects 3 flat regs, got {}", args.len()));
+                }
+                self.cur_insts
+                    .push(MirInst::new(MirOp::CmpLtU, tag_reg, args[2], args[1], 0));
+                let off = if elem_sz == 1 {
+                    args[2]
+                } else {
+                    let sh = self.emit_const(elem_sz.trailing_zeros() as i64);
+                    let scaled = self.alloc_tmp();
+                    self.cur_insts
+                        .push(MirInst::new(MirOp::Shl, scaled, args[2], sh, 0));
+                    scaled
+                };
+                self.cur_insts
+                    .push(MirInst::new(MirOp::Add, ptr_reg, args[0], off, 0));
+            }
+            _ => return Err(format!("unknown slice opt mode {mode}")),
+        }
+        Ok(())
+    }
+
     /// Lower `<&[T] as PartialEq>::{eq, ne}` and `slice::{starts_with, ends_with}` into `dst`.
     /// `mode`: `0 = eq`, `1 = ne`, `2 = starts_with`, `3 = ends_with`.
     fn emit_builtin_slice_eq_op(
@@ -4193,6 +4314,41 @@ impl<'a> FnLowerer<'a> {
                     _ => ScalarTy::U64,
                 };
                 self.emit_normalize(dst, raw, uty);
+                Ok(())
+            }
+            BuiltinIntOp::Midpoint => {
+                if args.len() != 2 {
+                    return Err(format!("midpoint expects 2 args, got {}", args.len()));
+                }
+                let a = self.alloc_tmp();
+                let b = self.alloc_tmp();
+                self.emit_normalize(a, args[0], ty);
+                self.emit_normalize(b, args[1], ty);
+                let one = self.emit_const(1);
+                let ab_and = self.alloc_tmp();
+                let ab_xor = self.alloc_tmp();
+                let half = self.alloc_tmp();
+                let avg = self.alloc_tmp();
+                self.cur_insts.push(MirInst::new(MirOp::BitAnd, ab_and, a, b, 0));
+                self.cur_insts.push(MirInst::new(MirOp::BitXor, ab_xor, a, b, 0));
+                if ty.is_unsigned_int() {
+                    self.cur_insts.push(MirInst::new(MirOp::ShrU, half, ab_xor, one, 0));
+                    self.cur_insts.push(MirInst::new(MirOp::Add, avg, ab_and, half, 0));
+                    self.emit_normalize(dst, avg, ty);
+                } else {
+                    self.cur_insts.push(MirInst::new(MirOp::Shr, half, ab_xor, one, 0));
+                    self.cur_insts.push(MirInst::new(MirOp::Add, avg, ab_and, half, 0));
+                    let zero = self.emit_const(0);
+                    let is_neg = self.alloc_tmp();
+                    let odd = self.alloc_tmp();
+                    let corr = self.alloc_tmp();
+                    let res = self.alloc_tmp();
+                    self.cur_insts.push(MirInst::new(MirOp::CmpLt, is_neg, avg, zero, 0));
+                    self.cur_insts.push(MirInst::new(MirOp::BitAnd, odd, ab_xor, one, 0));
+                    self.cur_insts.push(MirInst::new(MirOp::BitAnd, corr, is_neg, odd, 0));
+                    self.cur_insts.push(MirInst::new(MirOp::Add, res, avg, corr, 0));
+                    self.emit_normalize(dst, res, ty);
+                }
                 Ok(())
             }
             BuiltinIntOp::Abs | BuiltinIntOp::UnsignedAbs => {
@@ -7076,6 +7232,7 @@ impl<'a> FnLowerer<'a> {
                         && parse_builtin_range_callee(callee).is_none()
                         && parse_builtin_option_callee(callee).is_none()
                         && parse_builtin_from_callee(callee).is_none()
+                        && parse_builtin_slice_opt_callee(callee).is_none()
                         && parse_builtin_slice_eq_callee(callee).is_none()
                         && parse_builtin_scalar_eq_callee(callee).is_none()
                         && parse_builtin_int_callee(callee, self.place_type(dst_place)).is_none()
@@ -7258,6 +7415,17 @@ impl<'a> FnLowerer<'a> {
                         let norm_src = self.alloc_tmp();
                         self.emit_normalize(norm_src, arg_regs[0], src_ty);
                         self.emit_normalize(dst_reg, norm_src, dst_ty);
+                    } else if let Some((sopt_mode, pt)) = parse_builtin_slice_opt_callee(callee) {
+                        if dst_place.field.is_some() {
+                            return Err("slice::get/first/last into SROA field unsupported".into());
+                        }
+                        let tag_reg = self.reg_for_field(dst_local, 0)?;
+                        let ptr_reg = self.reg_for_field(dst_local, 1)?;
+                        self.emit_builtin_slice_opt_op(tag_reg, ptr_reg, sopt_mode, pt, &arg_regs)?;
+                        self.sroa_arity.insert(dst_local, 2);
+                        self.sroa_field_types.insert((dst_local, 0), ScalarTy::I64);
+                        self.sroa_field_types.insert((dst_local, 1), ScalarTy::Ptr(pt));
+                        self.enum_sroa_locals.insert(dst_local);
                     } else if let Some((slice_mode, pt)) = parse_builtin_slice_eq_callee(callee) {
                         self.emit_builtin_slice_eq_op(dst_reg, slice_mode, pt, &arg_regs)?;
                     } else if let Some((is_eq, eq_ty)) = parse_builtin_scalar_eq_callee(callee) {
@@ -12546,6 +12714,190 @@ pub fn hay_ends(hay: &[u8], pat: &[u8]) -> bool {
                     "hay_ends",
                     &[hay.as_ptr() as i64, hay.len() as i64, too_long.as_ptr() as i64, too_long.len() as i64]
                 ).unwrap(),
+                0
+            );
+        }
+    }
+
+    #[test]
+    fn wave28_real_rustc_midpoint_slice_get_and_aarch64_shift_imm_parity() {
+        let src = r#"
+#![no_std]
+pub fn shift_imm_mix(x: u64, y: i64) -> i64 {
+    let a = (x << 5).wrapping_add(1);
+    let b = a >> 3;
+    let c = y >> 4;
+    (b as i64).wrapping_add(c)
+}
+
+pub fn mid_u32(a: u32, b: u32) -> u32 {
+    a.midpoint(b)
+}
+
+pub fn mid_i32(a: i32, b: i32) -> i32 {
+    a.midpoint(b)
+}
+
+pub fn slice_get_or(s: &[u32], idx: usize) -> u32 {
+    match s.get(idx) {
+        Some(&v) => v,
+        None => 999,
+    }
+}
+
+pub fn slice_first_plus_last(s: &[u32]) -> u32 {
+    let a = match s.first() { Some(&v) => v, None => 0 };
+    let b = match s.last() { Some(&v) => v, None => 0 };
+    a.wrapping_add(b)
+}
+"#;
+        let tmp = std::env::temp_dir().join(format!("gpurustc_w28_mir_{}", std::process::id()));
+        let src_path = tmp.with_extension("rs");
+        let mir_path = tmp.with_extension("mir");
+        std::fs::write(&src_path, src).expect("write w28 src");
+        let status = std::process::Command::new("rustc")
+            .args([
+                "--edition",
+                "2024",
+                "--crate-type",
+                "lib",
+                "--emit=mir",
+                "-C",
+                "opt-level=0",
+                "-o",
+            ])
+            .arg(&mir_path)
+            .arg(&src_path)
+            .status()
+            .expect("invoke rustc on w28");
+        let _ = std::fs::remove_file(&src_path);
+        assert!(status.success(), "rustc failed on w28");
+        let mir_text = std::fs::read_to_string(&mir_path).expect("read w28 mir");
+        let _ = std::fs::remove_file(&mir_path);
+
+        // 1. Verify on AArch64 emulator (incl. ubfm/sbfm immediate shifts!)
+        let (mut m_arm, rep_arm) =
+            parse_rustc_mir_for_target(&mir_text, TargetAbi::Aarch64).expect("parse w28 aarch64");
+        assert_eq!(rep_arm.imported_fns, 5, "all 5 functions should import: {rep_arm:?}");
+        gpurustc_codegen::optimize_mir_module_for_abi(
+            &mut m_arm,
+            gpurustc_ir::OptLevel::O2,
+            TargetAbi::Aarch64,
+        );
+        let res_arm = codegen_module_cpu(&m_arm, TargetAbi::Aarch64).expect("codegen w28 aarch64");
+
+        // Confirm ubfm (lsl/lsr #imm) and sbfm (asr #imm) were emitted in shift_imm_mix!
+        let sh_idx = res_arm.func_names.iter().position(|n| n == "shift_imm_mix").unwrap();
+        let sh_m = res_arm.metas[sh_idx];
+        let sh_words: Vec<u32> = res_arm.code
+            [sh_m.code_offset as usize..(sh_m.code_offset + sh_m.code_len) as usize]
+            .chunks_exact(4)
+            .map(|c| u32::from_le_bytes([c[0], c[1], c[2], c[3]]))
+            .collect();
+        assert!(
+            sh_words.iter().any(|&w| (w & 0xFFC0_0000) == 0xD340_0000),
+            "expected AArch64 ubfm (lsl/lsr #imm) in shift_imm_mix: {sh_words:#x?}"
+        );
+        assert!(
+            sh_words.iter().any(|&w| (w & 0xFFC0_0000) == 0x9340_0000),
+            "expected AArch64 sbfm (asr #imm) in shift_imm_mix: {sh_words:#x?}"
+        );
+
+        let x_val = 0x1234_5678_9ABC_DEF0u64;
+        let y_val = -1024i64;
+        let exp_sh = ((((x_val << 5).wrapping_add(1)) >> 3) as i64).wrapping_add(y_val >> 4);
+        assert_eq!(
+            gpurustc_codegen::aarch64::emu_exec_aarch64_i64(
+                &res_arm,
+                "shift_imm_mix",
+                &[x_val as i64, y_val]
+            )
+            .unwrap(),
+            exp_sh
+        );
+
+        for &(a, b) in &[(0u32, 0), (1, 4), (u32::MAX, u32::MAX), (u32::MAX - 2, u32::MAX)] {
+            assert_eq!(
+                gpurustc_codegen::aarch64::emu_exec_aarch64_i64(
+                    &res_arm,
+                    "mid_u32",
+                    &[a as i64, b as i64]
+                )
+                .unwrap() as u32,
+                a.midpoint(b),
+                "mid_u32({a}, {b})"
+            );
+        }
+        for &(a, b) in &[
+            (0i32, 0),
+            (-1, 0),
+            (-3, -2),
+            (-10, 4),
+            (i32::MIN, i32::MAX),
+            (i32::MIN, i32::MIN + 2),
+            (i32::MAX, i32::MAX),
+        ] {
+            assert_eq!(
+                gpurustc_codegen::aarch64::emu_exec_aarch64_i64(
+                    &res_arm,
+                    "mid_i32",
+                    &[a as i64, b as i64]
+                )
+                .unwrap() as i32,
+                a.midpoint(b),
+                "mid_i32({a}, {b})"
+            );
+        }
+
+        // 2. Verify slice::get / first / last on native x86-64 JIT
+        #[cfg(target_arch = "x86_64")]
+        {
+            let host_abi = TargetAbi::host_default();
+            let (mut m_x86, rep_x86) =
+                parse_rustc_mir_for_target(&mir_text, host_abi).expect("parse w28 x86");
+            assert_eq!(rep_x86.imported_fns, 5);
+            gpurustc_codegen::optimize_mir_module_for_abi(
+                &mut m_x86,
+                gpurustc_ir::OptLevel::O2,
+                host_abi,
+            );
+            let res_x86 = codegen_module_cpu(&m_x86, host_abi).expect("codegen w28 x86");
+            let data: [u32; 4] = [11, 22, 33, 44];
+            let empty: [u32; 0] = [];
+            assert_eq!(
+                gpurustc_codegen::jit_exec_i64(
+                    &res_x86,
+                    "slice_get_or",
+                    &[data.as_ptr() as i64, 4, 2]
+                )
+                .unwrap(),
+                33
+            );
+            assert_eq!(
+                gpurustc_codegen::jit_exec_i64(
+                    &res_x86,
+                    "slice_get_or",
+                    &[data.as_ptr() as i64, 4, 4]
+                )
+                .unwrap(),
+                999
+            );
+            assert_eq!(
+                gpurustc_codegen::jit_exec_i64(
+                    &res_x86,
+                    "slice_first_plus_last",
+                    &[data.as_ptr() as i64, 4]
+                )
+                .unwrap(),
+                55
+            );
+            assert_eq!(
+                gpurustc_codegen::jit_exec_i64(
+                    &res_x86,
+                    "slice_first_plus_last",
+                    &[empty.as_ptr() as i64, 0]
+                )
+                .unwrap(),
                 0
             );
         }
