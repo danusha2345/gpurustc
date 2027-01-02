@@ -597,6 +597,8 @@ enum BuiltinIntOp {
     UnsignedAbs,
     AbsDiff,
     Midpoint,
+    Ilog2,
+    Isqrt,
     CountOnes,
     CountZeros,
     LeadingZeros,
@@ -627,6 +629,8 @@ enum BuiltinCheckedOp {
     CheckedAdd,
     CheckedSub,
     CheckedMul,
+    CheckedDiv,
+    CheckedRem,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -815,6 +819,8 @@ fn parse_builtin_checked_callee(callee: &str) -> Option<(BuiltinCheckedOp, Scala
                 "checked_add" => BuiltinCheckedOp::CheckedAdd,
                 "checked_sub" => BuiltinCheckedOp::CheckedSub,
                 "checked_mul" => BuiltinCheckedOp::CheckedMul,
+                "checked_div" => BuiltinCheckedOp::CheckedDiv,
+                "checked_rem" => BuiltinCheckedOp::CheckedRem,
                 _ => return None,
             };
             return Some((op, ty));
@@ -1259,6 +1265,8 @@ fn parse_builtin_int_callee(callee: &str, fallback_ty: Option<ScalarTy>) -> Opti
                 "unsigned_abs" if !ty.is_unsigned_int() => BuiltinIntOp::UnsignedAbs,
                 "abs_diff" => BuiltinIntOp::AbsDiff,
                 "midpoint" => BuiltinIntOp::Midpoint,
+                "ilog2" if ty.is_unsigned_int() => BuiltinIntOp::Ilog2,
+                "isqrt" if ty.is_unsigned_int() => BuiltinIntOp::Isqrt,
                 "count_ones" => BuiltinIntOp::CountOnes,
                 "count_zeros" => BuiltinIntOp::CountZeros,
                 "leading_zeros" => BuiltinIntOp::LeadingZeros,
@@ -3536,6 +3544,54 @@ impl<'a> FnLowerer<'a> {
                     _ => return Err("unsupported type for checked_mul".into()),
                 }
             }
+            BuiltinCheckedOp::CheckedDiv | BuiltinCheckedOp::CheckedRem => {
+                let na = self.alloc_tmp();
+                let nb = self.alloc_tmp();
+                self.emit_normalize(na, a, ty);
+                self.emit_normalize(nb, b, ty);
+                let b_zero = self.alloc_tmp();
+                self.cur_insts
+                    .push(MirInst::new(MirOp::CmpEq, b_zero, nb, zero, 0));
+                let ovf_c = if ty.is_unsigned_int() {
+                    b_zero
+                } else {
+                    let min_v = match ty {
+                        ScalarTy::I8 => i8::MIN as i64,
+                        ScalarTy::I16 => i16::MIN as i64,
+                        ScalarTy::I32 => i32::MIN as i64,
+                        _ => i64::MIN,
+                    };
+                    let min_r = self.emit_const(min_v);
+                    let neg1 = self.emit_const(-1);
+                    let a_min = self.alloc_tmp();
+                    let b_neg1 = self.alloc_tmp();
+                    let min_ovf = self.alloc_tmp();
+                    let c = self.alloc_tmp();
+                    self.cur_insts
+                        .push(MirInst::new(MirOp::CmpEq, a_min, na, min_r, 0));
+                    self.cur_insts
+                        .push(MirInst::new(MirOp::CmpEq, b_neg1, nb, neg1, 0));
+                    self.cur_insts
+                        .push(MirInst::new(MirOp::BitAnd, min_ovf, a_min, b_neg1, 0));
+                    self.cur_insts
+                        .push(MirInst::new(MirOp::BitOr, c, b_zero, min_ovf, 0));
+                    c
+                };
+                let one = self.emit_const(1);
+                let safe_b = self.alloc_tmp();
+                self.emit_select(safe_b, ovf_c, one, nb);
+                let mir_op = match (op, ty.is_unsigned_int()) {
+                    (BuiltinCheckedOp::CheckedDiv, true) => MirOp::DivU,
+                    (BuiltinCheckedOp::CheckedDiv, false) => MirOp::Div,
+                    (BuiltinCheckedOp::CheckedRem, true) => MirOp::RemU,
+                    _ => MirOp::Rem,
+                };
+                let raw = self.alloc_tmp();
+                self.cur_insts
+                    .push(MirInst::new(mir_op, raw, na, safe_b, 0));
+                self.emit_normalize(payload_reg, raw, ty);
+                ovf_c
+            }
         };
 
         // tag = (ovf == 0) ? 1 (Some) : 0 (None)
@@ -4398,6 +4454,86 @@ impl<'a> FnLowerer<'a> {
                 let wc = self.emit_const(w);
                 self.cur_insts
                     .push(MirInst::new(MirOp::Sub, dst, wc, pop, 0));
+                Ok(())
+            }
+            BuiltinIntOp::Ilog2 => {
+                if args.len() != 1 {
+                    return Err(format!("ilog2 expects 1 arg, got {}", args.len()));
+                }
+                let w = ty.bit_width().unwrap_or(64);
+                let mut y = self.emit_zero_extend_width(args[0], ty);
+                for &sh in &[1i64, 2, 4, 8, 16, 32] {
+                    if (sh as u32) < w {
+                        let sh_r = self.emit_const(sh);
+                        let shifted = self.alloc_tmp();
+                        self.emit_lshr(shifted, y, sh_r, ScalarTy::U64, Some(sh));
+                        let next_y = self.alloc_tmp();
+                        self.cur_insts
+                            .push(MirInst::new(MirOp::BitOr, next_y, y, shifted, 0));
+                        y = next_y;
+                    }
+                }
+                let pop = self.alloc_tmp();
+                self.emit_popcount64(pop, y);
+                let one = self.emit_const(1);
+                self.cur_insts
+                    .push(MirInst::new(MirOp::Sub, dst, pop, one, 0));
+                Ok(())
+            }
+            BuiltinIntOp::Isqrt => {
+                if args.len() != 1 {
+                    return Err(format!("isqrt expects 1 arg, got {}", args.len()));
+                }
+                let w = ty.bit_width().unwrap_or(64);
+                let rem = self.alloc_tmp();
+                let x = self.emit_zero_extend_width(args[0], ty);
+                self.cur_insts.push(MirInst::new(MirOp::Copy, rem, x, 0, 0));
+                let res = self.alloc_tmp();
+                self.cur_insts.push(MirInst::new(MirOp::ConstI64, res, 0, 0, 0));
+                let bit = self.alloc_tmp();
+                let init_bit = 1i64 << (w - 2);
+                self.cur_insts
+                    .push(MirInst::new(MirOp::ConstI64, bit, 0, 0, init_bit));
+                let one = self.emit_const(1);
+                let two = self.emit_const(2);
+                let lbl_hdr = self.alloc_synth_bb() as i64;
+                let lbl_else = self.alloc_synth_bb() as i64;
+                let lbl_step = self.alloc_synth_bb() as i64;
+                let lbl_done = self.alloc_synth_bb() as i64;
+                self.cur_insts
+                    .push(MirInst::new(MirOp::Label, 0, 0, 0, lbl_hdr));
+                self.cur_insts
+                    .push(MirInst::new(MirOp::BrIfZero, 0, bit, 0, lbl_done));
+                let sum = self.alloc_tmp();
+                self.cur_insts
+                    .push(MirInst::new(MirOp::Add, sum, res, bit, 0));
+                let ge = self.alloc_tmp();
+                self.cur_insts
+                    .push(MirInst::new(MirOp::CmpGeU, ge, rem, sum, 0));
+                self.cur_insts
+                    .push(MirInst::new(MirOp::BrIfZero, 0, ge, 0, lbl_else));
+                self.cur_insts
+                    .push(MirInst::new(MirOp::Sub, rem, rem, sum, 0));
+                let hr = self.alloc_tmp();
+                self.cur_insts
+                    .push(MirInst::new(MirOp::ShrU, hr, res, one, 0));
+                self.cur_insts
+                    .push(MirInst::new(MirOp::Add, res, hr, bit, 0));
+                self.cur_insts
+                    .push(MirInst::new(MirOp::Jmp, 0, 0, 0, lbl_step));
+                self.cur_insts
+                    .push(MirInst::new(MirOp::Label, 0, 0, 0, lbl_else));
+                self.cur_insts
+                    .push(MirInst::new(MirOp::ShrU, res, res, one, 0));
+                self.cur_insts
+                    .push(MirInst::new(MirOp::Label, 0, 0, 0, lbl_step));
+                self.cur_insts
+                    .push(MirInst::new(MirOp::ShrU, bit, bit, two, 0));
+                self.cur_insts
+                    .push(MirInst::new(MirOp::Jmp, 0, 0, 0, lbl_hdr));
+                self.cur_insts
+                    .push(MirInst::new(MirOp::Label, 0, 0, 0, lbl_done));
+                self.emit_normalize(dst, res, ty);
                 Ok(())
             }
             BuiltinIntOp::LeadingZeros => {
@@ -12900,6 +13036,127 @@ pub fn slice_first_plus_last(s: &[u32]) -> u32 {
                 .unwrap(),
                 0
             );
+        }
+    }
+
+    #[test]
+    fn wave29_real_rustc_checked_div_rem_ilog2_isqrt_and_aarch64_gconst_parity() {
+        let src = r#"
+#![no_std]
+pub fn non_adj_shifts(x: u64) -> u64 {
+    (x << 5) ^ (x >> 3)
+}
+
+pub fn cdiv_u32(a: u32, b: u32) -> u32 {
+    a.checked_div(b).unwrap_or(999)
+}
+
+pub fn cdiv_i32(a: i32, b: i32) -> i32 {
+    a.checked_div(b).unwrap_or(-999)
+}
+
+pub fn crem_i32(a: i32, b: i32) -> i32 {
+    a.checked_rem(b).unwrap_or(-888)
+}
+
+pub fn u32_ilog2(x: u32) -> u32 {
+    x.ilog2()
+}
+
+pub fn u32_isqrt(x: u32) -> u32 {
+    x.isqrt()
+}
+"#;
+        let tmp = std::env::temp_dir().join(format!("gpurustc_w29_mir_{}", std::process::id()));
+        let src_path = tmp.with_extension("rs");
+        let mir_path = tmp.with_extension("mir");
+        std::fs::write(&src_path, src).expect("write w29 src");
+        let status = std::process::Command::new("rustc")
+            .args([
+                "--edition",
+                "2024",
+                "--crate-type",
+                "lib",
+                "--emit=mir",
+                "-C",
+                "opt-level=0",
+                "-o",
+            ])
+            .arg(&mir_path)
+            .arg(&src_path)
+            .status()
+            .expect("invoke rustc on w29");
+        let _ = std::fs::remove_file(&src_path);
+        assert!(status.success(), "rustc failed on w29");
+        let mir_text = std::fs::read_to_string(&mir_path).expect("read w29 mir");
+        let _ = std::fs::remove_file(&mir_path);
+
+        // 1. AArch64 emulator + verify ZERO movz and TWO ubfm in non_adj_shifts!
+        let (mut m_arm, rep_arm) =
+            parse_rustc_mir_for_target(&mir_text, TargetAbi::Aarch64).expect("parse w29 aarch64");
+        assert_eq!(rep_arm.imported_fns, 6, "all 6 functions should import: {rep_arm:?}");
+        gpurustc_codegen::optimize_mir_module_for_abi(
+            &mut m_arm,
+            gpurustc_ir::OptLevel::O2,
+            TargetAbi::Aarch64,
+        );
+        let res_arm = codegen_module_cpu(&m_arm, TargetAbi::Aarch64).expect("codegen w29 aarch64");
+        let ns_idx = res_arm.func_names.iter().position(|n| n == "non_adj_shifts").unwrap();
+        let ns_m = res_arm.metas[ns_idx];
+        let ns_words: Vec<u32> = res_arm.code
+            [ns_m.code_offset as usize..(ns_m.code_offset + ns_m.code_len) as usize]
+            .chunks_exact(4)
+            .map(|c| u32::from_le_bytes([c[0], c[1], c[2], c[3]]))
+            .collect();
+        let ubfm_cnt = ns_words.iter().filter(|&&w| (w & 0xFFC0_0000) == 0xD340_0000).count();
+        let movz_cnt = ns_words.iter().filter(|&&w| (w & 0xFF80_0000) == 0xD280_0000).count();
+        assert_eq!(ubfm_cnt, 2, "expected 2 ubfm shifts in non_adj_shifts: {ns_words:#x?}");
+        assert_eq!(movz_cnt, 0, "expected 0 movz in non_adj_shifts: {ns_words:#x?}");
+
+        let x = 0x1234_5678_9ABC_DEF0u64;
+        assert_eq!(
+            gpurustc_codegen::aarch64::emu_exec_aarch64_i64(&res_arm, "non_adj_shifts", &[x as i64]).unwrap() as u64,
+            (x << 5) ^ (x >> 3)
+        );
+        assert_eq!(gpurustc_codegen::aarch64::emu_exec_aarch64_i64(&res_arm, "cdiv_u32", &[100, 7]).unwrap(), 14);
+        assert_eq!(gpurustc_codegen::aarch64::emu_exec_aarch64_i64(&res_arm, "cdiv_u32", &[100, 0]).unwrap(), 999);
+        assert_eq!(gpurustc_codegen::aarch64::emu_exec_aarch64_i64(&res_arm, "cdiv_i32", &[-100, 7]).unwrap(), -14);
+        assert_eq!(gpurustc_codegen::aarch64::emu_exec_aarch64_i64(&res_arm, "cdiv_i32", &[i32::MIN as i64, -1]).unwrap(), -999);
+        assert_eq!(gpurustc_codegen::aarch64::emu_exec_aarch64_i64(&res_arm, "crem_i32", &[-100, 7]).unwrap(), -2);
+        assert_eq!(gpurustc_codegen::aarch64::emu_exec_aarch64_i64(&res_arm, "crem_i32", &[i32::MIN as i64, -1]).unwrap(), -888);
+        for &v in &[1u32, 2, 3, 7, 8, 1024, u32::MAX] {
+            assert_eq!(
+                gpurustc_codegen::aarch64::emu_exec_aarch64_i64(&res_arm, "u32_ilog2", &[v as i64]).unwrap() as u32,
+                v.ilog2(),
+                "u32_ilog2({v})"
+            );
+        }
+        for &v in &[0u32, 1, 2, 3, 4, 15, 16, 1000, 65535, 65536, u32::MAX] {
+            assert_eq!(
+                gpurustc_codegen::aarch64::emu_exec_aarch64_i64(&res_arm, "u32_isqrt", &[v as i64]).unwrap() as u32,
+                v.isqrt(),
+                "u32_isqrt({v})"
+            );
+        }
+
+        // 2. Native x86-64 JIT verification (confirming zero SIGFPE on div by 0 and i32::MIN / -1!)
+        #[cfg(target_arch = "x86_64")]
+        {
+            let host_abi = TargetAbi::host_default();
+            let (mut m_x86, rep_x86) =
+                parse_rustc_mir_for_target(&mir_text, host_abi).expect("parse w29 x86");
+            assert_eq!(rep_x86.imported_fns, 6);
+            gpurustc_codegen::optimize_mir_module_for_abi(
+                &mut m_x86,
+                gpurustc_ir::OptLevel::O2,
+                host_abi,
+            );
+            let res_x86 = codegen_module_cpu(&m_x86, host_abi).expect("codegen w29 x86");
+            assert_eq!(gpurustc_codegen::jit_exec_i64(&res_x86, "cdiv_u32", &[100, 0]).unwrap(), 999);
+            assert_eq!(gpurustc_codegen::jit_exec_i64(&res_x86, "cdiv_i32", &[i32::MIN as i64, -1]).unwrap(), -999);
+            assert_eq!(gpurustc_codegen::jit_exec_i64(&res_x86, "crem_i32", &[i32::MIN as i64, -1]).unwrap(), -888);
+            assert_eq!(gpurustc_codegen::jit_exec_i64(&res_x86, "u32_isqrt", &[u32::MAX as i64]).unwrap(), 65535);
+            assert_eq!(gpurustc_codegen::jit_exec_i64(&res_x86, "u32_ilog2", &[1024]).unwrap(), 10);
         }
     }
 }

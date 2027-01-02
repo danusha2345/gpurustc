@@ -147,30 +147,6 @@ fn cmp_cond(op: u16) -> Option<u32> {
 }
 
 #[inline]
-fn is_foldable_const_aa(insts: &[MirInst], k: usize, uses: &[u16; AA_MAX_REGS]) -> bool {
-    if k + 1 >= insts.len() {
-        return false;
-    }
-    let cur = insts[k];
-    if cur.op != MirOp::ConstI64 as u16 || (cur.dst as usize) >= AA_MAX_REGS || uses[cur.dst as usize] != 2 {
-        return false;
-    }
-    let nxt = insts[k + 1];
-    if nxt.rhs != cur.dst || nxt.lhs == cur.dst {
-        return false;
-    }
-    if nxt.op == MirOp::Shl as u16 || nxt.op == MirOp::Shr as u16 || nxt.op == MirOp::ShrU as u16 {
-        return (1..=63).contains(&cur.imm);
-    }
-    if !(0..=4095).contains(&cur.imm) {
-        return false;
-    }
-    nxt.op == MirOp::Add as u16
-        || nxt.op == MirOp::Sub as u16
-        || cmp_cond(nxt.op).is_some()
-}
-
-#[inline]
 fn is_fused_cmp_br_aa(insts: &[MirInst], k: usize, uses: &[u16; AA_MAX_REGS]) -> bool {
     if k + 1 >= insts.len() {
         return false;
@@ -188,6 +164,8 @@ struct AaRegAlloc {
     uses: [u16; AA_MAX_REGS],
     vreg_phys: [i8; AA_MAX_REGS],
     vreg_spill: [i16; AA_MAX_REGS],
+    gconst_mask: u64,
+    gconst_val: [i64; AA_MAX_REGS],
     has_call: bool,
     n_spills: i32,
     save_bytes: i32,
@@ -281,8 +259,95 @@ impl AaRegAlloc {
             }
         }
 
+        // Wave 29: Global single-def constant folding for Add/Sub/Cmp* (0..=4095) and Shl/Shr/ShrU (1..=63)
+        let mut def_cnt = [0u16; AA_MAX_REGS];
+        let mut gconst_val = [0i64; AA_MAX_REGS];
+        let mut is_const_def = [false; AA_MAX_REGS];
+        for inst in insts {
+            let op = inst.op;
+            let has_dst = !(op == MirOp::Nop as u16
+                || op == MirOp::Label as u16
+                || op == MirOp::Jmp as u16
+                || op == MirOp::Fence as u16
+                || op == MirOp::BrIfZero as u16
+                || op == MirOp::Ret as u16
+                || op == MirOp::FRet32 as u16
+                || op == MirOp::Ret2 as u16
+                || op == MirOp::Arg as u16
+                || op == MirOp::Store64 as u16
+                || op == MirOp::Store32 as u16
+                || op == MirOp::Store16 as u16
+                || op == MirOp::Store8 as u16);
+            if has_dst && (inst.dst as usize) < AA_MAX_REGS {
+                let d = inst.dst as usize;
+                def_cnt[d] = def_cnt[d].saturating_add(1);
+                if op == MirOp::ConstI64 as u16 {
+                    is_const_def[d] = true;
+                    gconst_val[d] = inst.imm;
+                }
+            }
+        }
+        let mut gconst_mask = 0u64;
+        for r in 0..AA_MAX_REGS {
+            if def_cnt[r] == 1 && is_const_def[r] && uses[r] >= 2 {
+                gconst_mask |= 1u64 << r;
+            }
+        }
+        let clear_bit = |mask: &mut u64, r: u16| {
+            if (r as usize) < AA_MAX_REGS {
+                *mask &= !(1u64 << (r as usize));
+            }
+        };
+        for inst in insts {
+            let op = inst.op;
+            if op == MirOp::Nop as u16
+                || op == MirOp::Label as u16
+                || op == MirOp::Jmp as u16
+                || op == MirOp::Fence as u16
+                || op == MirOp::ConstI64 as u16
+                || op == MirOp::Param as u16
+                || op == MirOp::FParam32 as u16
+                || op == MirOp::Call as u16
+            {
+                continue;
+            }
+            clear_bit(&mut gconst_mask, inst.lhs);
+            let has_rhs = !(op == MirOp::BrIfZero as u16
+                || op == MirOp::Ret as u16
+                || op == MirOp::FRet32 as u16
+                || op == MirOp::Arg as u16
+                || op == MirOp::Copy as u16
+                || op == MirOp::Neg as u16
+                || op == MirOp::Load64 as u16
+                || op == MirOp::Load32 as u16
+                || op == MirOp::Load16 as u16
+                || op == MirOp::Load8 as u16
+                || op == MirOp::Rotr32 as u16
+                || op == MirOp::I64ToF64 as u16
+                || op == MirOp::F64ToI64 as u16
+                || op == MirOp::I32ToF32 as u16
+                || op == MirOp::F32ToI32 as u16);
+            if has_rhs && (inst.rhs as usize) < AA_MAX_REGS && ((gconst_mask >> (inst.rhs as usize)) & 1) != 0 {
+                let v = gconst_val[inst.rhs as usize];
+                let ok = if op == MirOp::Shl as u16 || op == MirOp::Shr as u16 || op == MirOp::ShrU as u16 {
+                    (1..=63).contains(&v)
+                } else if op == MirOp::Add as u16 || op == MirOp::Sub as u16 || cmp_cond(op).is_some() {
+                    (0..=4095).contains(&v)
+                } else {
+                    false
+                };
+                if !ok {
+                    clear_bit(&mut gconst_mask, inst.rhs);
+                }
+            }
+        }
+        for r in 0..AA_MAX_REGS {
+            if ((gconst_mask >> r) & 1) != 0 {
+                skip[r] = true;
+            }
+        }
         for k in 0..insts.len() {
-            if is_foldable_const_aa(insts, k, &uses) || is_fused_cmp_br_aa(insts, k, &uses) {
+            if is_fused_cmp_br_aa(insts, k, &uses) {
                 let d = insts[k].dst as usize;
                 if d < AA_MAX_REGS {
                     skip[d] = true;
@@ -360,6 +425,8 @@ impl AaRegAlloc {
             uses,
             vreg_phys,
             vreg_spill,
+            gconst_mask,
+            gconst_val,
             has_call,
             n_spills: total_spills,
             save_bytes,
@@ -493,21 +560,58 @@ pub fn emit_function_aarch64_with_relocs(
     // kind: 0 = b imm26, 1 = cbz imm19, 2 = b.cond imm19
     let mut fixups: Vec<(usize, usize, u8, u32)> = Vec::new();
     let mut call_relocs: Vec<CallReloc> = Vec::new();
-    let mut has_fimm = false;
-    let mut fimm = 0i64;
+    let mut adj_imm_valid = false;
+    let mut adj_imm_val = 0i64;
     let mut k = 0usize;
 
     while k < insts.len() {
         let inst = insts[k];
-        if !has_fimm && is_foldable_const_aa(insts, k, &ra.uses) {
-            has_fimm = true;
-            fimm = inst.imm;
+        if inst.op == MirOp::ConstI64 as u16
+            && (inst.dst as usize) < AA_MAX_REGS
+            && ((ra.gconst_mask >> (inst.dst as usize)) & 1) != 0
+        {
             k += 1;
             continue;
         }
-        let use_imm = has_fimm;
-        let imm_val = fimm;
-        has_fimm = false;
+        if !adj_imm_valid && inst.op == MirOp::ConstI64 as u16 {
+            let mut nk = k + 1;
+            while nk < insts.len()
+                && insts[nk].op == MirOp::ConstI64 as u16
+                && (insts[nk].dst as usize) < AA_MAX_REGS
+                && ((ra.gconst_mask >> (insts[nk].dst as usize)) & 1) != 0
+            {
+                nk += 1;
+            }
+            if nk < insts.len() {
+                let nxt = insts[nk];
+                if nxt.rhs == inst.dst && nxt.lhs != inst.dst && nxt.dst == inst.dst {
+                    let ok = if nxt.op == MirOp::Shl as u16 || nxt.op == MirOp::Shr as u16 || nxt.op == MirOp::ShrU as u16 {
+                        (1..=63).contains(&inst.imm)
+                    } else if nxt.op == MirOp::Add as u16 || nxt.op == MirOp::Sub as u16 || cmp_cond(nxt.op).is_some() {
+                        (0..=4095).contains(&inst.imm)
+                    } else {
+                        false
+                    };
+                    if ok {
+                        adj_imm_valid = true;
+                        adj_imm_val = inst.imm;
+                        k += 1;
+                        continue;
+                    }
+                }
+            }
+        }
+        let g_imm = (inst.rhs as usize) < AA_MAX_REGS
+            && ((ra.gconst_mask >> (inst.rhs as usize)) & 1) != 0;
+        let use_imm = adj_imm_valid || g_imm;
+        let imm_val = if adj_imm_valid {
+            adj_imm_val
+        } else if g_imm {
+            ra.gconst_val[inst.rhs as usize]
+        } else {
+            0
+        };
+        adj_imm_valid = false;
 
         // Fused `Cmp* + BrIfZero` -> `cbz/cbnz` (for ==0 / !=0) or `cmp xn, xm/#imm12; b.<inv_cond> lbl`
         if is_fused_cmp_br_aa(insts, k, &ra.uses) {

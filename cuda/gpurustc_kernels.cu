@@ -7102,21 +7102,6 @@ static __device__ __forceinline__ int32_t aa_cmp_cond(uint16_t op) {
     }
 }
 
-static __device__ __forceinline__ bool aa_foldable_const(
-    const GpuMirInst *insts, uint32_t off, uint32_t cnt, uint32_t k, const uint16_t *uses
-) {
-    if (k + 1u >= cnt) return false;
-    GpuMirInst cur = insts[off + k];
-    if (cur.op != 1u || cur.dst >= 64u || uses[cur.dst] != 2u) return false;
-    GpuMirInst nxt = insts[off + k + 1u];
-    if (nxt.rhs != cur.dst || nxt.lhs == cur.dst) return false;
-    if (nxt.op == 11u || nxt.op == 12u || nxt.op == 40u) {
-        return cur.imm >= 1LL && cur.imm <= 63LL;
-    }
-    if (cur.imm < 0LL || cur.imm > 4095LL) return false;
-    return nxt.op == 3u || nxt.op == 4u || aa_cmp_cond(nxt.op) >= 0;
-}
-
 static __device__ __forceinline__ bool aa_fused_cmp_br(
     const GpuMirInst *insts, uint32_t off, uint32_t cnt, uint32_t k, const uint16_t *uses
 ) {
@@ -7202,10 +7187,50 @@ __global__ GPURUSTC_LAUNCH_BOUNDS_64 void k_mir_to_aarch64(
         }
     }
 
-    uint64_t skip_mask = 0ull;
+    uint16_t def_cnt[64];
+    int64_t gconst_val[64];
+    uint64_t is_const_def = 0ull;
+    for (int r = 0; r < 64; ++r) { def_cnt[r] = 0u; gconst_val[r] = 0LL; }
     for (uint32_t k = 0u; k < fn.inst_count; ++k) {
-        if (aa_foldable_const(insts, fn.inst_offset, fn.inst_count, k, reg_uses)
-            || aa_fused_cmp_br(insts, fn.inst_offset, fn.inst_count, k, reg_uses)) {
+        GpuMirInst in = insts[fn.inst_offset + k];
+        uint16_t op = in.op;
+        bool has_dst = !(op == 0u || op == 20u || op == 21u || op == 50u || op == 22u
+            || op == 23u || op == 61u || op == 52u || op == 25u
+            || op == 28u || op == 32u || op == 43u || op == 30u);
+        if (has_dst && in.dst < 64u) {
+            if (def_cnt[in.dst] < 65535u) def_cnt[in.dst]++;
+            if (op == 1u) {
+                is_const_def |= (1ull << in.dst);
+                gconst_val[in.dst] = in.imm;
+            }
+        }
+    }
+    uint64_t gconst_mask = 0ull;
+    for (int r = 0; r < 64; ++r) {
+        if (def_cnt[r] == 1u && (((is_const_def >> r) & 1ull) != 0ull) && reg_uses[r] >= 2u) {
+            gconst_mask |= (1ull << r);
+        }
+    }
+    for (uint32_t k = 0u; k < fn.inst_count; ++k) {
+        GpuMirInst in = insts[fn.inst_offset + k];
+        uint16_t op = in.op;
+        if (op == 0u || op == 20u || op == 21u || op == 50u || op == 1u || op == 24u || op == 60u || op == 26u) continue;
+        if (in.lhs < 64u) gconst_mask &= ~(1ull << in.lhs);
+        bool has_rhs = !(op == 22u || op == 23u || op == 61u || op == 25u
+            || op == 2u || op == 13u || op == 27u || op == 31u || op == 42u || op == 29u
+            || op == 41u || op == 37u || op == 38u || op == 57u || op == 58u);
+        if (has_rhs && in.rhs < 64u && (((gconst_mask >> in.rhs) & 1ull) != 0ull)) {
+            int64_t v = gconst_val[in.rhs];
+            bool ok = false;
+            if (op == 11u || op == 12u || op == 40u) ok = (v >= 1LL && v <= 63LL);
+            else if (op == 3u || op == 4u || aa_cmp_cond(op) >= 0) ok = (v >= 0LL && v <= 4095LL);
+            if (!ok) gconst_mask &= ~(1ull << in.rhs);
+        }
+    }
+
+    uint64_t skip_mask = gconst_mask;
+    for (uint32_t k = 0u; k < fn.inst_count; ++k) {
+        if (aa_fused_cmp_br(insts, fn.inst_offset, fn.inst_count, k, reg_uses)) {
             uint16_t d = insts[fn.inst_offset + k].dst;
             if (d < 64u) skip_mask |= (1ull << d);
         }
@@ -7323,18 +7348,38 @@ __global__ GPURUSTC_LAUNCH_BOUNDS_64 void k_mir_to_aarch64(
     uint32_t fx_pos[64], fx_aux[64];
     uint8_t fx_lbl[64], fx_kind[64];
     uint32_t n_fx = 0u;
-    bool has_fimm = false;
-    int64_t fimm = 0LL;
+    bool adj_imm_valid = false;
+    int64_t adj_imm_val = 0LL;
 
     uint32_t k = 0u;
     while (k < fn.inst_count && !err) {
         GpuMirInst in = insts[fn.inst_offset + k];
-        if (!has_fimm && aa_foldable_const(insts, fn.inst_offset, fn.inst_count, k, reg_uses)) {
-            has_fimm = true; fimm = in.imm; k++; continue;
+        if (in.op == 1u && in.dst < 64u && (((gconst_mask >> in.dst) & 1ull) != 0ull)) {
+            k++; continue;
         }
-        bool use_imm = has_fimm;
-        int64_t imm_val = fimm;
-        has_fimm = false;
+        if (!adj_imm_valid && in.op == 1u) {
+            uint32_t nk = k + 1u;
+            while (nk < fn.inst_count) {
+                GpuMirInst sk = insts[fn.inst_offset + nk];
+                if (sk.op == 1u && sk.dst < 64u && (((gconst_mask >> sk.dst) & 1ull) != 0ull)) nk++;
+                else break;
+            }
+            if (nk < fn.inst_count) {
+                GpuMirInst nxt = insts[fn.inst_offset + nk];
+                if (nxt.rhs == in.dst && nxt.lhs != in.dst && nxt.dst == in.dst) {
+                    bool ok = false;
+                    if (nxt.op == 11u || nxt.op == 12u || nxt.op == 40u) ok = (in.imm >= 1LL && in.imm <= 63LL);
+                    else if (nxt.op == 3u || nxt.op == 4u || aa_cmp_cond(nxt.op) >= 0) ok = (in.imm >= 0LL && in.imm <= 4095LL);
+                    if (ok) {
+                        adj_imm_valid = true; adj_imm_val = in.imm; k++; continue;
+                    }
+                }
+            }
+        }
+        bool g_imm = (in.rhs < 64u) && (((gconst_mask >> in.rhs) & 1ull) != 0ull);
+        bool use_imm = adj_imm_valid || g_imm;
+        int64_t imm_val = adj_imm_valid ? adj_imm_val : (g_imm ? gconst_val[in.rhs] : 0LL);
+        adj_imm_valid = false;
 
         if (aa_fused_cmp_br(insts, fn.inst_offset, fn.inst_count, k, reg_uses)) {
             uint32_t cond = (uint32_t)aa_cmp_cond(in.op);
