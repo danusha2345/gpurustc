@@ -4,7 +4,7 @@
 
 Targets **6 native GPU ISAs** — **`x86-64`** (Win64 COFF / SysV ELF64), **`AArch64`** (ARM64 / AAPCS64 ELF64, int + hardware `f64`/`f32` + `madd`/`msub`/`cbnz`/`ubfm`/`sbfm`/`cneg`), **Tensilica Xtensa LX7** (`xtensa-esp32s3-none-elf`, ESP32-S3 + hardware `f32` FPU), **RISC-V `RV32IMAC`** (ESP32-C3/C6), **ARM Cortex-M4/M7 `Thumb-2`** (`thumbv7em`), and **ARM Cortex-M0 `Thumb-1`** (`thumbv6m`, STM32F0) — verified 100% byte-for-byte against CPU oracles, formally verified in **Lean 4 (`47/47` targets, `0 sorryAx`)**, and running live on **3 real MCU boards**.
 
-![gpurustc — Multi-ISA 1M-Function Throughput, MCU -Os Size & Live Silicon HIL Benchmarks](docs/benchmarks_amd_hip.png)
+![gpurustc v1.6.0 — 6-ISA 1M-Function Throughput, AArch64/x86-64 Wins, MCU -Os Size & Live Silicon HIL Benchmarks](docs/benchmarks_amd_hip.png)
 
 ## Highlights
 
