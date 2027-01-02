@@ -603,6 +603,8 @@ enum BuiltinIntOp {
     CountZeros,
     LeadingZeros,
     TrailingZeros,
+    LeadingOnes,
+    TrailingOnes,
     IsPowerOfTwo,
     NextPowerOfTwo,
     DivCeil,
@@ -1271,6 +1273,8 @@ fn parse_builtin_int_callee(callee: &str, fallback_ty: Option<ScalarTy>) -> Opti
                 "count_zeros" => BuiltinIntOp::CountZeros,
                 "leading_zeros" => BuiltinIntOp::LeadingZeros,
                 "trailing_zeros" => BuiltinIntOp::TrailingZeros,
+                "leading_ones" => BuiltinIntOp::LeadingOnes,
+                "trailing_ones" => BuiltinIntOp::TrailingOnes,
                 "is_power_of_two" if ty.is_unsigned_int() => BuiltinIntOp::IsPowerOfTwo,
                 "next_power_of_two" if ty.is_unsigned_int() => BuiltinIntOp::NextPowerOfTwo,
                 "div_ceil" if ty.is_unsigned_int() => BuiltinIntOp::DivCeil,
@@ -4536,12 +4540,19 @@ impl<'a> FnLowerer<'a> {
                 self.emit_normalize(dst, res, ty);
                 Ok(())
             }
-            BuiltinIntOp::LeadingZeros => {
+            BuiltinIntOp::LeadingZeros | BuiltinIntOp::LeadingOnes => {
                 if args.len() != 1 {
-                    return Err(format!("leading_zeros expects 1 arg, got {}", args.len()));
+                    return Err(format!("leading_zeros/ones expects 1 arg, got {}", args.len()));
                 }
                 let w = ty.bit_width().unwrap_or(64);
                 let mut y = self.emit_zero_extend_width(args[0], ty);
+                if op == BuiltinIntOp::LeadingOnes {
+                    let mask = if w >= 64 { -1i64 } else { (1i64 << w) - 1 };
+                    let mc = self.emit_const(mask);
+                    let inv = self.alloc_tmp();
+                    self.cur_insts.push(MirInst::new(MirOp::BitXor, inv, y, mc, 0));
+                    y = inv;
+                }
                 for &sh in &[1i64, 2, 4, 8, 16, 32] {
                     if (sh as u32) < w {
                         let sh_r = self.emit_const(sh);
@@ -4560,12 +4571,19 @@ impl<'a> FnLowerer<'a> {
                     .push(MirInst::new(MirOp::Sub, dst, wc, pop, 0));
                 Ok(())
             }
-            BuiltinIntOp::TrailingZeros => {
+            BuiltinIntOp::TrailingZeros | BuiltinIntOp::TrailingOnes => {
                 if args.len() != 1 {
-                    return Err(format!("trailing_zeros expects 1 arg, got {}", args.len()));
+                    return Err(format!("trailing_zeros/ones expects 1 arg, got {}", args.len()));
                 }
                 let w = ty.bit_width().unwrap_or(64) as i64;
-                let x = self.emit_zero_extend_width(args[0], ty);
+                let mut x = self.emit_zero_extend_width(args[0], ty);
+                if op == BuiltinIntOp::TrailingOnes {
+                    let mask = if w >= 64 { -1i64 } else { (1i64 << w) - 1 };
+                    let mc = self.emit_const(mask);
+                    let inv = self.alloc_tmp();
+                    self.cur_insts.push(MirInst::new(MirOp::BitXor, inv, x, mc, 0));
+                    x = inv;
+                }
                 let zero = self.emit_const(0);
                 let one = self.emit_const(1);
                 let wc = self.emit_const(w);
@@ -13157,6 +13175,82 @@ pub fn u32_isqrt(x: u32) -> u32 {
             assert_eq!(gpurustc_codegen::jit_exec_i64(&res_x86, "crem_i32", &[i32::MIN as i64, -1]).unwrap(), -888);
             assert_eq!(gpurustc_codegen::jit_exec_i64(&res_x86, "u32_isqrt", &[u32::MAX as i64]).unwrap(), 65535);
             assert_eq!(gpurustc_codegen::jit_exec_i64(&res_x86, "u32_ilog2", &[1024]).unwrap(), 10);
+        }
+    }
+
+    #[test]
+    fn wave30_real_rustc_leading_trailing_ones_and_aarch64_cneg_abs_parity() {
+        let src = r#"
+#![no_std]
+pub fn abs_i64(mut x: i64) -> i64 {
+    if x < 0 {
+        x = x.wrapping_neg();
+    }
+    x
+}
+
+pub fn ones_u32(x: u32) -> u32 {
+    x.leading_ones().wrapping_mul(100).wrapping_add(x.trailing_ones())
+}
+"#;
+        let tmp = std::env::temp_dir().join(format!("gpurustc_w30_mir_{}", std::process::id()));
+        let src_path = tmp.with_extension("rs");
+        let mir_path = tmp.with_extension("mir");
+        std::fs::write(&src_path, src).expect("write w30 src");
+        let status = std::process::Command::new("rustc")
+            .args([
+                "--edition",
+                "2024",
+                "--crate-type",
+                "lib",
+                "--emit=mir",
+                "-C",
+                "opt-level=0",
+                "-o",
+            ])
+            .arg(&mir_path)
+            .arg(&src_path)
+            .status()
+            .expect("invoke rustc on w30");
+        let _ = std::fs::remove_file(&src_path);
+        assert!(status.success(), "rustc failed on w30");
+        let mir_text = std::fs::read_to_string(&mir_path).expect("read w30 mir");
+        let _ = std::fs::remove_file(&mir_path);
+
+        let (mut m_arm, rep_arm) =
+            parse_rustc_mir_for_target(&mir_text, TargetAbi::Aarch64).expect("parse w30 aarch64");
+        assert_eq!(rep_arm.imported_fns, 2);
+        gpurustc_codegen::optimize_mir_module_for_abi(
+            &mut m_arm,
+            gpurustc_ir::OptLevel::O2,
+            TargetAbi::Aarch64,
+        );
+        let res_arm = codegen_module_cpu(&m_arm, TargetAbi::Aarch64).expect("codegen w30 aarch64");
+        let abs_idx = res_arm.func_names.iter().position(|n| n == "abs_i64").unwrap();
+        let abs_m = res_arm.metas[abs_idx];
+        let abs_words: Vec<u32> = res_arm.code
+            [abs_m.code_offset as usize..(abs_m.code_offset + abs_m.code_len) as usize]
+            .chunks_exact(4)
+            .map(|c| u32::from_le_bytes([c[0], c[1], c[2], c[3]]))
+            .collect();
+        assert!(
+            abs_words.iter().any(|&w| (w & 0xFFE0_0C00) == 0xDA80_0400),
+            "expected AArch64 csneg/cneg in abs_i64: {abs_words:#x?}"
+        );
+        for &v in &[0i64, 1, -1, 42, -42, i64::MAX, i64::MIN] {
+            assert_eq!(
+                gpurustc_codegen::aarch64::emu_exec_aarch64_i64(&res_arm, "abs_i64", &[v]).unwrap(),
+                v.wrapping_abs(),
+                "abs_i64({v})"
+            );
+        }
+        for &v in &[0u32, 1, 7, 0xF000_000F, 0xFFFF_FFFF] {
+            let expect = v.leading_ones() * 100 + v.trailing_ones();
+            assert_eq!(
+                gpurustc_codegen::aarch64::emu_exec_aarch64_i64(&res_arm, "ones_u32", &[v as i64]).unwrap() as u32,
+                expect,
+                "ones_u32(0x{v:08x})"
+            );
         }
     }
 }

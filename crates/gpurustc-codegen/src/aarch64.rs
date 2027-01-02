@@ -649,6 +649,40 @@ pub fn emit_function_aarch64_with_relocs(
             continue;
         }
 
+        // Fused branchless 64-bit `abs`:
+        // `Shr(m, x, 63); BitXor(t, x, m); Sub(dst, t, m)` -> `cmp x, #0; cneg dst, x, lt`
+        if use_imm
+            && imm_val == 63
+            && inst.op == MirOp::Shr as u16
+            && k + 2 < insts.len()
+            && inst.dst != inst.lhs
+        {
+            let m = inst.dst;
+            let x = inst.lhs;
+            let i1 = insts[k + 1];
+            let i2 = insts[k + 2];
+            let is_xor = i1.op == MirOp::BitXor as u16
+                && ((i1.lhs == x && i1.rhs == m) || (i1.lhs == m && i1.rhs == x))
+                && i1.dst != m;
+            let is_sub = i2.op == MirOp::Sub as u16 && i2.lhs == i1.dst && i2.rhs == m;
+            let m_dead = m == i2.dst || ((m as usize) < AA_MAX_REGS && ra.uses[m as usize] == 3);
+            let t_dead = i1.dst == i2.dst || ((i1.dst as usize) < AA_MAX_REGS && ra.uses[i1.dst as usize] == 2);
+            if is_xor && is_sub && m_dead && t_dead {
+                let d = ra.dst_reg(i2.dst);
+                let xl = ra.resolve_read(&mut out, IP0, x);
+                emit_u32(&mut out, 0xF100_001F | ((xl as u32) << 5)); // cmp xl, #0
+                emit_u32(
+                    &mut out,
+                    0xDA80_0400 | ((xl as u32) << 16) | (10u32 << 12) | ((xl as u32) << 5) | (d as u32),
+                ); // csneg xd, xl, xl, ge (cneg xd, xl, lt)
+                if ra.phys(i2.dst) < 0 {
+                    emit_str_sp(&mut out, d, ra.spill_off(i2.dst));
+                }
+                k += 3;
+                continue;
+            }
+        }
+
         // Fused `Mul(t, a, b) + Add(dst, acc, t)` -> `madd xd, xa, xb, xacc`
         // Fused `Mul(t, a, b) + Sub(dst, acc, t)` -> `msub xd, xa, xb, xacc`
         if !use_imm && inst.op == MirOp::Mul as u16 && k + 1 < insts.len() {
@@ -1365,6 +1399,15 @@ pub fn emu_exec_aarch64_i64(res: &CodegenResult, func_name: &str, args: &[i64]) 
                 read_reg(rn, &x)
             } else {
                 read_reg(rm, &x).wrapping_add(1)
+            };
+            write_reg(rd, v, &mut x);
+        } else if (w & 0xFFE0_0C00) == 0xDA80_0400 {
+            // csneg (cneg when rn == rm)
+            let cond = (w >> 12) & 0xF;
+            let v = if eval_cond(cond, nzcv) {
+                read_reg(rn, &x)
+            } else {
+                read_reg(rm, &x).wrapping_neg()
             };
             write_reg(rd, v, &mut x);
         } else if (w & 0xFFC0_0000) == 0xA900_0000 {

@@ -7411,6 +7411,24 @@ __global__ GPURUSTC_LAUNCH_BOUNDS_64 void k_mir_to_aarch64(
             continue;
         }
 
+        if (use_imm && imm_val == 63LL && in.op == 12u && k + 2u < fn.inst_count && in.dst != in.lhs) {
+            uint16_t m = in.dst, x = in.lhs;
+            GpuMirInst i1 = insts[fn.inst_offset + k + 1u];
+            GpuMirInst i2 = insts[fn.inst_offset + k + 2u];
+            bool is_xor = (i1.op == 10u) && ((i1.lhs == x && i1.rhs == m) || (i1.lhs == m && i1.rhs == x)) && (i1.dst != m);
+            bool is_sub = (i2.op == 4u) && (i2.lhs == i1.dst) && (i2.rhs == m);
+            bool m_dead = (m == i2.dst) || (m < 64u && reg_uses[m] == 3u);
+            bool t_dead = (i1.dst == i2.dst) || (i1.dst < 64u && reg_uses[i1.dst] == 2u);
+            if (is_xor && is_sub && m_dead && t_dead) {
+                uint8_t d = dreg(i2.dst), xl = rread(IP0, x);
+                aa_emit_u32(buf, pos, stride_bytes, 0xF100001Fu | ((uint32_t)xl << 5), err);
+                aa_emit_u32(buf, pos, stride_bytes, 0xDA800400u | ((uint32_t)xl << 16) | (10u << 12) | ((uint32_t)xl << 5) | (uint32_t)d, err);
+                if (phys(i2.dst) < 0) aa_str_sp(buf, pos, stride_bytes, d, soff(i2.dst), err);
+                k += 3u;
+                continue;
+            }
+        }
+
         if (!use_imm && in.op == 5u && k + 1u < fn.inst_count) {
             GpuMirInst nxt = insts[fn.inst_offset + k + 1u];
             bool dead_after = (nxt.dst == in.dst) || (in.dst < 64u && reg_uses[in.dst] == 2u);
